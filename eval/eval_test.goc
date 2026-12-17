@@ -1,0 +1,128 @@
+package eval
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func runExpr(t *testing.T, expr, data string, opts Options) (string, error) {
+	t.Helper()
+	prog, err := parser.Parse([]const byte(expr))
+	if err != nil {
+		return "", err
+	}
+	store := value.NewStore(0)
+	var input value.Val = value.Val.Undef
+	if len(data) > 0 {
+		v, derr := value.Decode(&store, []const byte(data))
+		if derr != nil {
+			return "", derr
+		}
+		input = v
+	}
+	res, err := Evaluate(&prog, &store, input, []const Binding{}, opts)
+	if err != nil {
+		return "", err
+	}
+	if isUndef(res) {
+		return "", nil
+	}
+	var out Vec[byte]
+	value.Encode(&store, res, &out)
+	return string(out[:]), nil
+}
+
+func TestCoreEvaluation(t *testing.T) {
+	cases := []const struct {
+		expr string
+		data string
+		want string
+	}{
+		{"a.b[0]", `{"a":{"b":[10,20]}}`, "10"},
+		{"[1,2,3][-1]", `{}`, "3"},
+		{"$uppercase(name)", `{"name":"example"}`, `"EXAMPLE"`},
+		{"$substring('𝄞💩', 0, 1)", `{}`, `"𝄞"`},
+		{"$string($distinct([1,2,2,3]))", `{}`, `"[1,2,3]"`},
+		{"$replace('John Smith', /(\\w+)\\s(\\w+)/, '$2, $1')", `{}`, `"Smith, John"`},
+		{"$fromMillis(1)", `{}`, `"1970-01-01T00:00:00.001Z"`},
+		{"$toMillis('1970-01-01T00:00:01.000Z')", `{}`, "1000"},
+		{"$eval('1 + 2')", `{}`, "3"},
+		{"a ~> |$|{\"x\": 1}|", `{"a":{"id":9007199254740993}}`, `{"id":9007199254740993,"x":1}`},
+		{"($add := function($x, $y) { $x + $y }; $add(2, 3))", `{}`, "5"},
+		{"($f := $substring(?, 1, 2); $f('hello'))", `{}`, `"el"`},
+		{"[a ~> |$|{'x': 2}|, a]", `{"a":{"id":1}}`, `[{"id":1,"x":2},{"id":1}]`},
+		{"a ~> |$|{}, 'id'|", `{"a":{"id":1,"n":"x"}}`, `{"n":"x"}`},
+		{"$round(9007199254740993, 2)", `{}`, "9007199254740993"},
+		{"$round(9007199254740993, -2)", `{}`, "9007199254741000"},
+		// A one-item array goes through a sort as a sequence.
+		{"[5]^($)", `{}`, "5"},
+		{"{'k': [5]^($)}", `{}`, `{"k":5}`},
+		// A wildcard over an array member gives an array, also of one item.
+		{"*", `{"a":[1]}`, "[1]"},
+		{"*", `{"a":[]}`, "[]"},
+		{"x.*", `{"x":{"a":[[1]]}}`, "[1]"},
+		{"*", `{"a":1}`, "1"},
+		{"*", "[1]", "1"},
+		{"*[0]", `{"a":[1]}`, "1"},
+		// Undefined arguments, as the reference treats them.
+		{"$substring('Hello', x, 2)", `{}`, `""`},
+		{"$substring('Hello', x)", `{}`, `""`},
+		{"$substringBefore('Hello', x)", `{}`, `"Hello"`},
+		{"$substringBefore('an undefined x', x)", `{}`, `"an "`},
+		{"$substringAfter('Hello', x)", `{}`, `"Hello"`},
+		{"$replace('aba', 'a', x)", `{}`, `"undefinedbundefined"`},
+		{"$base64decode('aGVsbG86d29-b')", `{}`, `"hello:wo~"`},
+		{"$base64decode('Pz8_') = $base64decode('Pz8/')", `{}`, "true"},
+		// $eval of a source seen before, in other scopes and with functions.
+		{"[1,2,3].$eval('$+1')", `{}`, "[2,3,4]"},
+		{"(['$x','$y','$x'] ~> $map(function($s){($x := $s & '!'; $y := 7; $eval($s))}))", `{}`, `["$x!",7,"$x!"]`},
+		{"($f := $eval('function($a){$a*2}'); $g := $eval('function($a){$a*2}'); $f(2) + $g(3))", `{}`, "10"},
+		{"[1..40].$eval('$+' & $string($ % 20)) ~> $sum()", `{}`, "1200"},
+		// Comparators that contradict themselves: results of the reference.
+		{"$sort([1..7], function($a, $b) { true })", `{}`, "[7,6,5,4,3,2,1]"},
+		{"$sort([3,1,2,3,1,2,3], function($a, $b) { $a >= $b })", `{}`, "[1,1,2,2,3,3,3]"},
+		{"$sort([1..9], function($a, $b) { ($a + $b) % 3 = 0 })", `{}`, "[2,5,1,6,3,8,4,7,9]"},
+	}
+	for i := 0; i < len(cases); i++ {
+		got, err := runExpr(t, cases[i].expr, cases[i].data, Options{})
+		if err != nil {
+			t.Errorf("%s: %v", cases[i].expr, err)
+			continue
+		}
+		if got != cases[i].want {
+			t.Errorf("%s = %s, want %s", cases[i].expr, got, cases[i].want)
+		}
+	}
+}
+
+func TestEvalErrorCodes(t *testing.T) {
+	cases := []const struct {
+		expr string
+		code string
+	}{
+		{`"x" + 1`, "T2001"},
+		{`$substring("x")`, "T0410"},
+		{`$join([1, 2])`, "T0412"},
+		{`$sqrt(-1)`, "D3060"},
+		{`$error("boom")`, "D3137"},
+		{`$assert(1 = 2, "nope")`, "D3141"},
+		{`$replace("a", "", "b")`, "D3010"},
+	}
+	for i := 0; i < len(cases); i++ {
+		_, err := runExpr(t, cases[i].expr, `{}`, Options{})
+		if err == nil {
+			t.Errorf("%s: no error, want %s", cases[i].expr, cases[i].code)
+			continue
+		}
+		var code string
+		if e := errors.As[Error](err); e != nil {
+			code = e.Code
+		}
+		if code != cases[i].code {
+			t.Errorf("%s: code %q, want %q (%v)", cases[i].expr, code, cases[i].code, err)
+		}
+	}
+}

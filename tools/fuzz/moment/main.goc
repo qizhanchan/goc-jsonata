@@ -1,0 +1,81 @@
+package main
+
+import (
+	"bufio"
+	"os"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/htmlentity"
+	"github.com/qizhanchan/goc-jsonata/moment"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func str(s *const value.Store, o value.Val, k string) (Vec[byte], bool) {
+	var b Vec[byte]
+	v, _ := s.ObjGet(o, []const byte(k))
+	switch x := v.(type) {
+	case Str:
+		b = append(b, s.Bytes(x)...)
+		return b, true
+	default:
+		return b, false
+	}
+}
+
+func main() {
+	in := os.Stdin()
+	r := bufio.NewReader(&in)
+	w := os.Stdout()
+	now := int64(1800000000123)
+	for {
+		l, err := r.ReadString('\n')
+		if len(l) > 0 {
+			s := value.NewStore(0)
+			o, derr := value.Decode(&s, []const byte(l))
+			var out Vec[byte]
+			if derr == nil {
+				op, _ := str(&s, o, "op")
+				a, isStr := str(&s, o, "a")
+				b, _ := str(&s, o, "b")
+				if string(op[:]) == "h" {
+					var d Vec[byte]
+					htmlentity.Decode(a[:], &d)
+					out = append(out, d[:]...)
+				} else {
+					m := moment.Invalid()
+					if string(op[:]) == "p" {
+						m = moment.Parse(a[:], now)
+					} else if string(op[:]) == "pf" {
+						m = moment.ParseFormat(a[:], b[:], now)
+					} else {
+						n, _ := s.ObjGet(o, []const byte("n"))
+						m = moment.FromMillis(value.ToFloat(&s, n))
+						if isStr {
+							m = m.UtcOffsetText(a[:], len(b) > 0 && b[0] == '!')
+						}
+						f, _ := str(&s, o, "f")
+						out = append(out, m.Format(f[:])[:]...)
+						out = append(out, '|')
+					}
+					if m.IsValid() {
+						out = strconv.AppendInt(move out, m.Millis(), 10)
+					} else {
+						out = append(out, "invalid"...)
+					}
+					out = append(out, '|')
+					out = append(out, m.FormatDefault()[:]...)
+				}
+			}
+			for i := 0; i < len(out); i++ {
+				if out[i] == '\n' {
+					out[i] = ' '
+				}
+			}
+			out = append(out, '\n')
+			w.Write(out[:])
+		}
+		if err != nil {
+			break
+		}
+	}
+}

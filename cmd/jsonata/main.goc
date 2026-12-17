@@ -1,0 +1,509 @@
+// Command jsonata is the line-protocol CLI: ast, batch and eval.
+package main
+
+import (
+	"bufio"
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsonata"
+	"github.com/qizhanchan/goc-jsonata/eval"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+const evalStackBytes = 16 << 20
+
+func newEvalStore() value.Store {
+	st := value.NewStore(0)
+	if os.Getenv("JSONATA_POISON") != "" {
+		st.SetPoison(true)
+	}
+	return move st
+}
+
+func appendJSONText(out *Vec[byte], s string) {
+	var tmp value.Store = value.NewStore(0)
+	h, err := tmp.PutBytes([]const byte(s))
+	if err != nil {
+		*out = append(*out, "null"...)
+		return
+	}
+	value.Encode(&tmp, value.Val.Str(h), out)
+}
+
+func appendErrValue(out *Vec[byte], v parser.ErrValue) {
+	switch v.Kind {
+	case 1:
+		appendJSONText(out, v.Str)
+	case 2:
+		var tmp value.Store = value.NewStore(1)
+		nv := value.FromFloat(v.Num)
+		value.AppendNumber(&tmp, nv, out)
+	case 3:
+		if v.Bool {
+			*out = append(*out, "true"...)
+		} else {
+			*out = append(*out, "false"...)
+		}
+	case 4:
+		*out = append(*out, "null"...)
+	case 5:
+		*out = append(*out, "{}"...)
+	}
+}
+
+func isFuncVal(v value.Val) bool {
+	switch v := v.(type) {
+	case value.Func:
+		_ = v
+		return true
+	default:
+		return false
+	}
+}
+
+func isUndefVal(v value.Val) bool {
+	switch v := v.(type) {
+	case value.Undef:
+		return true
+	default:
+		_ = v
+		return false
+	}
+}
+
+func appendFieldVal(out *Vec[byte], store *const value.Store, key string, v value.Val) {
+	if isUndefVal(v) {
+		return
+	}
+	*out = append(*out, ',')
+	appendJSONText(out, key)
+	*out = append(*out, ':')
+	value.Encode(store, v, out)
+}
+
+func appendParserError(out *Vec[byte], pe *const parser.Error) {
+	appendJSONText(out, pe.Code)
+	if pe.HasPosition {
+		*out = append(*out, ',', '"', 'p', 'o', 's', 'i', 't', 'i', 'o', 'n', '"', ':')
+		*out = strconv.AppendInt(move *out, int64(pe.Position), 10)
+	}
+	if pe.Token.Kind != 0 {
+		*out = append(*out, ',', '"', 't', 'o', 'k', 'e', 'n', '"', ':')
+		appendErrValue(out, pe.Token)
+	}
+	if pe.Value.Kind != 0 {
+		*out = append(*out, ',', '"', 'v', 'a', 'l', 'u', 'e', '"', ':')
+		appendErrValue(out, pe.Value)
+	}
+}
+
+func appendEvalError(out *Vec[byte], store *const value.Store, e *const eval.Error) {
+	appendJSONText(out, e.Code)
+	if e.HasPosition {
+		*out = append(*out, ',', '"', 'p', 'o', 's', 'i', 't', 'i', 'o', 'n', '"', ':')
+		*out = strconv.AppendInt(move *out, int64(e.Position), 10)
+	}
+	if e.HasToken {
+		*out = append(*out, ',', '"', 't', 'o', 'k', 'e', 'n', '"', ':')
+		appendJSONText(out, e.Token)
+	}
+	if e.HasValue && !isUndefVal(e.Value) && !isFuncVal(e.Value) {
+		*out = append(*out, ',', '"', 'v', 'a', 'l', 'u', 'e', '"', ':')
+		value.Encode(store, e.Value, out)
+	}
+	if e.HasValue2 && !isUndefVal(e.Value2) && !isFuncVal(e.Value2) {
+		*out = append(*out, ',', '"', 'v', 'a', 'l', 'u', 'e', '2', '"', ':')
+		value.Encode(store, e.Value2, out)
+	}
+	if e.HasIndex {
+		*out = append(*out, ',', '"', 'i', 'n', 'd', 'e', 'x', '"', ':')
+		*out = strconv.AppendInt(move *out, int64(e.Index), 10)
+	}
+	if e.HasType {
+		*out = append(*out, ',', '"', 't', 'y', 'p', 'e', '"', ':')
+		appendJSONText(out, e.Type)
+	}
+	if e.HasFunctionName {
+		*out = append(*out, ',', '"', 'f', 'u', 'n', 'c', 't', 'i', 'o', 'n', 'N', 'a', 'm', 'e', '"', ':')
+		appendJSONText(out, e.FunctionName)
+	}
+}
+func appendAnyError(out *Vec[byte], store *const value.Store, err error) {
+	if e := errors.As[eval.Error](err); e != nil {
+		appendEvalError(out, store, e)
+		return
+	}
+	if e := errors.As[parser.Error](err); e != nil {
+		appendParserError(out, e)
+		return
+	}
+	if e := errors.As[value.Error](err); e != nil {
+		appendJSONText(out, e.Code)
+		if e.Message != "" {
+			*out = append(*out, ',', '"', 'm', 'e', 's', 's', 'a', 'g', 'e', '"', ':')
+			appendJSONText(out, e.Message)
+		}
+		return
+	}
+	appendJSONText(out, "U0000")
+}
+
+// ---- ast ---------------------------------------------------------------------
+
+func processAstLine(line string, stdout *os.File) {
+	store := newEvalStore()
+	root, err := value.Decode(&store, []const byte(line))
+	if err != nil {
+		return
+	}
+	idVal, _ := store.ObjGet(root, []const byte("id"))
+	exprVal, ok := store.ObjGet(root, []const byte("expr"))
+	var expr Vec[byte]
+	if ok {
+		switch x := exprVal.(type) {
+		case value.Str:
+			expr = append(expr, store.Bytes(x)...)
+		default:
+		}
+	}
+	prog, perr := parser.Parse(expr[:])
+	var out Vec[byte]
+	out = append(out, '{', '"', 'i', 'd', '"', ':')
+	value.Encode(&store, idVal, &out)
+	if perr == nil {
+		out = append(out, ',', '"', 'a', 's', 't', '"', ':')
+		prog.WriteAST(&out)
+	} else {
+		out = append(out, ',', '"', 'c', 'o', 'd', 'e', '"', ':')
+		if pe := errors.As[parser.Error](perr); pe != nil {
+			appendParserError(&out, pe)
+		} else {
+			appendJSONText(&out, "E0000")
+		}
+	}
+	out = append(out, '}')
+	out = append(out, '\n')
+	stdout.Write(out[:])
+}
+
+// ---- batch -------------------------------------------------------------------
+
+func fieldInt(store *const value.Store, obj value.Val, key []const byte) (int64, bool) {
+	v, ok := store.ObjGet(obj, key)
+	if !ok {
+		return 0, false
+	}
+	switch x := v.(type) {
+	case value.Int:
+		return int64(x), true
+	case value.Num:
+		return int64(float64(x)), true
+	case value.Big:
+		f := value.ToFloat(store, v)
+		return int64(f), true
+	default:
+		return 0, false
+	}
+}
+
+type cliConfig struct {
+	profile jsonata.Profile
+	globals ?jsonata.Globals
+}
+
+func applyCLI(opts *jsonata.Options, cfg *const cliConfig) {
+	opts.Profile = cfg.profile
+	if g := cfg.globals; g != nil {
+		opts.Globals = g
+	}
+}
+
+unsafe @assume(Sendable, Shareable)
+type sessionRef struct {
+	s *jsonata.Session
+}
+
+func processBatchLine(line string, stdout *os.File, cfg *const cliConfig, sess *jsonata.Session, outBuf *Vec[byte]) {
+	sess.Reset()
+	if os.Getenv("JSONATA_POISON") != "" {
+		sess.Store().SetPoison(true)
+	}
+	var idVal value.Val
+	var expr Vec[byte]
+	var compileErr error
+	var compiled jsonata.Expr
+	var dataVal = value.Val.Undef
+	var bindings Vec[jsonata.Binding]
+	var opts jsonata.Options
+	{
+		store := sess.Store()
+		root, err := value.Decode(store, []const byte(line))
+		if err != nil {
+			return
+		}
+		idVal, _ = store.ObjGet(root, []const byte("id"))
+		exprVal, okE := store.ObjGet(root, []const byte("expr"))
+		if okE {
+			switch x := exprVal.(type) {
+			case value.Str:
+				expr = append(expr, store.Bytes(x)...)
+			default:
+			}
+		}
+		compiled, compileErr = jsonata.Compile(expr[:])
+		if compileErr == nil {
+			if dv, ok := store.ObjGet(root, []const byte("data")); ok {
+				dataVal = dv
+			}
+			if bv, ok := store.ObjGet(root, []const byte("bindings")); ok {
+				if bo, ok2 := valObj(bv); ok2 {
+					n := store.ObjLenAt(bo)
+					for i := 0; i < n; i++ {
+						e := store.ObjEntryAt(bo, i)
+						name := string(store.Bytes(e.Key))
+						bindings = append(bindings, jsonata.Binding{Name: name, Value: e.Val})
+					}
+				}
+			}
+			if d, ok := fieldInt(store, root, []const byte("depth")); ok && d > 0 {
+				opts.MaxDepth = int(d)
+			}
+			if t, ok := fieldInt(store, root, []const byte("timelimit")); ok && t > 0 {
+				opts.TimeLimitMs = t
+			}
+			if m, ok := fieldInt(store, root, []const byte("memlimit")); ok && m > 0 {
+				opts.MemoryLimit = int(m)
+			}
+			if n, ok := fieldInt(store, root, []const byte("now")); ok {
+				opts.NowMillis = n
+				opts.NowSet = true
+			}
+		}
+	}
+	out := outBuf
+	out.Truncate(0)
+	*out = append(*out, '{', '"', 'i', 'd', '"', ':')
+	{
+		store := sess.Store()
+		value.Encode(store, idVal, out)
+	}
+	if compileErr != nil {
+		*out = append(*out, ',', '"', 'e', 'r', 'r', 'o', 'r', '"', ':', '{', '"', 'c', 'o', 'd', 'e', '"', ':')
+		{
+			store := sess.Store()
+			appendAnyError(out, store, compileErr)
+		}
+		*out = append(*out, '}', '}', '\n')
+		stdout.Write(out[:])
+		return
+	}
+	opts.StackBudgetBytes = evalStackBytes - (4 << 20)
+	applyCLI(&opts, cfg)
+	var res value.Val = value.Val.Undef
+	var evalErr error = nil
+	sref := sessionRef{s: sess}
+	thread.OnStack(evalStackBytes, func() {
+		res, evalErr = sref.s.Evaluate(&compiled, dataVal, bindings[:], opts)
+	})
+	if evalErr != nil {
+		*out = append(*out, ',', '"', 'e', 'r', 'r', 'o', 'r', '"', ':', '{', '"', 'c', 'o', 'd', 'e', '"', ':')
+		{
+			store := sess.Store()
+			appendAnyError(out, store, evalErr)
+		}
+		*out = append(*out, '}', '}', '\n')
+		stdout.Write(out[:])
+		return
+	}
+	if isUndefVal(res) || isFuncVal(res) {
+		*out = append(*out, ',', '"', 'u', 'n', 'd', 'e', 'f', 'i', 'n', 'e', 'd', '"', ':', 't', 'r', 'u', 'e')
+	} else {
+		*out = append(*out, ',', '"', 'r', 'e', 's', 'u', 'l', 't', '"', ':')
+		{
+			store := sess.Store()
+			value.Encode(store, res, out)
+		}
+	}
+	*out = append(*out, '}', '\n')
+	stdout.Write(out[:])
+}
+
+func valObj(v value.Val) (uint32, bool) {
+	switch x := v.(type) {
+	case value.Obj:
+		return uint32(x), true
+	default:
+		return 0, false
+	}
+}
+
+// ---- eval --------------------------------------------------------------------
+
+func isSpaceByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v'
+}
+
+func processEval(expr []const byte, stdin *os.File, stdout *os.File, stderr *os.File, cfg *const cliConfig) int {
+	compiled, cerr := jsonata.Compile(expr)
+	if cerr != nil {
+		stderr.WriteString(cerr.Error() + "\n")
+		return 1
+	}
+	reader := bufio.NewReader(stdin)
+	var in Vec[byte]
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			in = append(in, []const byte(line)...)
+		}
+		if err != nil {
+			break
+		}
+	}
+	hasData := false
+	for i := 0; i < len(in); i++ {
+		if !isSpaceByte(in[i]) {
+			hasData = true
+			break
+		}
+	}
+	store := newEvalStore()
+	input := value.Val.Undef
+	if hasData {
+		v, derr := value.Decode(&store, in[:])
+		if derr != nil {
+			stderr.WriteString(derr.Error() + "\n")
+			return 1
+		}
+		input = v
+	}
+	var bindings Vec[jsonata.Binding]
+	var opts jsonata.Options
+	opts.StackBudgetBytes = evalStackBytes - (4 << 20)
+	applyCLI(&opts, cfg)
+	var res value.Val = value.Val.Undef
+	var evalErr error = nil
+	thread.OnStack(evalStackBytes, func() {
+		res, evalErr = compiled.Evaluate(&store, input, bindings[:], opts)
+	})
+	if evalErr != nil {
+		stderr.WriteString(evalErr.Error() + "\n")
+		return 1
+	}
+	if isUndefVal(res) || isFuncVal(res) {
+		return 0
+	}
+	var out Vec[byte]
+	value.Encode(&store, res, &out)
+	out = append(out, '\n')
+	stdout.Write(out[:])
+	return 0
+}
+
+func parseCLI(args []const string) (cliConfig, string, string, error) {
+	cfg := cliConfig{profile: jsonata.ProfileStandard}
+	cmd := ""
+	expr := ""
+	var bindingsDir string
+	hasBindings := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if strings.HasPrefix(arg, "--") {
+			body := arg[2:]
+			name, val, hasEq := strings.Cut(body, "=")
+			if name != "profile" && name != "bindings" {
+				return cfg, "", "", errors.New("unknown flag: --" + name)
+			}
+			if !hasEq {
+				if i+1 >= len(args) {
+					return cfg, "", "", errors.New("flag needs a value: --" + name)
+				}
+				i++
+				val = args[i]
+			}
+			if len(val) == 0 {
+				return cfg, "", "", errors.New("empty value for --" + name)
+			}
+			if name == "profile" {
+				switch strings.ToLower(val) {
+				case "standard":
+					cfg.profile = jsonata.ProfileStandard
+				case "decimal":
+					cfg.profile = jsonata.ProfileDecimal
+				default:
+					return cfg, "", "", errors.New("invalid --profile: " + val + " (want standard or decimal)")
+				}
+			} else {
+				bindingsDir = val
+				hasBindings = true
+			}
+			continue
+		}
+		if len(cmd) == 0 {
+			cmd = arg
+		} else if cmd == "eval" && len(expr) == 0 {
+			expr = arg
+		} else {
+			return cfg, "", "", errors.New("unexpected argument: " + arg)
+		}
+	}
+	if len(cmd) == 0 {
+		return cfg, "", "", errors.New("usage: jsonata ast|batch|eval")
+	}
+	if cmd != "ast" && cmd != "batch" && cmd != "eval" {
+		return cfg, "", "", errors.New("usage: jsonata ast|batch|eval")
+	}
+	if cmd == "eval" && len(expr) == 0 {
+		return cfg, "", "", errors.New("usage: jsonata eval EXPR")
+	}
+	if hasBindings {
+		g, gerr := jsonata.LoadGlobals(bindingsDir)
+		if gerr != nil {
+			return cfg, "", "", errors.New("invalid --bindings: " + gerr.Error())
+		}
+		cfg.globals = g
+	}
+	return cfg, cmd, expr, nil
+}
+
+func main() {
+	args := os.Args()
+	if len(args) < 2 {
+		stderr := os.Stderr()
+		stderr.WriteString("usage: jsonata ast|batch|eval\n")
+		os.Exit(2)
+	}
+	cfg, cmd, expr, perr := parseCLI(args[1:])
+	if perr != nil {
+		se := os.Stderr()
+		se.WriteString("jsonata: " + perr.Error() + "\n")
+		os.Exit(2)
+	}
+	stdin := os.Stdin()
+	stdout := os.Stdout()
+	if cmd == "eval" {
+		code := processEval([]const byte(expr), &stdin, &stdout, &os.Stderr(), &cfg)
+		os.Exit(code)
+	}
+	reader := bufio.NewReader(&stdin)
+	var batchSess jsonata.Session
+	var batchOut Vec[byte]
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			if cmd == "ast" {
+				processAstLine(line, &stdout)
+			} else {
+				processBatchLine(line, &stdout, &cfg, &batchSess, &batchOut)
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+}

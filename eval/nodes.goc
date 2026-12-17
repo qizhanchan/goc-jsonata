@@ -1,0 +1,303 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func (it *Interp) evalLiteral(prog *const parser.Program, progId uint32, n *const parser.Node) (value.Val, error) {
+	switch n.Kind() {
+	case parser.TString:
+		h, err := it.progStr(prog, progId, n.Value)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		return value.Val.Str(h), nil
+	case parser.TNumber:
+		num := prog.NumValue(n)
+		switch x := num.(type) {
+		case value.Big:
+			h, err := it.progStr(prog, progId, x)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			return value.Val.Big(h), nil
+		default:
+			return num, nil
+		}
+	case parser.TValue:
+		switch n.ValKind() {
+		case 1:
+			return value.Val.Bool(false), nil
+		case 2:
+			return value.Val.Bool(true), nil
+		default:
+			return value.Val.Null, nil
+		}
+	}
+	return value.Val.Undef, nil
+}
+
+// pushLookup looks key up in one array element and pushes the result, or the
+// elements of an array result.
+func (it *Interp) pushLookup(input value.Val, key []const byte) {
+	switch x := input.(type) {
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			it.pushLookup(it.store.ArrAt(x, i), key)
+		}
+	case value.Obj:
+		if v, ok := it.store.ObjGet(input, key); ok {
+			it.pushFlat(v)
+		}
+	case value.Func:
+		if m, ok := it.momentOf(input); ok {
+			if id, ok2 := momentMethodByName(key); ok2 {
+				mv := it.newMomentMethodValue(m, id)
+				it.pushVal(mv)
+			}
+		}
+	default:
+	}
+}
+
+// lookupValue implements $lookup/name evaluation on one value.
+func (it *Interp) lookupValue(input value.Val, key []const byte) (value.Val, error) {
+	switch x := input.(type) {
+	case value.Arr:
+		base := len(it.vals)
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			it.pushLookup(it.store.ArrAt(x, i), key)
+		}
+		return it.putVals(base, value.FlagSequence)
+	case value.Obj:
+		if v, ok := it.store.ObjGet(input, key); ok {
+			return v, nil
+		}
+		return value.Val.Undef, nil
+	case value.Func:
+		if m, ok := it.momentOf(input); ok {
+			if id, ok2 := momentMethodByName(key); ok2 {
+				return it.newMomentMethodValue(m, id), nil
+			}
+		}
+		return value.Val.Undef, nil
+	default:
+		return value.Val.Undef, nil
+	}
+}
+
+func (it *Interp) evalName(prog *const parser.Program, n *const parser.Node, input value.Val) (value.Val, error) {
+	key := prog.Text.Bytes(n.Value)
+	return it.lookupValue(input, key)
+}
+
+func (it *Interp) evalVariable(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	if n.Value.Len == 0 {
+		if it.isArr(input) && it.flag(input, value.FlagOuterWrapper) && it.store.ArrLen(input) > 0 {
+			return it.store.ArrGet(input, 0), nil
+		}
+		return input, nil
+	}
+	sym := it.globalSym(progId, n.Sym)
+	if v, ok := it.lookupSym(env, sym); ok {
+		return v, nil
+	}
+	return value.Val.Undef, nil
+}
+
+func (it *Interp) flattenInto(v value.Val, out *Vec[value.Val]) {
+	switch x := v.(type) {
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		for i := 0; i < n; i++ {
+			it.flattenInto(it.store.ArrAt(x, i), out)
+		}
+	default:
+		*out = append(*out, v)
+	}
+}
+
+func (it *Interp) evalWildcard(input value.Val) (value.Val, error) {
+	var results Vec[value.Val]
+	// The reference joins an array member with Array.concat, which gives a plain
+	// array: from then on a single result is not unwrapped.
+	flags := value.FlagSequence
+	in := input
+	if it.isArr(in) && it.flag(in, value.FlagOuterWrapper) && it.store.ArrLen(in) > 0 {
+		in = it.store.ArrGet(in, 0)
+	}
+	switch x := in.(type) {
+	case value.Obj:
+		cnt := it.store.ObjLenAt(x)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			if it.isArr(e.Val) {
+				it.flattenInto(e.Val, &results)
+				flags = 0
+			} else {
+				results = append(results, e.Val)
+			}
+		}
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			v := it.store.ArrAt(x, i)
+			if it.isArr(v) {
+				it.flattenInto(v, &results)
+				flags = 0
+			} else {
+				results = append(results, v)
+			}
+		}
+	default:
+	}
+	rv, err := it.store.PutArr(results[:], flags)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) recurseDescendants(v value.Val, out *Vec[value.Val]) error {
+	if err := it.checkTime(); err != nil {
+		return err
+	}
+	switch x := v.(type) {
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			if err := it.recurseDescendants(it.store.ArrAt(x, i), out); err != nil {
+				return err
+			}
+		}
+		return nil
+	case value.Obj:
+		*out = append(*out, v)
+		cnt := it.store.ObjLenAt(x)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			if err := it.recurseDescendants(e.Val, out); err != nil {
+				return err
+			}
+		}
+		return nil
+	case value.Func:
+		return nil
+	default:
+		*out = append(*out, v)
+		return nil
+	}
+}
+
+func (it *Interp) evalDescendants(input value.Val) (value.Val, error) {
+	if isUndef(input) {
+		return value.Val.Undef, nil
+	}
+	var out Vec[value.Val]
+	if err := it.recurseDescendants(input, &out); err != nil {
+		return value.Val.Undef, err
+	}
+	if len(out) == 1 {
+		return out[0], nil
+	}
+	rv, err := it.store.PutArr(out[:], value.FlagSequence)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) evalParent(prog *const parser.Program, n *const parser.Node, env uint32) (value.Val, error) {
+	slot := prog.NodeSlot(n)
+	if int(slot) >= len(prog.Slots) {
+		return value.Val.Undef, nil
+	}
+	lbl := prog.Text.Bytes(prog.Slots[int(slot)].Label)
+	if v, ok := it.lookupName(env, lbl); ok {
+		return v, nil
+	}
+	return value.Val.Undef, nil
+}
+
+func (it *Interp) evalBlock(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	frame := it.newFrame(env)
+	exprs := it.idList(prog, n.List)
+	result := value.Val.Undef
+	for i := 0; i < len(exprs); i++ {
+		v, err := it.evaluate(prog, progId, exprs[i], input, frame)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		result = v
+	}
+	return result, nil
+}
+
+func (it *Interp) evalBind(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	v, err := it.evaluate(prog, progId, n.Child1, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if int(n.Child0) < len(prog.Nodes) {
+		lhs := &prog.Nodes[int(n.Child0)]
+		sym := it.globalSym(progId, lhs.Sym)
+		it.bindSym(env, sym, v)
+	}
+	return v, nil
+}
+
+func (it *Interp) evalCondition(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	rb := it.beginRollback()
+	cond, err := it.evaluate(prog, progId, n.Child0, input, env)
+	if err != nil {
+		it.endRollback(rb, false)
+		return value.Val.Undef, err
+	}
+	truth, err := it.booleanValue(cond)
+	if err != nil {
+		it.endRollback(rb, false)
+		return value.Val.Undef, err
+	}
+	it.endRollback(rb, true)
+	if truth {
+		if n.Child1 == parser.NoNode {
+			return value.Val.Undef, nil
+		}
+		return it.evaluate(prog, progId, n.Child1, input, env)
+	}
+	if n.Child2 != parser.NoNode {
+		return it.evaluate(prog, progId, n.Child2, input, env)
+	}
+	return value.Val.Undef, nil
+}
+
+func (it *Interp) evalTemplate(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	parts := it.partList(prog, n.List)
+	base := len(it.text)
+	for i := 0; i < len(parts); i++ {
+		part := parts[i]
+		if part.IsText {
+			it.text = append(it.text, prog.Text.Bytes(part.Text)...)
+			continue
+		}
+		v, err := it.evaluate(prog, progId, part.Expr, input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		sv, err := it.castString(v)
+		if err != nil {
+			err = it.withInfo(err, int(part.Pos), part.Pos != parser.NoPos, "{", true, true)
+			return value.Val.Undef, err
+		}
+		it.text = append(it.text, it.store.Bytes(sv)...)
+	}
+	h, err := it.store.PutBytes(it.text[base:])
+	it.text.Truncate(base)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}

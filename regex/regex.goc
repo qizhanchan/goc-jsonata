@@ -1,0 +1,177 @@
+// Package regex implements JavaScript regular expressions for JSONata.
+//
+// Supported syntax: the ECMAScript (non-unicode-flag) regular expression
+// syntax with the flags i, m, s, u, g and y. The g flag is accepted and
+// ignored: the caller loops over matches. y makes a match only at the start
+// offset. Searching uses leftmost-first (Perl/JavaScript) semantics, including
+// lookahead, lookbehind, backreferences, named groups and lazy quantifiers.
+//
+// The text is UTF-8. Unlike JavaScript without the u flag, every code point is
+// treated as one character: a non-BMP character is a single character, not two
+// UTF-16 code units. Lone surrogates may appear as 3-byte WTF-8 sequences.
+// Offsets reported by Find are byte offsets in the text.
+//
+// Compile produces an immutable Regex; Find uses a Scratch for all work space.
+// FindWith takes an explicit Scratch so repeated calls on the same thread do
+// not allocate once the scratch buffers exist. Find is the wrapper that uses
+// a fresh Scratch.
+package regex
+
+import "strconv"
+
+// Error is a regex compile or execution error. Code is "U1004" when a
+// backtracking pattern exceeds its step budget, and "S0300" for an invalid
+// pattern or an unsupported or oversized pattern.
+type Error struct {
+	Code    string
+	Message string
+}
+
+func (e *const Error) Error() string {
+	if e.Code == "" {
+		return e.Message
+	}
+	if e.Message == "" {
+		return e.Code
+	}
+	return e.Code + ": " + e.Message
+}
+
+// CodeTooExpensive is the error code returned when a pattern with
+// backreferences or lookaround uses up its step budget.
+const CodeTooExpensive = "U1004"
+
+// CodeSyntax is the error code for a pattern that cannot be compiled.
+const CodeSyntax = "S0300"
+
+// Span is a byte range [Start, End). Start is -1 for a group that did not
+// participate in the match.
+type Span struct {
+	Start int
+	End   int
+}
+
+// Match is the result of Find. Groups does not include group 0 (the whole
+// match); its spans correspond to the capturing groups in opening-parenthesis
+// order.
+type Match struct {
+	Start  int
+	End    int
+	Groups Vec[Span]
+}
+
+type Flags struct {
+	icase     bool
+	multiline bool
+	dotall    bool
+	unicode   bool
+	sticky    bool
+}
+
+// Regex is a compiled regular expression. It is immutable after Compile and
+// may be used concurrently from several threads through *const Regex; each
+// thread needs its own Scratch.
+type Regex struct {
+	code      Vec[Inst]
+	classes   Vec[Class]
+	ngroups   int
+	numRegs   int
+	numLoops  int
+	flags     Flags
+	hasBackref bool
+	hasLook   bool
+	useMemo   bool
+	splitIndex Vec[int]
+	numSplits int
+
+	// Literal prefix and first-byte set (256 bits) used by the search loop.
+	hasPrefix      bool
+	prefix         Vec[byte]
+	prefixFail     Vec[int]
+	startBytes     [256]byte
+	useStartFilter bool
+	nullable       bool
+}
+
+func syntaxErr(msg string) error {
+	return new(Error{Code: CodeSyntax, Message: msg})
+}
+
+func errAt(msg string, pos int) error {
+	return new(Error{Code: CodeSyntax, Message: msg + " at offset " + strconv.Itoa(pos)})
+}
+
+// wf8Decode decodes one UTF-8/WTF-8 code point at b[pos]. Invalid bytes decode
+// as U+FFFD with size 1.
+func wf8Decode(b []const byte, pos int) (rune, int) {
+	if pos >= len(b) {
+		return 0xFFFD, 0
+	}
+	c := b[pos]
+	if c < 0x80 {
+		return rune(c), 1
+	}
+	// 3-byte WTF-8 surrogate
+	if c == 0xED && pos+2 < len(b) && b[pos+1] >= 0xA0 && b[pos+1] <= 0xBF && b[pos+2]&0xC0 == 0x80 {
+		r := (int(c)&0x0F)<<12 | (int(b[pos+1])&0x3F)<<6 | int(b[pos+2]&0x3F)
+		return rune(r), 3
+	}
+	if c >= 0xC2 && c <= 0xDF && pos+1 < len(b) && b[pos+1]&0xC0 == 0x80 {
+		r := (int(c)&0x1F)<<6 | int(b[pos+1]&0x3F)
+		return rune(r), 2
+	}
+	if c >= 0xE0 && c <= 0xEF && pos+2 < len(b) && b[pos+1]&0xC0 == 0x80 && b[pos+2]&0xC0 == 0x80 {
+		r := (int(c)&0x0F)<<12 | (int(b[pos+1])&0x3F)<<6 | int(b[pos+2]&0x3F)
+		if r >= 0xD800 && r <= 0xDFFF {
+			return 0xFFFD, 1
+		}
+		return rune(r), 3
+	}
+	if c >= 0xF0 && c <= 0xF4 && pos+3 < len(b) && b[pos+1]&0xC0 == 0x80 && b[pos+2]&0xC0 == 0x80 && b[pos+3]&0xC0 == 0x80 {
+		r := (int(c)&0x07)<<18 | (int(b[pos+1])&0x3F)<<12 | (int(b[pos+2])&0x3F)<<6 | int(b[pos+3]&0x3F)
+		if r >= 0x10000 && r <= 0x10FFFF {
+			return rune(r), 4
+		}
+	}
+	return 0xFFFD, 1
+}
+
+func wf8DecodeBack(b []const byte, pos int) (rune, int) {
+	if pos <= 0 {
+		return 0xFFFD, 0
+	}
+	// Walk back over continuation bytes (at most 3).
+	start := pos - 1
+	n := 0
+	for start > 0 && b[start]&0xC0 == 0x80 && n < 3 {
+		start--
+		n++
+	}
+	r, size := wf8Decode(b, start)
+	if size == 0 || start+size != pos {
+		// Invalid sequence: consume the single byte before pos.
+		return 0xFFFD, 1
+	}
+	return r, size
+}
+
+func appendWF8(out *Vec[byte], r rune) {
+	u := int(r)
+	if u < 0 {
+		u = 0xFFFD
+	}
+	if u < 0x80 {
+		*out = append(*out, byte(u))
+		return
+	}
+	if u < 0x800 {
+		*out = append(*out, byte(0xC0|(u>>6)), byte(0x80|(u&0x3F)))
+		return
+	}
+	if u < 0x10000 {
+		// Surrogates are 3-byte WTF-8, matching the rest of the project.
+		*out = append(*out, byte(0xE0|(u>>12)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+		return
+	}
+	*out = append(*out, byte(0xF0|(u>>18)), byte(0x80|((u>>12)&0x3F)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+}

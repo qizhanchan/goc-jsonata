@@ -1,0 +1,127 @@
+package parser
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+func mustParse(t *testing.T, expr string) Program {
+	t.Helper()
+	prog, err := Parse([]const byte(expr))
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", expr, err)
+	}
+	return move prog
+}
+
+func astText(t *testing.T, expr string) string {
+	t.Helper()
+	prog := mustParse(t, expr)
+	var out Vec[byte]
+	prog.WriteAST(&out)
+	return string(out[:])
+}
+
+func parseError(t *testing.T, expr string) Error {
+	t.Helper()
+	_, err := Parse([]const byte(expr))
+	if err == nil {
+		t.Fatalf("Parse(%q): want error, got nil", expr)
+	}
+	e := errors.As[Error](err)
+	if e == nil {
+		t.Fatalf("Parse(%q): error %v is not parser.Error", expr, err)
+		return Error{}
+	}
+	return *e
+}
+
+func TestParseSimpleAST(t *testing.T) {
+	got := astText(t, "a+1")
+	want := `{"type":"binary","value":"+","position":2,"lhs":{"type":"path","steps":[{"type":"name","value":"a","position":1}]},"rhs":{"type":"number","value":1,"position":3}}`
+	if got != want {
+		t.Errorf("a+1:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestParseBindApplyTemplateAndSignature(t *testing.T) {
+	if got := astText(t, "($a := 1; $a)"); !strings.Contains(got, `"type":"bind"`) {
+		t.Errorf("bind AST missing type bind: %s", got)
+	}
+	if got := astText(t, "a ~> $f()"); !strings.Contains(got, `"type":"apply"`) {
+		t.Errorf("apply AST missing type apply: %s", got)
+	}
+	if got := astText(t, "«Hello, {name}»"); !strings.Contains(got, `"parts":["Hello, ",{"expression"`) {
+		t.Errorf("template parts wrong: %s", got)
+	}
+	if got := astText(t, "λ($x)<n:n>{$x}"); !strings.Contains(got, `"signature":"<n:n>"`) {
+		t.Errorf("lambda signature missing: %s", got)
+	}
+	prog := mustParse(t, "λ($x)<n:n>{$x}")
+	if !prog.HasSignature(prog.Root) {
+		t.Errorf("parsed signature not retained on lambda node")
+	}
+}
+
+func TestParseErrors(t *testing.T) {
+	e := parseError(t, "1=")
+	if e.Code != "S0207" || !e.HasPosition || e.Position != 2 || e.Token.Kind != 1 || e.Token.Str != "(end)" {
+		t.Errorf("1= error = %+v", e)
+	}
+	e = parseError(t, "[1:2]")
+	if e.Code != "S0202" || e.Position != 3 || e.Token.Str != ":" {
+		t.Errorf("[1:2] error = %+v", e)
+	}
+	e = parseError(t, "%")
+	if e.Code != "S0217" || e.HasPosition || e.Token.Str != "parent" {
+		t.Errorf("%% error = %+v", e)
+	}
+	e = parseError(t, "2:=1")
+	if e.Code != "S0212" || e.Position != 1 || e.Token.Kind != 2 || e.Token.Num != 2 {
+		t.Errorf("2:=1 error = %+v", e)
+	}
+	e = parseError(t, "λ($arg)<n<n>>{$arg}")
+	if e.Code != "S0401" || !e.HasPosition {
+		t.Errorf("S0401 error = %+v", e)
+	}
+	// Regex flags are exported in JS RegExp.flags canonical order.
+	if got := astText(t, "/hat/i"); !strings.Contains(got, `"flags":"gi"`) {
+		t.Errorf("regex flags = %s", got)
+	}
+}
+
+func TestParseNestingLimitU1003(t *testing.T) {
+	// 500 parens stays within the limit (the suite goes to depth 500).
+	t.Run("500 accepted", func(t *testing.T) {
+		var b Vec[byte]
+		for i := 0; i < 500; i++ {
+			b = append(b, '(')
+		}
+		b = append(b, '1')
+		for i := 0; i < 500; i++ {
+			b = append(b, ')')
+		}
+		if _, err := Parse(b[:]); err != nil {
+			t.Fatalf("500 nested parens rejected: %v", err)
+		}
+	})
+	t.Run("too deep is U1003", func(t *testing.T) {
+		var b Vec[byte]
+		for i := 0; i < MaxExprDepth+5; i++ {
+			b = append(b, '(')
+		}
+		b = append(b, '1')
+		for i := 0; i < MaxExprDepth+5; i++ {
+			b = append(b, ')')
+		}
+		_, err := Parse(b[:])
+		if err == nil {
+			t.Fatalf("over-deep expression accepted")
+		}
+		e := errors.As[Error](err)
+		if e == nil || e.Code != "U1003" {
+			t.Fatalf("over-deep error = %v, want U1003", err)
+		}
+	})
+}

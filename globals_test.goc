@@ -1,0 +1,188 @@
+package jsonata
+
+import (
+	"os"
+	"path/filepath"
+	"queue"
+	"strconv"
+	"testing"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-jsonata/eval"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func makeTableJSON(rows int) string {
+	var b Vec[byte]
+	b = append(b, '[')
+	for i := 0; i < rows; i++ {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, `{"code":"C`...)
+		b = append(b, []const byte(strconv.Itoa(i))...)
+		b = append(b, `","name":"Country Name `...)
+		b = append(b, []const byte(strconv.Itoa(i))...)
+		b = append(b, `","flag":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}`...)
+	}
+	b = append(b, ']')
+	return string(b[:])
+}
+
+func TestGlobalsLoadInstallAndConcurrency(t *testing.T) {
+	dir, err := os.MkdirTemp("", "jsonata-globals-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	table := makeTableJSON(650)
+	if len(table) < 70*1024 {
+		t.Fatalf("table too small: %d", len(table))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "table.json"), table, 0644); err != nil {
+		t.Fatalf("write table: %v", err)
+	}
+	small := `{"k":[1,2,3],"big":9007199254740993,"o":{`
+	for i := 0; i < 24; i++ {
+		if i > 0 {
+			small += ","
+		}
+		small += `"k` + strconv.Itoa(i) + `":` + strconv.Itoa(i)
+	}
+	small += `}}`
+	if err := os.WriteFile(filepath.Join(dir, "small.json"), small, 0644); err != nil {
+		t.Fatalf("write small: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ignored.txt"), `not json`, 0644); err != nil {
+		t.Fatalf("write ignored: %v", err)
+	}
+	g, gerr := LoadGlobals(dir)
+	if gerr != nil {
+		t.Fatalf("LoadGlobals: %v", gerr)
+		return
+	}
+	expr, cerr := Compile([]const byte(`[$count($table), $table[1].code, $small.k[2], $small.big, $small.o.k17]`))
+	if cerr != nil {
+		t.Fatalf("Compile: %v", cerr)
+	}
+	opts := Options{Globals: g}
+	out, defined, eerr := expr.EvaluateJSON([]const byte(`{}`), []const Binding{}, opts)
+	if eerr != nil || !defined {
+		t.Fatalf("EvaluateJSON: %v defined=%v", eerr, defined)
+	}
+	if string(out[:]) != `[650,"C1",3,9007199254740993,17]` {
+		t.Fatalf("globals result = %s", string(out[:]))
+	}
+	// Repeated evaluation on fresh stores checks handle relocation.
+	for i := 0; i < 3; i++ {
+		out, defined, eerr = expr.EvaluateJSON([]const byte(`{}`), []const Binding{}, opts)
+		if eerr != nil || !defined || string(out[:]) != `[650,"C1",3,9007199254740993,17]` {
+			t.Fatalf("repeat %d: %s defined=%v err=%v", i, string(out[:]), defined, eerr)
+		}
+	}
+	// Explicit bindings override globals.
+	bexpr, berr := Compile([]const byte(`$small`))
+	if berr != nil {
+		t.Fatalf("Compile override: %v", berr)
+	}
+	store := value.NewStore(0)
+	ov, derr := value.Decode(&store, []const byte(`7`))
+	if derr != nil {
+		t.Fatalf("decode override: %v", derr)
+	}
+	res, verr := bexpr.Evaluate(&store, value.Val.Undef, []const Binding{{Name: "small", Value: ov}}, opts)
+	if verr != nil {
+		t.Fatalf("override evaluate: %v", verr)
+	}
+	var eb Vec[byte]
+	value.Encode(&store, res, &eb)
+	if string(eb[:]) != "7" {
+		t.Fatalf("override result = %s", string(eb[:]))
+	}
+	// Only referenced tables are installed: a large memory limit test where
+	// the unreferenced 70KB table would overflow.
+	tinyExpr, terr := Compile([]const byte(`$small.k[0]`))
+	if terr != nil {
+		t.Fatalf("Compile tiny: %v", terr)
+	}
+	out, defined, eerr = tinyExpr.EvaluateJSON([]const byte(`{}`), []const Binding{}, Options{Globals: g, MemoryLimit: 2048})
+	if eerr != nil || !defined || string(out[:]) != "1" {
+		t.Fatalf("tiny eval: %s defined=%v err=%v", string(out[:]), defined, eerr)
+	}
+	// Concurrent evaluations share the same immutable tables.
+	q := queue.New[string](8)
+	thread.Parallel(4, func(tid int) {
+		ok := true
+		for k := 0; k < 8; k++ {
+			o, d, e := expr.EvaluateJSON([]const byte(`{}`), []const Binding{}, opts)
+			if e != nil || !d || string(o[:]) != `[650,"C1",3,9007199254740993,17]` {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			q.Send("ok")
+		} else {
+			q.Send("bad")
+		}
+	})
+	// drain exactly 4 results; Parallel may block send only beyond capacity
+	for i := 0; i < 4; i++ {
+		x := q.Recv() ?? ""
+		if x != "ok" {
+			t.Fatalf("concurrent evaluation failed")
+		}
+	}
+	// Install cost for the >70KB table must stay below 50 microseconds.
+	single, serr := Compile([]const byte(`$count($table)`))
+	if serr != nil {
+		t.Fatalf("Compile single: %v", serr)
+	}
+	// warmup
+	_, _, _ = single.EvaluateJSON([]const byte(`{}`), []const Binding{}, opts)
+	const N = 200
+	start := time.Now()
+	for i := 0; i < N; i++ {
+		o, d, e := single.EvaluateJSON([]const byte(`{}`), []const Binding{}, opts)
+		if e != nil || !d || string(o[:]) != "650" {
+			t.Fatalf("perf eval %d: %s defined=%v err=%v", i, string(o[:]), d, e)
+		}
+	}
+	elapsedNs := time.Now().UnixNano() - start.UnixNano()
+	us := elapsedNs / int64(N) / 1000
+	t.Logf("globals table %d bytes: %d ns/eval average full EvalJSON (%d us/eval)", len(table), elapsedNs/int64(N), us)
+	start = time.Now()
+	for i := 0; i < N; i++ {
+		st := value.NewStore(0)
+		var inst Vec[eval.Binding]
+		ierr := g.install(&single.prog, single.refs[:], &st, &inst)
+		if ierr != nil || len(inst) != 1 {
+			t.Fatalf("install perf %d: n=%d err=%v", i, len(inst), ierr)
+		}
+	}
+	instNs := time.Now().UnixNano() - start.UnixNano()
+	instUs := instNs / int64(N) / 1000
+	t.Logf("globals table %d bytes: install %d ns/eval average (%d us/eval)", len(table), instNs/int64(N), instUs)
+	if instUs >= 50 {
+		t.Fatalf("globals install cost %d us/eval >= 50 us", instUs)
+	}
+}
+
+func TestGlobalsValidation(t *testing.T) {
+	badName, _ := os.MkdirTemp("", "jsonata-gbadname-")
+	_ = os.WriteFile(filepath.Join(badName, "bad-name.json"), "{}", 0644)
+	if _, err := LoadGlobals(badName); err == nil {
+		t.Fatalf("invalid binding name accepted")
+	}
+	badJSON, _ := os.MkdirTemp("", "jsonata-gbadjson-")
+	_ = os.WriteFile(filepath.Join(badJSON, "t.json"), "{bad", 0644)
+	if _, err := LoadGlobals(badJSON); err == nil {
+		t.Fatalf("invalid JSON accepted")
+	}
+	if _, err := LoadGlobals(""); err == nil {
+		t.Fatalf("empty dir accepted")
+	}
+	if _, err := LoadGlobals("/definitely/not/a/real/dir"); err == nil {
+		t.Fatalf("missing dir accepted")
+	}
+}

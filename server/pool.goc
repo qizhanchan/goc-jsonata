@@ -1,0 +1,367 @@
+package server
+
+import (
+	"errors"
+	"exec"
+	"mem"
+	"queue"
+	"sync"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsonata"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// WorkerStackBytes is the stack size of each evaluation worker (at least
+// 64 MiB: deeply recursive JSONata rules and the parser run there).
+const WorkerStackBytes = 64 << 20
+
+// Job kinds.
+const (
+	JobEvalRule  uint8 = 1
+	JobEvalDebug uint8 = 2
+	JobPutRule   uint8 = 3
+)
+
+// WireError is the JSON error body carried from a worker to the HTTP thread.
+type WireError struct {
+	Code        string
+	Message     string
+	Position    int
+	HasPosition bool
+	Token       string
+	HasToken    bool
+}
+
+// JobResult is the outcome of one worker job.
+type JobResult struct {
+	Status  int
+	Defined bool
+	Output  Vec[byte]
+	Version int64
+	Err     WireError
+}
+
+// Job is one queued task. Rule evaluations carry either a reference-counted
+// latest snapshot or the rule name/version to acquire in the worker.
+unsafe @assume(Sendable)
+type Job struct {
+	ID          uint64
+	Kind        uint8
+	Rule        string
+	HasRule     bool
+	Version     int64
+	UseSnapshot bool
+	Comp        Compiled
+	Input       Vec[byte]
+	Opts        jsonata.Options
+	Slot        sync.Mutex[?JobResult]
+	Done        exec.Signal
+	Cancel      sync.Mutex[bool]
+}
+
+type jobQState struct {
+	items  Vec[Job]
+	closed bool
+	cap    int
+	nextID uint64
+}
+
+// jobQueue is a bounded queue that can also cancel (remove) a queued job by
+// id, freeing its slot immediately when a client disconnects.
+type jobQueue struct {
+	m    sync.Mutex[jobQState]
+	wake queue.Queue[struct{}]
+}
+
+func newJobQueue(capacity int) jobQueue {
+	wake := queue.New[struct{}](capacity + 1)
+	return jobQueue{
+		m:    sync.NewMutex[jobQState](jobQState{cap: capacity}),
+		wake: wake,
+	}
+}
+
+func (q *const jobQueue) NewID() uint64 {
+	id := uint64(0)
+	q.m.With(func(st *jobQState) {
+		id = st.nextID
+		st.nextID++
+	})
+	return id
+}
+
+func (q *const jobQueue) TryPush(move j Job) ?Job {
+	var leftover ?Job = move j
+	accepted := false
+	q.m.With(func(st *jobQState) {
+		if st.closed || len(st.items) >= st.cap {
+			return
+		}
+		if x := mem.Take(&leftover); x != nil {
+			st.items = append(st.items, move x)
+			accepted = true
+		}
+	})
+	if accepted {
+		_ = q.wake.TrySend(struct{}{})
+	}
+	return leftover
+}
+
+func (q *const jobQueue) Cancel(id uint64) {
+	q.m.With(func(st *jobQState) {
+		for i := len(st.items) - 1; i >= 0; i-- {
+			if st.items[i].ID == id {
+				_ = st.items.Remove(i)
+			}
+		}
+	})
+}
+
+func (q *const jobQueue) Take() ?Job {
+	for {
+		var got ?Job
+		closed := false
+		q.m.With(func(st *jobQState) {
+			if len(st.items) > 0 {
+				x := st.items.Remove(0)
+				got = move x
+			} else if st.closed {
+				closed = true
+			}
+		})
+		if got != nil {
+			return got
+		}
+		if closed {
+			return nil
+		}
+		recv := q.wake.Recv()
+		if recv == nil {
+			// Closed: check the queue once more.
+		}
+	}
+}
+
+func (q *const jobQueue) Close() {
+	q.m.With(func(st *jobQState) { st.closed = true })
+	q.wake.Close()
+}
+
+func (q *const jobQueue) Len() int {
+	n := 0
+	q.m.With(func(st *jobQState) { n = len(st.items) })
+	return n
+}
+
+// Pool is the shared worker pool handle. Copies refer to the same queue,
+// store, metrics and logger.
+unsafe @assume(Sendable, Shareable)
+type Pool struct {
+	q       jobQueue
+	metrics Metrics
+	store   Store
+	log     Logger
+}
+
+// PoolControl owns the worker handles and is used only by main to stop the
+// pool after the HTTP server has drained.
+type PoolControl struct {
+	q       jobQueue
+	handles Vec[thread.Handle]
+}
+
+// NewPool starts worker threads and returns the shared Pool handle plus a
+// control handle for shutting it down.
+func NewPool(workers, queueSize int, metrics Metrics, store Store, log Logger) (Pool, PoolControl) {
+	jobs := newJobQueue(queueSize)
+	handles := Vec[thread.Handle]{}
+	for i := 0; i < workers; i++ {
+		q := jobs
+		m := metrics
+		s := store
+		l := log
+		h := thread.SpawnStack(WorkerStackBytes, new(move func() {
+			workerLoop(q, m, s, l)
+		}))
+		handles = append(handles, move h)
+	}
+	return Pool{q: jobs, metrics: metrics, store: store, log: log}, PoolControl{q: jobs, handles: move handles}
+}
+
+// NewJobID allocates a unique job id for cancellation.
+func (p *const Pool) NewJobID() uint64 { return p.q.NewID() }
+
+// Cancel removes a still-queued job by id.
+func (p *const Pool) Cancel(id uint64) { p.q.Cancel(id) }
+
+// TrySubmit enqueues job without blocking. It returns nil on success or the
+// job back when the queue is full or closed.
+func (p *const Pool) TrySubmit(move j Job) ?Job {
+	return p.q.TryPush(move j)
+}
+
+// QueueLen returns the number of queued jobs.
+func (p *const Pool) QueueLen() int { return p.q.Len() }
+
+// Close closes the queue and waits for all workers to drain what is queued
+// and exit.
+func (c *PoolControl) Close() {
+	c.q.Close()
+	for i := 0; i < len(c.handles); i++ {
+		c.handles[i].Join()
+	}
+}
+
+func workerLoop(jobs jobQueue, metrics Metrics, store Store, log Logger) {
+	// All memory an evaluation writes belongs to this thread and is reused.
+	var sess jsonata.Session
+	for {
+		recv := jobs.Take()
+		if recv == nil {
+			return
+		}
+		job := move recv
+		runJob(move job, &sess, metrics, store, log)
+		sess.Reset() // gives back the buffers of an unusually large evaluation
+	}
+}
+
+func runJob(move j Job, sess *jsonata.Session, metrics Metrics, store Store, log Logger) {
+	cancelled := false
+	j.Cancel.With(func(b *bool) { cancelled = *b })
+	if cancelled {
+		// The client went away while this task was queued.
+		return
+	}
+	var res JobResult
+	switch j.Kind {
+	case JobEvalRule:
+		var comp Compiled
+		ok := false
+		err := error(nil)
+		if j.UseSnapshot {
+			comp = j.Comp
+			ok = comp.Valid()
+		} else {
+			comp, err = store.AcquireVersion(j.Rule, j.Version)
+			ok = err == nil
+		}
+		if !ok {
+			if err != nil && errors.Is(err, ErrNotFound) {
+				res = JobResult{Status: 404, Err: WireError{Code: "not_found", Message: "rule not found"}}
+			} else {
+				res = JobResult{Status: 500, Err: internalError()}
+			}
+		} else {
+			metrics.IncActive(j.Rule, j.HasRule)
+			log.Debug("evaluation start", FStr("rule", j.Rule), FInt("version", comp.Version()))
+			res = evaluateCompiled(sess, &comp, j.Input[:], []const byte{}, false, j.Opts)
+			metrics.DecActive(j.Rule, j.HasRule)
+		}
+	case JobEvalDebug:
+		metrics.IncActive("", false)
+		res = evaluateDebugBody(sess, j.Input[:], store.MaxExpression(), j.Opts)
+		metrics.DecActive("", false)
+	case JobPutRule:
+		res = evaluatePutJob(&store, j.Rule, j.Input[:], log)
+	default:
+		res = JobResult{Status: 500, Err: internalError()}
+	}
+	var slot ?JobResult = move res
+	j.Slot.With(func(p *?JobResult) {
+		*p = mem.Take(&slot)
+	})
+	j.Done.Fire()
+}
+
+func isUndefVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Undef, value.Func:
+		return true
+	default:
+		return false
+	}
+}
+
+func evaluateDebugBody(sess *jsonata.Session, body []const byte, maxExpr int, opts jsonata.Options) JobResult {
+	req, status, werr := parseDebugBody(body, maxExpr)
+	if status != 0 {
+		return JobResult{Status: status, Err: werr}
+	}
+	compiled, cerr := jsonata.Compile(req.expr[:])
+	if cerr != nil {
+		return JobResult{Status: 400, Err: wireErrorFromCompile(cerr)}
+	}
+	ref := newVersionRef(Version{Expr: move compiled, Text: string(req.expr[:])})
+	var comp Compiled = Compiled{ref: ref}
+	return evaluateCompiled(sess, &comp, req.input[:], req.bindings[:], req.hasBindings, opts)
+}
+
+func evaluateCompiled(sess *jsonata.Session, comp *const Compiled, inputBytes, bindingBytes []const byte, hasBindings bool, opts jsonata.Options) JobResult {
+	sess.Reset()
+	if err := sess.Store().SetLimit(opts.MemoryLimit); err != nil {
+		return JobResult{Status: 500, Err: internalError()}
+	}
+	input := value.Val.Undef
+	if len(inputBytes) > 0 {
+		v, err := value.Decode(sess.Store(), inputBytes)
+		if err != nil {
+			return JobResult{Status: 400, Err: wireErrorFromValue(err)}
+		}
+		input = v
+	}
+	var bindings Vec[jsonata.Binding]
+	if hasBindings && len(bindingBytes) > 0 {
+		bv, err := value.Decode(sess.Store(), bindingBytes)
+		if err != nil {
+			return JobResult{Status: 400, Err: wireErrorFromValue(err)}
+		}
+		switch x := bv.(type) {
+		case value.Obj:
+			st := sess.Store()
+			idx := uint32(x)
+			n := st.ObjLenAt(idx)
+			for i := 0; i < n; i++ {
+				e := st.ObjEntryAt(idx, i)
+				name := string(st.Bytes(e.Key))
+				bindings = append(bindings, jsonata.Binding{Name: name, Value: e.Val})
+			}
+		default:
+			return JobResult{Status: 400, Err: WireError{Code: "invalid_request", Message: "bindings must be an object"}}
+		}
+	}
+	res, eerr := comp.Evaluate(sess, input, bindings[:], opts)
+	if eerr != nil {
+		return JobResult{Status: 422, Err: wireErrorFromEval(sess.Store(), eerr)}
+	}
+	if isUndefVal(res) {
+		return JobResult{Status: 200, Defined: false}
+	}
+	var out Vec[byte]
+	value.Encode(sess.Store(), res, &out)
+	return JobResult{Status: 200, Defined: true, Output: move out}
+}
+
+func evaluatePutJob(store *const Store, name string, body []const byte, log Logger) JobResult {
+	expr, status, werr := parsePutBody(body, store.MaxExpression())
+	if status != 0 {
+		return JobResult{Status: status, Err: werr}
+	}
+	version, perr := store.Put(name, expr[:])
+	if perr != nil {
+		if errors.Is(perr, ErrExpressionTooLarge) {
+			return JobResult{Status: 400, Err: WireError{Code: "expression_too_large", Message: "expression exceeds limit"}}
+		}
+		if errors.Is(perr, ErrInvalidName) {
+			return JobResult{Status: 400, Err: WireError{Code: "invalid_name", Message: "invalid rule name"}}
+		}
+		if jsonata.ErrorCode(perr) != "" {
+			return JobResult{Status: 400, Err: wireErrorFromCompile(perr)}
+		}
+		log.Warn("failed to store rule", FStr("rule", name))
+		return JobResult{Status: 500, Err: internalError()}
+	}
+	return JobResult{Status: 200, Version: version}
+}

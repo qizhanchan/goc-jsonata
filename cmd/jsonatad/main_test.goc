@@ -1,0 +1,42 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata"
+)
+
+func TestParseArgsProfileAndBindings(t *testing.T) {
+	dir, derr := os.MkdirTemp("", "jsonatad-bind-")
+	if derr != nil {
+		t.Fatalf("MkdirTemp: %v", derr)
+	}
+	if werr := os.WriteFile(filepath.Join(dir, "t.json"), `{"x":1}`, 0644); werr != nil {
+		t.Fatalf("WriteFile: %v", werr)
+	}
+	opt, err := parseArgs([]const string{"--addr", "127.0.0.1:0", "--profile", "decimal", "--bindings", dir})
+	if err != nil {
+		t.Fatalf("parseArgs: %v", err)
+	}
+	if opt.profile != jsonata.ProfileDecimal {
+		t.Fatalf("profile = %d, want decimal", opt.profile)
+	}
+	if g := opt.globals; g == nil {
+		t.Fatalf("globals not loaded")
+	}
+	opt2, err2 := parseArgs([]const string{"--profile=standard", "--bindings=" + dir})
+	if err2 != nil || opt2.profile != jsonata.ProfileStandard || opt2.globals == nil {
+		t.Fatalf("parseArgs equals form: prof=%d globals=%v err=%v", opt2.profile, opt2.globals != nil, err2)
+	}
+	if _, berr := parseArgs([]const string{"--profile", "nope"}); berr == nil {
+		t.Fatalf("invalid profile accepted")
+	}
+	if _, berr := parseArgs([]const string{"--bindings", ""}); berr == nil {
+		t.Fatalf("empty bindings accepted")
+	}
+	if _, berr := parseArgs([]const string{"--bindings", "/definitely/not/here"}); berr == nil {
+		t.Fatalf("missing bindings accepted")
+	}
+}

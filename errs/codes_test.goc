@@ -1,0 +1,21 @@
+package errs
+
+import "testing"
+
+func TestCatalogOwnAndReferenceCodes(t *testing.T) {
+	if got := Message(CodeMemoryLimit); got != "memory limit exceeded" {
+		t.Errorf("U1002 message = %q", got)
+	}
+	if got := Message(CodeDepth); got == "" {
+		t.Errorf("U1003 message missing")
+	}
+	if m, ok := Lookup("S0101"); !ok || m != "String literal must be terminated by a matching quote" {
+		t.Errorf("S0101 lookup = %q, %v", m, ok)
+	}
+	if _, ok := Lookup("U1001"); ok {
+		t.Errorf("U1001 should not be in our catalog")
+	}
+	if _, ok := Lookup("NOPE"); ok {
+		t.Errorf("unknown code reported as known")
+	}
+}

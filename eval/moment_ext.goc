@@ -1,0 +1,892 @@
+package eval
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsonata/moment"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Moment host object and method support (docs/design.md, extensions).
+
+const (
+	momentFormat uint8 = iota
+	momentUtc
+	momentUtcOffset
+	momentIsValid
+	momentLocal
+	momentClone
+	momentUnix
+	momentValueOf
+	momentToISOString
+)
+
+func momentMethodArity(id uint8) int {
+	switch id {
+	case momentFormat:
+		return 1
+	case momentUtc:
+		return 1
+	case momentUtcOffset:
+		return 3
+	case momentLocal:
+		return 1
+	}
+	return 0
+}
+
+func momentMethodByName(key []const byte) (uint8, bool) {
+	if len(key) == 6 && key[0] == 'f' && key[1] == 'o' && key[2] == 'r' && key[3] == 'm' && key[4] == 'a' && key[5] == 't' {
+		return momentFormat, true
+	}
+	if len(key) == 3 && key[0] == 'u' && key[1] == 't' && key[2] == 'c' {
+		return momentUtc, true
+	}
+	if len(key) == 9 && key[0] == 'u' && key[1] == 't' && key[2] == 'c' && key[3] == 'O' && key[4] == 'f' && key[5] == 'f' && key[6] == 's' && key[7] == 'e' && key[8] == 't' {
+		return momentUtcOffset, true
+	}
+	if len(key) == 7 && key[0] == 'i' && key[1] == 's' && key[2] == 'V' && key[3] == 'a' && key[4] == 'l' && key[5] == 'i' && key[6] == 'd' {
+		return momentIsValid, true
+	}
+	if len(key) == 5 && key[0] == 'l' && key[1] == 'o' && key[2] == 'c' && key[3] == 'a' && key[4] == 'l' {
+		return momentLocal, true
+	}
+	if len(key) == 5 && key[0] == 'c' && key[1] == 'l' && key[2] == 'o' && key[3] == 'n' && key[4] == 'e' {
+		return momentClone, true
+	}
+	if len(key) == 4 && key[0] == 'u' && key[1] == 'n' && key[2] == 'i' && key[3] == 'x' {
+		return momentUnix, true
+	}
+	if len(key) == 7 && key[0] == 'v' && key[1] == 'a' && key[2] == 'l' && key[3] == 'u' && key[4] == 'e' && key[5] == 'O' && key[6] == 'f' {
+		return momentValueOf, true
+	}
+	if len(key) == 11 && key[0] == 't' && key[1] == 'o' && key[2] == 'I' && key[3] == 'S' && key[4] == 'O' && key[5] == 'S' && key[6] == 't' && key[7] == 'r' && key[8] == 'i' && key[9] == 'n' && key[10] == 'g' {
+		return momentToISOString, true
+	}
+	return 0, false
+}
+
+func (it *Interp) keepMoment(m moment.Moment) uint32 {
+	it.moments = append(it.moments, m)
+	return uint32(len(it.moments) - 1)
+}
+
+func (it *Interp) newMomentValue(m moment.Moment) value.Val {
+	at := it.keepMoment(m)
+	return it.newFunc(FuncRec{Kind: FnMoment, Off: at})
+}
+
+func (it *Interp) newMomentMethodValue(m moment.Moment, id uint8) value.Val {
+	at := it.keepMoment(m)
+	return it.newFunc(FuncRec{Kind: FnMomentMethod, Off: at, Method: id, Arity: int32(momentMethodArity(id))})
+}
+
+func (it *const Interp) momentOf(v value.Val) (moment.Moment, bool) {
+	if kind, ok := it.funcKind(v); ok && kind == FnMoment {
+		rec, _ := it.funcRec(v)
+		return it.moments[int(rec.Off)], true
+	}
+	return moment.Moment{}, false
+}
+
+func (it *const Interp) isMomentValue(v value.Val) bool {
+	kind, ok := it.funcKind(v)
+	return ok && kind == FnMoment
+}
+
+func (it *const Interp) isCallableValue(v value.Val) bool {
+	kind, ok := it.funcKind(v)
+	return ok && kind != FnMoment
+}
+
+func isNullValue(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Null:
+		return true
+	default:
+		return false
+	}
+}
+
+func momentBytesEqual(a, b []const byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// momentToMaterialized converts a moment host to Str(ISO) or Null.
+func (it *Interp) momentToMaterialized(m moment.Moment) (value.Val, error) {
+	if !m.IsValid() {
+		return value.Val.Null, nil
+	}
+	iso := m.ISO()
+	if iso == nil {
+		return value.Val.Null, nil
+	}
+	h, err := it.store.PutBytes(iso[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) momentEqual(a, b moment.Moment) bool {
+	if a.IsValid() != b.IsValid() {
+		return false
+	}
+	if !a.IsValid() {
+		return true
+	}
+	if a.Millis() != b.Millis() {
+		return false
+	}
+	az := a.Format([]const byte("z"))
+	bz := b.Format([]const byte("z"))
+	if !momentBytesEqual(az[:], bz[:]) {
+		return false
+	}
+	ao := a.Format([]const byte("ZZ"))
+	bo := b.Format([]const byte("ZZ"))
+	return momentBytesEqual(ao[:], bo[:])
+}
+
+func (it *Interp) momentHash(m moment.Moment) uint64 {
+	if !m.IsValid() {
+		return hashMix(12, 1)
+	}
+	h := hashMix(12, uint64(m.Millis()))
+	z := m.Format([]const byte("z"))
+	h = hashMix(h, hashBytes64(z[:]))
+	o := m.Format([]const byte("ZZ"))
+	return hashMix(h, hashBytes64(o[:]))
+}
+
+// valEqual is deep equality with moment host / bound-method support.
+func (it *Interp) valEqual(a, b value.Val) bool {
+	switch x := a.(type) {
+	case value.Arr:
+		switch y := b.(type) {
+		case value.Arr:
+			n := it.store.ArrLenAt(x)
+			if n != it.store.ArrLenAt(y) {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				if !it.valEqual(it.store.ArrAt(x, i), it.store.ArrAt(y, i)) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	case value.Obj:
+		switch y := b.(type) {
+		case value.Obj:
+			n := it.store.ObjLenAt(x)
+			if n != it.store.ObjLenAt(y) {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				e := it.store.ObjEntryAt(x, i)
+				bv, found := it.store.ObjGetStrAt(y, e.Key)
+				if !found || !it.valEqual(e.Val, bv) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	case value.Func:
+		am, aMoment := it.momentOf(a)
+		bm, bMoment := it.momentOf(b)
+		if aMoment || bMoment {
+			if !aMoment || !bMoment {
+				return false
+			}
+			return it.momentEqual(am, bm)
+		}
+		ra, oka := it.funcRec(a)
+		rb, okb := it.funcRec(b)
+		if oka && okb && ra.Kind == FnMomentMethod && rb.Kind == FnMomentMethod {
+			return ra.Method == rb.Method
+		}
+		return value.Equal(it.store, a, b)
+	default:
+		return value.Equal(it.store, a, b)
+	}
+}
+
+// holdsMoment reports whether v is or contains a moment host.
+func (it *const Interp) holdsMoment(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		for i := 0; i < n; i++ {
+			if it.holdsMoment(it.store.ArrAt(x, i)) {
+				return true
+			}
+		}
+		return false
+	case value.Obj:
+		n := it.store.ObjLenAt(x)
+		for i := 0; i < n; i++ {
+			if it.holdsMoment(it.store.ObjEntryAt(x, i).Val) {
+				return true
+			}
+		}
+		return false
+	case value.Func:
+		return it.isMomentValue(v)
+	default:
+		return false
+	}
+}
+
+// materializeVal recursively replaces moment hosts with Str(ISO) or Null.
+func (it *Interp) materializeVal(v value.Val) (value.Val, bool, error) {
+	if m, ok := it.momentOf(v); ok {
+		nv, err := it.momentToMaterialized(m)
+		if err != nil {
+			return value.Val.Undef, false, err
+		}
+		return nv, true, nil
+	}
+	if !it.holdsMoment(v) {
+		return v, false, nil
+	}
+	switch x := v.(type) {
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		base := len(it.vals)
+		changed := false
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, false, err
+				}
+			}
+			orig := it.store.ArrAt(x, i)
+			nv, ch, err := it.materializeVal(orig)
+			if err != nil {
+				return value.Val.Undef, false, err
+			}
+			if ch {
+				changed = true
+			}
+			it.vals = append(it.vals, nv)
+		}
+		if !changed {
+			it.vals.Truncate(base)
+			return v, false, nil
+		}
+		rv, err := it.putVals(base, it.store.ArrFlagsAt(x))
+		if err != nil {
+			return value.Val.Undef, false, err
+		}
+		return rv, true, nil
+	case value.Obj:
+		n := it.store.ObjLenAt(x)
+		var b value.ObjBuilder = it.store.NewObj()
+		changed := false
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, false, err
+				}
+			}
+			e := it.store.ObjEntryAt(x, i)
+			nv, ch, err := it.materializeVal(e.Val)
+			if err != nil {
+				return value.Val.Undef, false, err
+			}
+			if ch {
+				changed = true
+			}
+			if err := b.AddStr(it.store, e.Key, nv); err != nil {
+				return value.Val.Undef, false, it.wrapStoreError(err)
+			}
+		}
+		if !changed {
+			return v, false, nil
+		}
+		rv, err := it.store.PutObj(&b)
+		if err != nil {
+			return value.Val.Undef, false, it.wrapStoreError(err)
+		}
+		return rv, true, nil
+	default:
+		return v, false, nil
+	}
+}
+
+func (it *Interp) materializeResult(v value.Val) (value.Val, error) {
+	if len(it.moments) == 0 {
+		return v, nil
+	}
+	nv, _, err := it.materializeVal(v)
+	return nv, err
+}
+
+func (it *Interp) materializeError(err error) error {
+	e := asEvalErr(err)
+	if e == nil {
+		return err
+	}
+	ne := copyError(e)
+	changed := false
+	if ne.HasValue {
+		nv, ch, merr := it.materializeVal(ne.Value)
+		if merr == nil && ch {
+			ne.Value = nv
+			changed = true
+		}
+	}
+	if ne.HasValue2 {
+		nv, ch, merr := it.materializeVal(ne.Value2)
+		if merr == nil && ch {
+			ne.Value2 = nv
+			changed = true
+		}
+	}
+	if ne.HasExp {
+		nv, ch, merr := it.materializeVal(ne.Exp)
+		if merr == nil && ch {
+			ne.Exp = nv
+			changed = true
+		}
+	}
+	if changed {
+		return new(ne)
+	}
+	return err
+}
+
+// ---- constructor -------------------------------------------------------------
+
+func momentFloorDiv(a, b int64) int64 {
+	q := a / b
+	r := a % b
+	if r != 0 && ((r < 0) != (b < 0)) {
+		q--
+	}
+	return q
+}
+
+func momentDaysFromCivil(y int64, m int, d int) int64 {
+	yy := y
+	if m <= 2 {
+		yy--
+	}
+	era := momentFloorDiv(yy, 400)
+	yoe := yy - era*400
+	var mp int64
+	if m > 2 {
+		mp = int64(m) - 3
+	} else {
+		mp = int64(m) + 9
+	}
+	doy := (153*mp+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
+func momentIsLeapYear(y int64) bool {
+	return (y%4 == 0 && y%100 != 0) || y%400 == 0
+}
+
+func momentDaysInMonth(y int64, m int) int {
+	switch m {
+	case 2:
+		if momentIsLeapYear(y) {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	}
+	return 31
+}
+
+func (it *Interp) jsParseInt10(v value.Val) (int64, bool) {
+	var buf Vec[byte]
+	if err := it.appendJSStringVal(v, &buf, false); err != nil {
+		return 0, false
+	}
+	s := buf[:]
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\v' || s[i] == '\f') {
+		i++
+	}
+	neg := false
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		neg = s[i] == '-'
+		i++
+	}
+	start := i
+	var val uint64 = 0
+	overflow := false
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		d := uint64(s[i] - '0')
+		if val > (1<<60)/10 {
+			overflow = true
+		} else {
+			val = val*10 + d
+		}
+		i++
+	}
+	if i == start || overflow {
+		return 0, false
+	}
+	n := int64(val)
+	if neg {
+		n = -n
+	}
+	return n, true
+}
+
+func (it *Interp) momentFromArray(arr value.Val) (value.Val, error) {
+	cnt := it.store.ArrLen(arr)
+	if cnt == 0 {
+		return it.newMomentValue(moment.Now(it.nowMillis)), nil
+	}
+	var comp [7]int64
+	var present [7]bool
+	lim := cnt
+	if lim > 7 {
+		lim = 7
+	}
+	for i := 0; i < lim; i++ {
+		item := it.store.ArrGet(arr, i)
+		n, ok := it.jsParseInt10(item)
+		if !ok {
+			return it.newMomentValue(moment.Invalid()), nil
+		}
+		comp[i] = n
+		present[i] = true
+	}
+	for i := 0; i < 7; i++ {
+		if !present[i] {
+			if i == 2 {
+				comp[i] = 1
+			} else {
+				comp[i] = 0
+			}
+		}
+	}
+	year := comp[0]
+	month := comp[1]
+	day := comp[2]
+	hour := comp[3]
+	minute := comp[4]
+	second := comp[5]
+	ms := comp[6]
+	if year < -300000 || year > 300000 {
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+	if month < 0 || month > 11 {
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+	if day < 1 || day > int64(momentDaysInMonth(year, int(month)+1)) {
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+	if hour < 0 || hour > 24 || (hour == 24 && (minute != 0 || second != 0 || ms != 0)) {
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+	if minute < 0 || minute > 59 || second < 0 || second > 59 || ms < 0 || ms > 999 {
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+	days := momentDaysFromCivil(year, int(month)+1, int(day))
+	if hour == 24 {
+		hour = 0
+		days++
+	}
+	epoch := days*86400000 + hour*3600000 + minute*60000 + second*1000 + ms
+	if epoch < -8640000000000000 || epoch > 8640000000000000 {
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+	return it.newMomentValue(moment.FromMillis(float64(epoch))), nil
+}
+
+// momentUnitByName maps moment.js normalizeUnits aliases for constructor
+// object keys to unit slots: 0 year, 1 month, 2 date, 3 day, 4 hour,
+// 5 minute, 6 second, 7 millisecond. Exact "M" and "D" take priority over
+// their lowercase forms (minute/day).
+func momentUnitByName(key []const byte) (int, bool) {
+	if len(key) == 1 {
+		if key[0] == 'M' {
+			return 1, true
+		}
+		if key[0] == 'D' {
+			return 2, true
+		}
+	}
+	var lower [16]byte
+	if len(key) > len(lower) {
+		return 0, false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+	switch string(lower[:len(key)]) {
+	case "y", "year", "years":
+		return 0, true
+	case "month", "months":
+		return 1, true
+	case "d", "day", "days":
+		return 3, true
+	case "date", "dates":
+		return 2, true
+	case "h", "hour", "hours":
+		return 4, true
+	case "m", "minute", "minutes":
+		return 5, true
+	case "s", "second", "seconds":
+		return 6, true
+	case "ms", "millisecond", "milliseconds":
+		return 7, true
+	}
+	return 0, false
+}
+
+// momentObjectPart mimics `obj && parseInt(obj, 10)` from configFromObject.
+// missing means the unit defaults; ok=false means the resulting date is
+// invalid.
+func (it *Interp) momentObjectPart(raw value.Val) (int64, bool, bool) {
+	if isUndef(raw) {
+		return 0, false, true
+	}
+	switch x := raw.(type) {
+	case value.Null:
+		return 0, false, true
+	case value.Num:
+		if x != x {
+			return 0, true, false
+		}
+	default:
+	}
+	truthy, terr := it.jsTruthy(raw)
+	if terr != nil {
+		return 0, false, false
+	}
+	if !truthy {
+		return 0, true, true
+	}
+	n, ok := it.jsParseInt10(raw)
+	if !ok {
+		return 0, true, false
+	}
+	return n, true, true
+}
+
+func (it *Interp) momentFromObject(obj uint32) (value.Val, error) {
+	n := it.store.ObjLenAt(obj)
+	if n == 0 {
+		return it.newMomentValue(moment.Now(it.nowMillis)), nil
+	}
+	var units [8]moment.ObjectPart
+	var seen [8]bool
+	for i := 0; i < n; i++ {
+		e := it.store.ObjEntryAt(obj, i)
+		unit, ok := momentUnitByName(it.store.Bytes(e.Key))
+		if !ok || isUndef(e.Val) {
+			continue
+		}
+		v, present, valid := it.momentObjectPart(e.Val)
+		if !valid {
+			v = 1 << 60
+			present = true
+		}
+		units[unit] = moment.ObjectPart{Value: v, Present: present}
+		seen[unit] = true
+	}
+	var parts [7]moment.ObjectPart
+	parts[0] = units[0]
+	parts[1] = units[1]
+	// day overrides date when present (configFromObject dayOrDate rule).
+	if seen[3] {
+		parts[2] = units[3]
+	} else if seen[2] {
+		parts[2] = units[2]
+	}
+	for i := 0; i < 4; i++ {
+		parts[3+i] = units[4+i]
+	}
+	return it.newMomentValue(moment.FromObjectParts(parts, it.nowMillis)), nil
+}
+
+func (it *Interp) fnMoment(args []const value.Val) (value.Val, error) {
+	input := argAt(args, 0)
+	var formatBytes Vec[byte]
+	hasFormat := false
+	if len(args) > 1 {
+		if fs, ok := valStrOf(args[1]); ok && fs.Len > 0 {
+			fb := it.store.Bytes(fs)
+			formatBytes = append(formatBytes, fb...)
+			hasFormat = true
+		}
+	}
+	if m, ok := it.momentOf(input); ok {
+		return it.newMomentValue(m), nil
+	}
+	if isUndef(input) {
+		if hasFormat {
+			m := moment.ParseFormat([]const byte("undefined"), formatBytes[:], it.nowMillis)
+			return it.newMomentValue(m), nil
+		}
+		return it.newMomentValue(moment.Now(it.nowMillis)), nil
+	}
+	switch x := input.(type) {
+	case value.Null:
+		return it.newMomentValue(moment.Invalid()), nil
+	case value.Bool:
+		_ = x
+		return it.newMomentValue(moment.Invalid()), nil
+	case value.Str:
+		text := it.store.Bytes(x)
+		if len(text) == 0 && !hasFormat {
+			return it.newMomentValue(moment.Invalid()), nil
+		}
+		if hasFormat {
+			m := moment.ParseFormat(text, formatBytes[:], it.nowMillis)
+			return it.newMomentValue(m), nil
+		}
+		m := moment.Parse(text, it.nowMillis)
+		return it.newMomentValue(m), nil
+	case value.Int, value.Num, value.Big:
+		if hasFormat {
+			var tmp Vec[byte]
+			if err := it.appendJSStringVal(input, &tmp, false); err != nil {
+				return value.Val.Undef, err
+			}
+			m := moment.ParseFormat(tmp[:], formatBytes[:], it.nowMillis)
+			return it.newMomentValue(m), nil
+		}
+		f := value.ToFloat(it.store, input)
+		return it.newMomentValue(moment.FromMillis(f)), nil
+	case value.Arr:
+		if it.store.ArrLenAt(x) == 0 {
+			return it.newMomentValue(moment.Now(it.nowMillis)), nil
+		}
+		if hasFormat {
+			var tmp Vec[byte]
+			if err := it.appendJSStringVal(input, &tmp, false); err != nil {
+				return value.Val.Undef, err
+			}
+			m := moment.ParseFormat(tmp[:], formatBytes[:], it.nowMillis)
+			return it.newMomentValue(m), nil
+		}
+		return it.momentFromArray(input)
+	case value.Obj:
+		if hasFormat {
+			return it.newMomentValue(moment.Invalid()), nil
+		}
+		return it.momentFromObject(x)
+	default:
+		return it.newMomentValue(moment.Invalid()), nil
+	}
+}
+
+// ---- methods -----------------------------------------------------------------
+
+func (it *Interp) momentOffsetMinutes(m moment.Moment) (int64, bool) {
+	if !m.IsValid() {
+		return 0, false
+	}
+	z := m.Format([]const byte("Z"))
+	b := z[:]
+	if len(b) < 6 {
+		return 0, false
+	}
+	sign := int64(1)
+	if b[0] == '+' {
+		sign = 1
+	} else if b[0] == '-' {
+		sign = -1
+	} else {
+		return 0, false
+	}
+	i := 1
+	var hh int64 = 0
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		hh = hh*10 + int64(b[i]-'0')
+		i++
+	}
+	if i >= len(b) || b[i] != ':' {
+		return 0, false
+	}
+	i++
+	if i+2 > len(b) || b[i] < '0' || b[i] > '9' || b[i+1] < '0' || b[i+1] > '9' {
+		return 0, false
+	}
+	mm := int64(b[i]-'0')*10 + int64(b[i+1]-'0')
+	return sign * (hh*60 + mm), true
+}
+
+func (it *Interp) momentFormatIsDefault(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Undef, value.Null:
+		return true
+	case value.Bool:
+		return !bool(x)
+	case value.Int:
+		return int64(x) == 0
+	case value.Num:
+		f := float64(x)
+		return f == 0 || f != f
+	case value.Str:
+		return x.Len == 0
+	case value.Big:
+		f := value.ToFloat(it.store, v)
+		return f == 0 || f != f
+	default:
+		return false
+	}
+}
+
+func (it *Interp) momentOffsetNumber(v value.Val) (float64, bool) {
+	switch x := v.(type) {
+	case value.Undef, value.Null:
+		return 0, false
+	case value.Bool:
+		if bool(x) {
+			return 1, true
+		}
+		return 0, true
+	case value.Int:
+		return float64(x), true
+	case value.Num:
+		return float64(x), true
+	case value.Big:
+		return value.ToFloat(it.store, v), true
+	case value.Str:
+		return 0, false
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		if n == 0 {
+			return 0, true
+		}
+		if n == 1 {
+			return it.momentOffsetNumber(it.store.ArrAt(x, 0))
+		}
+		return math.NaN(), true
+	case value.Obj:
+		return math.NaN(), true
+	default:
+		return math.NaN(), true
+	}
+}
+
+func (it *Interp) applyMomentMethod(rec *const FuncRec, args []const value.Val) (value.Val, error) {
+	m := it.moments[int(rec.Off)]
+	switch rec.Method {
+	case momentFormat:
+		arg := argAt(args, 0)
+		outp := unsafe.Of(&it.bytesBuf)
+		out := unsafe(outp.Raw())
+		out.Truncate(0)
+		if !m.IsValid() {
+			m.AppendFormatDefault(out)
+			h, err := it.store.PutBytes((*out)[:])
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		if it.momentFormatIsDefault(arg) {
+			m.AppendFormatDefault(out)
+			h, err := it.store.PutBytes((*out)[:])
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		if s, ok := valStrOf(arg); ok {
+			picp := unsafe.Of(&it.bytesBuf3)
+			pic := unsafe(picp.Raw())
+			pic.Truncate(0)
+			*pic = append(*pic, it.store.Bytes(s)...)
+			m.AppendFormat(out, (*pic)[:])
+			h, err := it.store.PutBytes((*out)[:])
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		return value.Val.Undef, new(Error{Code: "T0410", Value: arg, HasValue: true, Index: 1, HasIndex: true})
+	case momentUtc:
+		return it.newMomentValue(m.UTC()), nil
+	case momentUtcOffset:
+		arg := argAt(args, 0)
+		if len(args) == 0 || isUndef(arg) || isNullValue(arg) {
+			if !m.IsValid() {
+				return value.Val.Num(math.NaN()), nil
+			}
+			off, ok := it.momentOffsetMinutes(m)
+			if !ok {
+				return value.Val.Num(math.NaN()), nil
+			}
+			return value.Val.Int(off), nil
+		}
+		keep := false
+		if len(args) > 1 && !isUndef(args[1]) {
+			t, terr := it.jsTruthy(args[1])
+			if terr != nil {
+				return value.Val.Undef, terr
+			}
+			keep = t
+		}
+		if s, ok := valStrOf(arg); ok {
+			return it.newMomentValue(m.UtcOffsetText(it.store.Bytes(s), keep)), nil
+		}
+		num, ok := it.momentOffsetNumber(arg)
+		if !ok || math.IsNaN(num) {
+			return it.newMomentValue(m.UtcOffsetNum(0, keep)), nil
+		}
+		if math.IsInf(num, 0) || num > 1e11 || num < -1e11 {
+			return it.newMomentValue(moment.Invalid()), nil
+		}
+		return it.newMomentValue(m.UtcOffsetNum(num, keep)), nil
+	case momentIsValid:
+		return value.Val.Bool(m.IsValid()), nil
+	case momentLocal:
+		return it.newMomentValue(m.Local()), nil
+	case momentClone:
+		return it.newMomentValue(m), nil
+	case momentUnix:
+		if !m.IsValid() {
+			return value.Val.Num(math.NaN()), nil
+		}
+		return value.Val.Int(momentFloorDiv(m.Millis(), 1000)), nil
+	case momentValueOf:
+		if !m.IsValid() {
+			return value.Val.Num(math.NaN()), nil
+		}
+		return value.Val.Int(m.Millis()), nil
+	case momentToISOString:
+		if !m.IsValid() {
+			return value.Val.Null, nil
+		}
+		iso := m.ISO()
+		if iso == nil {
+			return value.Val.Null, nil
+		}
+		h, err := it.store.PutBytes(iso[:])
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return value.Val.Str(h), nil
+	}
+	return value.Val.Undef, new(Error{Code: "T1006"})
+}

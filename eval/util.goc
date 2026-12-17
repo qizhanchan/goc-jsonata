@@ -1,0 +1,425 @@
+package eval
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func isUndef(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Undef:
+		return true
+	default:
+		return false
+	}
+}
+
+func valStrOf(v value.Val) (value.Str, bool) {
+	switch x := v.(type) {
+	case value.Str:
+		return x, true
+	default:
+		return value.Str{}, false
+	}
+}
+
+func valArrIdxOf(v value.Val) (uint32, bool) {
+	switch x := v.(type) {
+	case value.Arr:
+		return uint32(x), true
+	default:
+		return 0, false
+	}
+}
+
+func valObjIdxOf(v value.Val) (uint32, bool) {
+	switch x := v.(type) {
+	case value.Obj:
+		return uint32(x), true
+	default:
+		return 0, false
+	}
+}
+
+func valBoolOf(v value.Val) (bool, bool) {
+	switch x := v.(type) {
+	case value.Bool:
+		return bool(x), true
+	default:
+		return false, false
+	}
+}
+
+func isIntVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Int:
+		_ = x
+		return true
+	default:
+		return false
+	}
+}
+
+func isObjVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Obj:
+		return true
+	default:
+		return false
+	}
+}
+
+func isArrVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Arr:
+		return true
+	default:
+		return false
+	}
+}
+
+func isFuncVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Func:
+		return true
+	default:
+		return false
+	}
+}
+
+func (it *Interp) isNumKind(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Int, value.Num, value.Big:
+		return true
+	default:
+		return false
+	}
+}
+
+func (it *Interp) isNaNVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Num:
+		return x != x
+	default:
+		return false
+	}
+}
+
+func (it *Interp) isInfVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Num:
+		return math.IsInf(float64(x), 0)
+	case value.Big:
+		f := value.ToFloat(it.store, v)
+		return math.IsInf(f, 0)
+	default:
+		return false
+	}
+}
+
+// isNumeric mirrors utils.isNumeric: true for finite numbers, false for NaN
+// and non-numbers, D1001 for infinities.
+func (it *Interp) isNumeric(v value.Val) (bool, error) {
+	switch x := v.(type) {
+	case value.Int:
+		return true, nil
+	case value.Num:
+		f := float64(x)
+		if f != f {
+			return false, nil
+		}
+		if math.IsInf(f, 0) {
+			return false, new(Error{Code: "D1001", Value: v, HasValue: true})
+		}
+		return true, nil
+	case value.Big:
+		// Big holds an exact finite decimal number; design keeps it numeric.
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+// booleanValue is the effective boolean value; undefined gives false and is
+// reported separately for $boolean.
+func (it *Interp) booleanValue(v value.Val) (bool, error) {
+	switch x := v.(type) {
+	case value.Undef:
+		return false, nil
+	case value.Null:
+		return false, nil
+	case value.Bool:
+		return bool(x), nil
+	case value.Str:
+		return x.Len > 0, nil
+	case value.Int:
+		return x != 0, nil
+	case value.Num:
+		f := float64(x)
+		if f != f {
+			return false, nil
+		}
+		if math.IsInf(f, 0) {
+			return false, new(Error{Code: "D1001", Value: v, HasValue: true})
+		}
+		return f != 0, nil
+	case value.Big:
+		b := it.store.Bytes(x)
+		zero := true
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if c != '0' && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E' {
+				zero = false
+				break
+			}
+		}
+		return !zero, nil
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		if n == 1 {
+			return it.booleanValue(it.store.ArrAt(x, 0))
+		}
+		if n > 1 {
+			for i := 0; i < n; i++ {
+				b, err := it.booleanValue(it.store.ArrAt(x, i))
+				if err != nil {
+					return false, err
+				}
+				if b {
+					return true, nil
+				}
+			}
+		}
+		return false, nil
+	case value.Obj:
+		return it.store.ObjLenAt(x) > 0, nil
+	case value.Func:
+		if it.isMomentValue(v) {
+			return true, nil
+		}
+		return false, nil
+	default:
+		return false, nil
+	}
+}
+
+// strictEqual is JavaScript === for JSONata values.
+func (it *Interp) strictEqual(a, b value.Val) bool {
+	switch x := a.(type) {
+	case value.Undef:
+		switch b_tv := b.(type) {
+		case value.Undef:
+			return true
+		default:
+			return false
+		}
+	case value.Null:
+		switch b_tv := b.(type) {
+		case value.Null:
+			return true
+		default:
+			return false
+		}
+	case value.Bool:
+		switch y := b.(type) {
+		case value.Bool:
+			return bool(x) == bool(y)
+		default:
+			return false
+		}
+	case value.Str:
+		switch y := b.(type) {
+		case value.Str:
+			return it.store.StrEqual(x, y)
+		default:
+			return false
+		}
+	case value.Int, value.Num, value.Big:
+		switch b_tv := b.(type) {
+		case value.Int, value.Num, value.Big:
+			if it.isNaNVal(a) || it.isNaNVal(b) {
+				return false
+			}
+			return value.CompareNumbers(it.store, a, b) == 0
+		default:
+			return false
+		}
+	case value.Arr:
+		switch y := b.(type) {
+		case value.Arr:
+			return x == y
+		default:
+			return false
+		}
+	case value.Obj:
+		switch y := b.(type) {
+		case value.Obj:
+			return x == y
+		default:
+			return false
+		}
+	case value.Func:
+		switch y := b.(type) {
+		case value.Func:
+			if x == y {
+				return true
+			}
+			ra, oka := it.funcRec(a)
+			rb, okb := it.funcRec(b)
+			if oka && okb && ra.Kind == FnMomentMethod && rb.Kind == FnMomentMethod {
+				return ra.Method == rb.Method
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+// appendVal implements fn.append: concatenates arrays and singletons, with
+// undefined identity.
+func (it *Interp) appendVal(a, b value.Val) (value.Val, error) {
+	if isUndef(a) {
+		return b, nil
+	}
+	if isUndef(b) {
+		return a, nil
+	}
+	if isArrVal(a) {
+		v, err := it.store.AppendArrVal(a, b)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return v, nil
+	}
+	var list Vec[value.Val]
+	list = append(list, a)
+	// Sequence limit option is not part of this project's Options.
+	switch y := b.(type) {
+	case value.Arr:
+		n := it.store.ArrLenAt(y)
+		for i := 0; i < n; i++ {
+			list = append(list, it.store.ArrAt(y, i))
+		}
+	default:
+		list = append(list, b)
+	}
+	v, err := it.store.PutArr(list[:], 0)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return v, nil
+}
+
+// fnBool returns the JavaScript truthiness used in conditions and HOFs.
+func (it *Interp) fnBool(v value.Val) (bool, error) {
+	return it.booleanValue(v)
+}
+
+func (it *Interp) makeInt(n int64) value.Val {
+	return value.Val.Int(n)
+}
+
+// makeNum normalises through value.FromFloat.
+func (it *Interp) makeNum(f float64) value.Val {
+	return value.FromFloat(f)
+}
+
+// arrVals copies an array's elements into a Vec.
+func (it *Interp) arrVals(v value.Val) (Vec[value.Val], bool) {
+	var out Vec[value.Val]
+	switch x := v.(type) {
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		for i := 0; i < n; i++ {
+			out = append(out, it.store.ArrAt(x, i))
+		}
+		return move out, true
+	default:
+		return move out, false
+	}
+}
+
+func mathFloor(f float64) float64 {
+	return math.Floor(f)
+}
+func mathCeil(f float64) float64 {
+	return math.Ceil(f)
+}
+func mathTrunc(f float64) float64 {
+	return math.Trunc(f)
+}
+func mathNaN(f float64) bool {
+	return f != f
+}
+
+func (it *Interp) nextRandom() float64 {
+	x := it.rng
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	it.rng = x
+	v := x * 2685821657736338717
+	return float64(v>>11) / 9007199254740992.0
+}
+
+func (it *Interp) jsTruthy(v value.Val) (bool, error) {
+	switch x := v.(type) {
+	case value.Undef:
+		return false, nil
+	case value.Null:
+		return false, nil
+	case value.Bool:
+		return bool(x), nil
+	case value.Str:
+		return x.Len > 0, nil
+	case value.Int:
+		return int64(x) != 0, nil
+	case value.Num:
+		f := float64(x)
+		return f != 0 && f == f, nil
+	case value.Big:
+		b := it.store.Bytes(x)
+		for i := 0; i < len(b); i++ {
+			c := b[i]
+			if c != '0' && c != '.' && c != '-' && c != '+' && c != 'e' && c != 'E' {
+				return true, nil
+			}
+		}
+		return false, nil
+	default:
+		return true, nil
+	}
+}
+
+func (it *Interp) isArrayOfStrings(v value.Val) bool {
+	if !it.isArr(v) {
+		return false
+	}
+	cnt := it.store.ArrLen(v)
+	for i := 0; i < cnt; i++ {
+		if _, ok := valStrOf(it.store.ArrGet(v, i)); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (it *Interp) isArrayOfNumbers(v value.Val) (bool, error) {
+	if !it.isArr(v) {
+		return false, nil
+	}
+	cnt := it.store.ArrLen(v)
+	for i := 0; i < cnt; i++ {
+		ok, err := it.isNumeric(it.store.ArrGet(v, i))
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}

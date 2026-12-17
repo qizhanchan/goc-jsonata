@@ -1,0 +1,42 @@
+package eval
+
+import "github.com/qizhanchan/goc-jsonata/value"
+
+// rbScope tracks a speculative Store allocation region used by evaluations
+// whose result is consumed as a boolean and discarded (predicates,
+// callbacks, conditions, sort terms).
+type rbScope struct {
+	mark      value.StoreMark
+	framesLen int
+	escaped   bool
+}
+
+func (it *Interp) beginRollback() int {
+	sc := rbScope{mark: it.store.Mark(), framesLen: len(it.frames)}
+	it.scopes = append(it.scopes, sc)
+	return len(it.scopes) - 1
+}
+
+func (it *Interp) escapeRollback() {
+	for i := 0; i < len(it.scopes); i++ {
+		it.scopes[i].escaped = true
+	}
+}
+
+// escapeBind marks active rollback scopes as unsafe when a binding is added
+// to a frame that predates the scope (so it could outlive the rollback).
+func (it *Interp) escapeBind(env uint32) {
+	for i := 0; i < len(it.scopes); i++ {
+		if env < uint32(it.scopes[i].framesLen) {
+			it.scopes[i].escaped = true
+		}
+	}
+}
+
+func (it *Interp) endRollback(idx int, doRollback bool) {
+	sc := it.scopes[idx]
+	it.scopes.Truncate(idx)
+	if doRollback && !sc.escaped {
+		it.store.Rollback(sc.mark)
+	}
+}

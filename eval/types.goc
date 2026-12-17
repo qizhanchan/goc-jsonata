@@ -1,0 +1,509 @@
+package eval
+
+import (
+	"rc"
+
+	"github.com/qizhanchan/goc-jsonata/moment"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/regex"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Profile selects optional extension behaviour.
+type Profile uint8
+
+const (
+	ProfileStandard Profile = iota
+	ProfileDecimal
+	Standard = ProfileStandard
+	Decimal   = ProfileDecimal
+)
+
+// Options controls one evaluation. Zero values select defaults.
+type Options struct {
+	MaxDepth         int   // 0 selects DefaultMaxDepth
+	TimeLimitMs      int64 // 0: no time limit
+	MemoryLimit      int   // 0 selects value.DefaultLimit
+	NowMillis        int64 // 0 selects the current clock
+	NowSet           bool  // use NowMillis even when it is 0
+	StackBudgetBytes int64 // 0 selects DefaultStackBudget
+	Profile          Profile
+}
+
+// Binding is one external variable binding (name without '$').
+type Binding struct {
+	Name   string
+	Value  value.Val
+	Sym    uint32
+	HasSym bool
+}
+
+// DefaultMaxDepth is the evaluation depth guard used when Options.MaxDepth
+// is 0. It matches the deepest suite tests and is safe on the 16 MiB stacks
+// cmd/jsonata uses (see docs/goc-notes.md and eval tests).
+const DefaultMaxDepth = 1000
+
+// HardMaxDepth caps Options.MaxDepth so that an unbounded user request
+// cannot overflow the evaluation thread's stack. It was measured safe on
+// the default 8 MiB thread stack (see the root package tests).
+const HardMaxDepth = 2000
+
+// DefaultStackBudget is the native stack headroom assumed when no explicit
+// StackBudgetBytes is given (safe on an 8 MiB thread stack). Callers running
+// evaluation on larger stacks, such as cmd/jsonata's 16 MiB OnStack thread,
+// pass a larger budget.
+const DefaultStackBudget int64 = 4 << 20
+
+// EvalProg is a dynamically compiled program ($eval) with its symbol map.
+type EvalProg struct {
+	Prog parser.Program
+	Syms Vec[uint32]
+	Prep Prepared
+	Src  Vec[byte]
+	Hash uint32 // of Src
+}
+
+// Interp is all mutable state of one evaluation.
+type Interp struct {
+	store    *value.Store
+	root     *const parser.Program
+	input    value.Val
+	bindings []const Binding
+
+	evalProgs Vec[rc.Rc[EvalProg]]
+
+	// Functions and partial application slots.
+	funcs       Vec[FuncRec]
+	partialArgs Vec[PartialSlot]
+	moments     Vec[moment.Moment]
+
+	// Environment frames and linked bindings.
+	frames Vec[Frame]
+	binds  Vec[BindingRec]
+
+	// Global symbol table: dynamic name -> global symbol id.
+	symIDs      map[string]uint32
+	symMapInit  bool
+	symCount    uint32
+	prep        *const Prepared
+
+	// Interned string handles in it.store for repeated tuple keys.
+	strCache   map[string]value.Str
+	strInit    bool
+
+	// Compiled regexes and the per-evaluation scratch (external.goc).
+	regexes      Vec[regexCache]
+	regexScratch regexScratch
+	bytesBuf     Vec[byte]
+	bytesBuf2    Vec[byte]
+	bytesBuf3    Vec[byte]
+	regexOwned   Vec[Box[regex.Regex]]
+	decAcc       Vec[byte]
+	decB         Vec[byte]
+	decT         Vec[byte]
+	decOut       Vec[byte]
+	decStrip     Vec[byte]
+	decNum       Vec[byte]
+
+	execEnv uint32
+	rootSym string
+
+	maxDepth  int
+	depth     int
+	startMs   int64
+	timeLimit int64
+	nowMillis int64
+	rng         uint64
+	stackBase   uintptr
+	stackBudget int64
+	escapes     uint64 // increments on persistent side effects that block rollback
+	scopes      Vec[rbScope]
+	profile     Profile
+
+	// Stacks for values under construction. A user notes the length, pushes,
+	// and truncates back; nested evaluations leave them as they found them.
+	// After an error the rest is dropped when the evaluation ends.
+	vals   Vec[value.Val]
+	groups Vec[groupEntry]
+	gitems Vec[groupItem]
+	gheads Vec[int32]
+	text   Vec[byte]
+	bound  Vec[bool] // by symbol: bound anywhere in this evaluation
+	atKey  value.Str // "@"
+	lits    uint32 // where the program's text starts in store
+	hasLits bool
+	mapsInit    bool
+}
+
+// Frame is one scope. Bindings are prepended to the frame's linked list.
+type Frame struct {
+	parent uint32
+	head   int32
+}
+
+const NoFrame uint32 = 0xFFFFFFFF
+const NoBinding int32 = -1
+
+// BindingRec is one variable binding in the environment pool.
+type BindingRec struct {
+	sym  uint32
+	val  value.Val
+	next int32
+}
+
+// Function record kinds.
+const (
+	FnBuiltin uint8 = iota
+	FnLambda
+	FnPartialLambda
+	FnPartialBuiltin
+	FnPartialCall
+	FnTransform
+	FnRegex
+	FnCompose
+	FnWrap
+	FnMatchNext
+	FnMoment
+	FnMomentMethod
+)
+
+// FuncRec is one entry of the function table. All fields are copyable.
+type FuncRec struct {
+	Kind   uint8
+	Method uint8 // FnMomentMethod
+	Thunk  bool
+
+	Builtin uint32
+	ProgId  uint32
+	Node    parser.NodeId
+	Env     uint32
+	RegIdx  uint32
+	Off     uint32 // partialArgs; FnMatchNext: next byte; FnMoment*: moments
+	Len     uint32 // partialArgs; FnMatchNext: next UTF-16 index
+	Arity   int32
+	Pos     int32
+	Input   value.Val
+	FuncA   value.Val
+	FuncB   value.Val
+	Pattern value.Str
+	Flags   value.Str // FnRegex; FnMatchNext: the text
+}
+
+// smallVals is a value list for call arguments. A few values live inline
+// without heap allocation. Sequences of unknown length use Interp.vals, the
+// evaluation's value stack, instead.
+const smallValsInline = 8
+
+type smallVals struct {
+	n       int
+	small   [smallValsInline]value.Val
+	big     Vec[value.Val]
+	spilled bool
+}
+
+func (s *smallVals) reset() {
+	s.n = 0
+	s.big.Truncate(0)
+	s.spilled = false
+}
+
+func (s *smallVals) add(v value.Val) {
+	if s.spilled {
+		s.big = append(s.big, v)
+		return
+	}
+	if s.n < len(s.small) {
+		s.small[s.n] = v
+		s.n++
+		return
+	}
+	for i := 0; i < s.n; i++ {
+		s.big = append(s.big, s.small[i])
+	}
+	s.big = append(s.big, v)
+	s.spilled = true
+}
+
+func (s *const smallVals) slice() []const value.Val {
+	if s.spilled {
+		return s.big[:]
+	}
+	return s.small[:s.n]
+}
+
+func (s *const smallVals) len() int {
+	if s.spilled {
+		return len(s.big)
+	}
+	return s.n
+}
+
+func (s *const smallVals) at(i int) value.Val {
+	if s.spilled {
+		return s.big[i]
+	}
+	return s.small[i]
+}
+
+// PartialSlot is one slot of a partial application: either a bound value or
+// a placeholder. For lambda partials the placeholder carries the parameter
+// symbol to bind at call time.
+type PartialSlot struct {
+	IsPlaceholder bool
+	Val           value.Val
+	Sym           uint32
+}
+
+const (
+	builtinKind uint8 = iota
+)
+
+// storeVal copies a string handle from the Program's text store into the
+// evaluation store.
+// shareLiterals stores the program's text once, so that its literals are
+// handles into it instead of a copy per evaluation of a node. A program that
+// is large for the memory limit copies what it uses.
+func (it *Interp) shareLiterals(prog *const parser.Program) error {
+	it.hasLits = false
+	text := prog.Text.AllBytes()
+	if int64(len(text))*8 > it.store.Limit() {
+		return nil
+	}
+	h, err := it.store.PutBytes(text)
+	if err != nil {
+		return it.wrapStoreError(err)
+	}
+	it.lits = h.Off
+	it.hasLits = true
+	return nil
+}
+
+// progStr is a string of the program as a value.
+func (it *Interp) progStr(prog *const parser.Program, progId uint32, h value.Str) (value.Str, error) {
+	if progId == 0 && it.hasLits {
+		return value.Str{Off: it.lits + h.Off, Len: h.Len}, nil
+	}
+	return it.copyProgStr(prog, h)
+}
+
+func (it *Interp) copyProgStr(prog *const parser.Program, h value.Str) (value.Str, error) {
+	b := prog.Text.Bytes(h)
+	r, err := it.store.PutBytes(b)
+	if err != nil {
+		return value.Str{}, it.wrapStoreError(err)
+	}
+	return r, nil
+}
+
+func (it *Interp) progStrBytes(prog *const parser.Program, h value.Str) []const byte {
+	return prog.Text.Bytes(h)
+}
+
+func (it *Interp) internSymBytes(name []const byte) uint32 {
+	// Names of the root program, the built-ins and "$" are resolved once when
+	// the program is compiled.
+	if id, ok := it.prep.symbol(name); ok {
+		return id
+	}
+	if !it.symMapInit {
+		it.symIDs = make(map[string]uint32)
+		it.symMapInit = true
+	}
+	key := string(name)
+	if id, ok := it.symIDs[key]; ok {
+		return id
+	}
+	id := it.symCount
+	it.symCount++
+	it.symIDs[key] = id
+	return id
+}
+
+// internSymStr returns the symbol of a name held in the store.
+func (it *Interp) internSymStr(h value.Str) uint32 {
+	if id, ok := it.prep.symbol(it.store.Bytes(h)); ok {
+		return id
+	}
+	name := string(it.store.Bytes(h))
+	return it.internSymText(name)
+}
+
+func (it *Interp) internSymText(name string) uint32 {
+	return it.internSymBytes([]const byte(name))
+}
+
+// internStr stores key bytes in it.store once and caches the handle. The
+// returned handle stays valid for the whole evaluation.
+func (it *Interp) internStr(key string) (value.Str, error) {
+	if it.strInit {
+		if h, ok := it.strCache[key]; ok {
+			return h, nil
+		}
+	}
+	h, err := it.store.PutBytes([]const byte(key))
+	if err != nil {
+		return value.Str{}, it.wrapStoreError(err)
+	}
+	it.escapeRollback()
+	if !it.strInit {
+		it.strCache = make(map[string]value.Str)
+		it.strInit = true
+	}
+	it.strCache[key] = h
+	return h, nil
+}
+
+// globalSym maps a local symbol id of program progId to the global id.
+func (it *Interp) globalSym(progId uint32, local parser.SymId) uint32 {
+	if local == parser.NoSym {
+		return 0
+	}
+	if progId == 0 {
+		return uint32(local)
+	}
+	idx := int(progId - 1)
+	if idx < 0 || idx >= len(it.evalProgs) {
+		return uint32(local)
+	}
+	h := it.evalProgs[idx]
+	ep := &*h
+	li := int(local)
+	if li < 0 || li >= len(ep.Syms) {
+		return 0
+	}
+	return ep.Syms[li]
+}
+
+func (it *Interp) newFrame(parent uint32) uint32 {
+	id := uint32(len(it.frames))
+	it.frames = append(it.frames, Frame{parent: parent, head: NoBinding})
+	return id
+}
+
+func (it *Interp) bindSym(env uint32, sym uint32, v value.Val) {
+	if int(env) >= len(it.frames) {
+		return
+	}
+	it.escapeBind(env)
+	for int(sym) >= len(it.bound) {
+		it.bound = append(it.bound, false)
+	}
+	it.bound[int(sym)] = true
+	next := it.frames[int(env)].head
+	idx := int32(len(it.binds))
+	it.binds = append(it.binds, BindingRec{sym: sym, val: v, next: next})
+	it.frames[int(env)].head = idx
+}
+
+func (it *Interp) bindName(env uint32, name []const byte, v value.Val) {
+	sym := it.internSymBytes(name)
+	it.bindSym(env, sym, v)
+}
+
+// lookupSym searches the frame chain, then the builtin table.
+func (it *Interp) lookupSym(env uint32, sym uint32) (value.Val, bool) {
+	e := env
+	if int(sym) >= len(it.bound) || !it.bound[int(sym)] {
+		e = NoFrame // a built-in, usually: no need to search every scope
+	}
+	for e != NoFrame && int(e) < len(it.frames) {
+		idx := it.frames[int(e)].head
+		for idx != NoBinding && int(idx) < len(it.binds) {
+			b := it.binds[int(idx)]
+			if b.sym == sym {
+				return b.val, true
+			}
+			idx = b.next
+		}
+		e = it.frames[int(e)].parent
+	}
+	if int(sym) < len(it.prep.BuiltinBySym) {
+		bid := it.prep.BuiltinBySym[int(sym)]
+		if bid != NoBuiltin {
+			return value.Val.Func(bid), true
+		}
+	}
+	base := uint32(len(it.root.Syms))
+	if sym >= base && sym < base+builtinCount {
+		return value.Val.Func(sym - base), true
+	}
+	return value.Val.Undef, false
+}
+
+// lookupName searches frames by a tuple property name or label.
+func (it *Interp) lookupName(env uint32, name []const byte) (value.Val, bool) {
+	sym := it.internSymBytes(name)
+	return it.lookupSym(env, sym)
+}
+
+func (it *Interp) node(prog *const parser.Program, id parser.NodeId) *const parser.Node {
+	return &prog.Nodes[int(id)]
+}
+
+func (it *const Interp) carr(v value.Val) bool {
+	return it.store.ArrFlags(v)&value.FlagSequence != 0
+}
+
+func (it *const Interp) flag(v value.Val, f value.ArrFlags) bool {
+	return it.store.ArrFlags(v)&f != 0
+}
+
+func (it *Interp) newSeq(flags value.ArrFlags) (value.Val, error) {
+	v, err := it.store.PutArr([]const value.Val{}, flags|value.FlagSequence)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return v, nil
+}
+
+func (it *Interp) putArr(vals []const value.Val, flags value.ArrFlags) (value.Val, error) {
+	v, err := it.store.PutArr(vals, flags)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return v, nil
+}
+
+// newFunc appends a function record and returns its Val handle.
+func (it *Interp) newFunc(rec FuncRec) value.Val {
+	it.escapeRollback()
+	idx := uint32(len(it.funcs))
+	it.funcs = append(it.funcs, rec)
+	return value.Val.Func(builtinCount + idx)
+}
+
+// funcKind returns the kind of a function value; ok is false for anything
+// else.
+func (it *const Interp) funcKind(v value.Val) (kind uint8, ok bool) {
+	switch x := v.(type) {
+	case value.Func:
+		u := uint32(x)
+		if u < builtinCount {
+			return FnBuiltin, true
+		}
+		idx := int(u - builtinCount)
+		if idx < len(it.funcs) {
+			return it.funcs[idx].Kind, true
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+func (it *const Interp) funcRec(v value.Val) (FuncRec, bool) {
+	switch x := v.(type) {
+	case value.Func:
+		u := uint32(x)
+		if u < builtinCount {
+			return builtinFuncs[int(u)], true
+		}
+		idx := int(u - builtinCount)
+		if idx < len(it.funcs) {
+			return it.funcs[idx], true
+		}
+		return FuncRec{}, false
+	default:
+		return FuncRec{}, false
+	}
+}

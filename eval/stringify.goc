@@ -1,0 +1,249 @@
+package eval
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func (it *Interp) appendIndent(out *Vec[byte], depth int) {
+	for i := 0; i < depth*2; i++ {
+		*out = append(*out, ' ')
+	}
+}
+
+// appendStringified writes the JSON text JSON.stringify would produce with
+// the reference's number rounding replacer.
+func (it *Interp) appendStringified(v value.Val, out *Vec[byte], pretty bool, depth int, nested bool) error {
+	if m, ok := it.momentOf(v); ok {
+		if !m.IsValid() {
+			*out = append(*out, "null"...)
+			return nil
+		}
+		iso := m.ISO()
+		if iso == nil {
+			*out = append(*out, "null"...)
+			return nil
+		}
+		value.EncodeString(out, iso[:])
+		return nil
+	}
+	switch x := v.(type) {
+	case value.Undef:
+		if nested {
+			*out = append(*out, "null"...)
+		}
+		return nil
+	case value.Null:
+		*out = append(*out, "null"...)
+		return nil
+	case value.Bool:
+		if bool(x) {
+			*out = append(*out, "true"...)
+		} else {
+			*out = append(*out, "false"...)
+		}
+		return nil
+	case value.Int:
+		value.AppendNumber15(it.store, v, out)
+		return nil
+	case value.Big:
+		value.AppendNumber15(it.store, v, out)
+		return nil
+	case value.Num:
+		f := float64(x)
+		if f != f {
+			if nested {
+				*out = append(*out, "null"...)
+				return nil
+			}
+			e := new(Error{Code: "D3001", Value: v, HasValue: true})
+			return e
+		}
+		if math.IsInf(f, 0) {
+			if nested {
+				e := new(Error{Code: "D1001", Value: v, HasValue: true})
+				return e
+			}
+			e := new(Error{Code: "D3001", Value: v, HasValue: true})
+			return e
+		}
+		value.AppendNumber15(it.store, v, out)
+		return nil
+	case value.Str:
+		b := it.store.Bytes(x)
+		value.EncodeString(out, b)
+		return nil
+	case value.Func:
+		// JSON.stringify replacer turns function values into "".
+		*out = append(*out, '"', '"')
+		return nil
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		*out = append(*out, '[')
+		if n == 0 {
+			*out = append(*out, ']')
+			return nil
+		}
+		if pretty {
+			*out = append(*out, '\n')
+		}
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return err
+				}
+			}
+			if i > 0 {
+				*out = append(*out, ',')
+				if pretty {
+					*out = append(*out, '\n')
+				}
+			}
+			if pretty {
+				it.appendIndent(out, depth+1)
+			}
+			if err := it.appendStringified(it.store.ArrAt(x, i), out, pretty, depth+1, true); err != nil {
+				return err
+			}
+		}
+		if pretty {
+			*out = append(*out, '\n')
+			it.appendIndent(out, depth)
+		}
+		*out = append(*out, ']')
+		return nil
+	case value.Obj:
+		n := it.store.ObjLenAt(x)
+		// Count emitted members (skip undefined values).
+		emitted := 0
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return err
+				}
+			}
+			e := it.store.ObjEntryAt(x, i)
+			if isUndef(e.Val) {
+				continue
+			}
+			emitted++
+		}
+		if emitted == 0 {
+			*out = append(*out, '{', '}')
+			return nil
+		}
+		*out = append(*out, '{')
+		if pretty {
+			*out = append(*out, '\n')
+		}
+		count := 0
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return err
+				}
+			}
+			e := it.store.ObjEntryAt(x, i)
+			if isUndef(e.Val) {
+				continue
+			}
+			if count > 0 {
+				*out = append(*out, ',')
+				if pretty {
+					*out = append(*out, '\n')
+				}
+			}
+			if pretty {
+				it.appendIndent(out, depth+1)
+			}
+			value.EncodeString(out, it.store.Bytes(e.Key))
+			*out = append(*out, ':')
+			if pretty {
+				*out = append(*out, ' ')
+			}
+			if err := it.appendStringified(e.Val, out, pretty, depth+1, true); err != nil {
+				return err
+			}
+			count++
+		}
+		if pretty {
+			*out = append(*out, '\n')
+			it.appendIndent(out, depth)
+		}
+		*out = append(*out, '}')
+		return nil
+	}
+	return nil
+}
+
+// stringifyVal implements the $string function (without undefined handling:
+// callers handle undefined). It returns a Str handle in it.store.
+func (it *Interp) stringifyVal(v value.Val, pretty bool) (value.Str, error) {
+	if it.isArr(v) && it.flag(v, value.FlagOuterWrapper) && it.store.ArrLen(v) > 0 {
+		v = it.store.ArrGet(v, 0)
+	}
+	if m, ok := it.momentOf(v); ok {
+		if !m.IsValid() {
+			return it.store.PutBytes([]const byte("null"))
+		}
+		iso := m.ISO()
+		if iso == nil {
+			return it.store.PutBytes([]const byte("null"))
+		}
+		op := unsafe.Of(&it.bytesBuf)
+		out := unsafe(op.Raw())
+		out.Truncate(0)
+		value.EncodeString(out, iso[:])
+		return it.store.PutBytes(out[:])
+	}
+	switch x := v.(type) {
+	case value.Str:
+		return x, nil
+	case value.Func:
+		return it.store.PutBytes([]const byte{})
+	case value.Num:
+		f := float64(x)
+		if math.IsInf(f, 0) || f != f {
+			e := new(Error{Code: "D3001", Value: v, HasValue: true})
+			return value.Str{}, e
+		}
+	case value.Big:
+		// Big is a finite decimal in exact arithmetic; format raw below.
+	default:
+	}
+	op := unsafe.Of(&it.bytesBuf)
+	out := unsafe(op.Raw())
+	out.Truncate(0)
+	// Top-level non-string values are JSON.stringify'd; numbers need no quotes.
+	switch x := v.(type) {
+	case value.Int, value.Big:
+		if err := it.appendStringified(v, out, pretty, 0, false); err != nil {
+			return value.Str{}, err
+		}
+		return it.store.PutBytes(out[:])
+	case value.Num:
+		if err := it.appendStringified(v, out, pretty, 0, false); err != nil {
+			return value.Str{}, err
+		}
+		return it.store.PutBytes(out[:])
+	default:
+	}
+	if err := it.appendStringified(v, out, pretty, 0, false); err != nil {
+		return value.Str{}, err
+	}
+	return it.store.PutBytes(out[:])
+}
+
+// castString implements castString for & and templates: undefined is "".
+func (it *Interp) castString(v value.Val) (value.Str, error) {
+	if isUndef(v) {
+		return it.store.PutBytes([]const byte{})
+	}
+	return it.stringifyVal(v, false)
+}
+
+func itoa(n int64) string {
+	return strconv.FormatInt(n, 10)
+}

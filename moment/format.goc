@@ -1,0 +1,748 @@
+package moment
+
+var monthNames = []const string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
+var monthShort = []const string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+var weekdayNames = []const string{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"}
+var weekdayShort = []const string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+var weekdayMin = []const string{"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"}
+
+func longDateFormat(key string) (string, bool) {
+	switch key {
+	case "LT":
+		return "h:mm A", true
+	case "LTS":
+		return "h:mm:ss A", true
+	case "L":
+		return "MM/DD/YYYY", true
+	case "LL":
+		return "MMMM D, YYYY", true
+	case "LLL":
+		return "MMMM D, YYYY h:mm A", true
+	case "LLLL":
+		return "dddd, MMMM D, YYYY h:mm A", true
+	case "l":
+		return "M/D/YYYY", true
+	case "ll":
+		return "MMM D, YYYY", true
+	case "lll":
+		return "MMM D, YYYY h:mm A", true
+	case "llll":
+		return "ddd, MMM D, YYYY h:mm A", true
+	}
+	return "", false
+}
+
+// matchLongToken returns the length of a localFormattingTokens L/l token at f[p:].
+func matchLongToken(f []const byte, p int) int {
+	n := len(f)
+	if p >= n {
+		return 0
+	}
+	c := f[p]
+	if c == 'L' {
+		if p+3 <= n && f[p+1] == 'T' && f[p+2] == 'S' {
+			return 3
+		}
+		if p+2 <= n && f[p+1] == 'T' {
+			return 2
+		}
+		l := 1
+		for l < 4 && p+l < n && f[p+l] == 'L' {
+			l++
+		}
+		return l
+	}
+	if c == 'l' {
+		l := 1
+		for l < 4 && p+l < n && f[p+l] == 'l' {
+			l++
+		}
+		return l
+	}
+	return 0
+}
+
+func expandFormat(format []const byte) Vec[byte] {
+	var cur Vec[byte]
+	cur = append(cur, format...)
+	for pass := 0; pass < 5; pass++ {
+		var out Vec[byte]
+		changed := false
+		i := 0
+		n := len(cur)
+		for i < n {
+			if cur[i] == '[' {
+				// bracket literal: to the last ']' before the next '['
+				next := i + 1
+				for next < n && cur[next] != '[' {
+					next++
+				}
+				last := -1
+				for k := next - 1; k > i; k-- {
+					if cur[k] == ']' {
+						last = k
+						break
+					}
+				}
+				if last != -1 {
+					out = append(out, cur[i:last+1]...)
+					i = last + 1
+					continue
+				}
+				out = append(out, cur[i])
+				i++
+				continue
+			}
+			if cur[i] == '\\' {
+				// optional backslash before a long token: whole match is preserved
+				if i+1 < n {
+					l := matchLongToken(cur[:], i+1)
+					if l > 0 {
+						out = append(out, cur[i:i+1+l]...)
+						i += 1 + l
+						continue
+					}
+				}
+				out = append(out, cur[i])
+				i++
+				continue
+			}
+			l := matchLongToken(cur[:], i)
+			if l > 0 {
+				tok := string(cur[i : i+l])
+				if rep, ok := longDateFormat(tok); ok {
+					appendByteStr(&out, rep)
+					changed = true
+					i += l
+					continue
+				}
+			}
+			out = append(out, cur[i])
+			i++
+		}
+		cur = move out
+		if !changed {
+			break
+		}
+	}
+	return move cur
+}
+
+func isAlphaUpper(c byte) bool { return c >= 'A' && c <= 'Z' }
+func isAlphaLower(c byte) bool { return c >= 'a' && c <= 'z' }
+
+// matchToken returns the length of the next formatting token at f[p:] (the
+// alternatives of moment's formattingTokens regex).
+func matchToken(f []const byte, p int) int {
+	n := len(f)
+	if p >= n {
+		return 0
+	}
+	c := f[p]
+	// Hmm / Hmmss / hmm / hmmss are alternatives before H/h runs.
+	if (c == 'H' || c == 'h') && p+2 < n && f[p+1] == 'm' && f[p+2] == 'm' {
+		if p+4 < n && f[p+3] == 's' && f[p+4] == 's' {
+			return 5
+		}
+		return 3
+	}
+	// multi-letter tokens with ordinal variants
+	if c == 'M' {
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		l := 1
+		for l < 4 && p+l < n && f[p+l] == 'M' {
+			l++
+		}
+		return l
+	}
+	if c == 'D' {
+		if p+3 < n && f[p+1] == 'D' && f[p+2] == 'D' && f[p+3] == 'o' {
+			return 4
+		}
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		l := 1
+		for l < 4 && p+l < n && f[p+l] == 'D' {
+			l++
+		}
+		return l
+	}
+	if c == 'd' {
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		l := 1
+		for l < 4 && p+l < n && f[p+l] == 'd' {
+			l++
+		}
+		return l
+	}
+	if c == 'w' {
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		if p+1 < n && f[p+1] == 'w' {
+			return 2
+		}
+		return 1
+	}
+	if c == 'W' {
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		if p+1 < n && f[p+1] == 'W' {
+			return 2
+		}
+		return 1
+	}
+	if c == 'Q' {
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		return 1
+	}
+	if c == 'N' {
+		l := 1
+		for l < 5 && p+l < n && f[p+l] == 'N' {
+			l++
+		}
+		return l
+	}
+	if c == 'Y' {
+		l := 1
+		for l < 6 && p+l < n && f[p+l] == 'Y' {
+			l++
+		}
+		if l == 3 {
+			return 2
+		}
+		return l
+	}
+	if c == 'y' {
+		if p+1 < n && f[p+1] == 'o' {
+			return 2
+		}
+		l := 1
+		for l < 4 && p+l < n && f[p+l] == 'y' {
+			l++
+		}
+		return l
+	}
+	if c == 'g' {
+		l := 1
+		for l < 5 && p+l < n && f[p+l] == 'g' {
+			l++
+		}
+		if l >= 4 {
+			return l
+		}
+		if l >= 2 {
+			return 2
+		}
+		return 1
+	}
+	if c == 'G' {
+		l := 1
+		for l < 5 && p+l < n && f[p+l] == 'G' {
+			l++
+		}
+		if l >= 4 {
+			return l
+		}
+		if l >= 2 {
+			return 2
+		}
+		return 1
+	}
+	if c == 'e' || c == 'E' || c == 'a' || c == 'A' || c == 'x' || c == 'X' {
+		return 1
+	}
+	if c == 'h' || c == 'H' || c == 'k' || c == 'm' || c == 's' {
+		if p+1 < n && f[p+1] == c {
+			return 2
+		}
+		return 1
+	}
+	if c == 'S' {
+		l := 1
+		for l < 9 && p+l < n && f[p+l] == 'S' {
+			l++
+		}
+		return l
+	}
+	if c == 'z' {
+		if p+1 < n && f[p+1] == 'z' {
+			return 2
+		}
+		return 1
+	}
+	if c == 'Z' {
+		if p+1 < n && f[p+1] == 'Z' {
+			return 2
+		}
+		return 1
+	}
+	return 1
+}
+
+func tokenizeFormat(f []const byte) Vec[string] {
+	var out Vec[string]
+	i := 0
+	n := len(f)
+	for i < n {
+		if f[i] == '[' {
+			next := i + 1
+			for next < n && f[next] != '[' {
+				next++
+			}
+			last := -1
+			for k := next - 1; k > i; k-- {
+				if f[k] == ']' {
+					last = k
+					break
+				}
+			}
+			if last != -1 {
+				out = append(out, string(f[i:last+1]))
+				i = last + 1
+				continue
+			}
+			out = append(out, "[")
+			i++
+			continue
+		}
+		if f[i] == '\\' {
+			if i+1 < n {
+				l := matchToken(f[:], i+1)
+				out = append(out, string(f[i:i+1+l]))
+				i += 1 + l
+				continue
+			}
+			out = append(out, "\\")
+			i++
+			continue
+		}
+		l := matchToken(f[:], i)
+		if l < 1 {
+			l = 1
+		}
+		out = append(out, string(f[i:i+l]))
+		i += l
+	}
+	return move out
+}
+
+func weekdayOfDate(y int64, mon int, d int) int {
+	days := daysFromCivil(y, mon, d)
+	return int(floorMod64(days+4, 7))
+}
+
+func firstWeekOffset(year int64, dow int64, doy int64) int64 {
+	fwd := 7 + dow - doy
+	wd := weekdayOfDate(year, 1, int(fwd))
+	fwdlw := floorMod64(7+int64(wd)-dow, 7)
+	return -fwdlw + fwd - 1
+}
+
+func weeksInYear(year int64, dow int64, doy int64) int64 {
+	weekOffset := firstWeekOffset(year, dow, doy)
+	weekOffsetNext := firstWeekOffset(year+1, dow, doy)
+	return (int64(daysInYear(year)) - weekOffset + weekOffsetNext) / 7
+}
+
+func dayOfYearOf(f *const dateFields) int64 {
+	return daysFromCivil(f.year, int(f.month), f.day) - daysFromCivil(f.year, 1, 1) + 1
+}
+
+type weekResult struct {
+	week int64
+	year int64
+}
+
+func weekOfYearOf(year int64, doy int64, dow int64, doyParam int64) weekResult {
+	weekOffset := firstWeekOffset(year, dow, doyParam)
+	week := floorDiv64(doy-weekOffset-1, 7) + 1
+	var r weekResult
+	if week < 1 {
+		r.year = year - 1
+		r.week = week + weeksInYear(r.year, dow, doyParam)
+	} else if week > weeksInYear(year, dow, doyParam) {
+		r.week = week - weeksInYear(year, dow, doyParam)
+		r.year = year + 1
+	} else {
+		r.year = year
+		r.week = week
+	}
+	return r
+}
+
+func zeroFillTo(out *Vec[byte], number int64, width int, forceSign bool) {
+	appendPad(out, number, width, forceSign)
+}
+
+func appendOffset(out *Vec[byte], off int64, colon bool) {
+	if off < 0 {
+		*out = append(*out, '-')
+	} else {
+		*out = append(*out, '+')
+	}
+	abs := off
+	if abs < 0 {
+		abs = -abs
+	}
+	h := abs / 60
+	m := abs % 60
+	appendPad(out, h, 2, false)
+	if colon {
+		*out = append(*out, ':')
+	}
+	appendPad(out, m, 2, false)
+}
+
+func formatToken(m *const Moment, f *const dateFields, tok []const byte, out *Vec[byte]) {
+	if len(tok) > 0 && (tok[0] < 'A' || tok[0] > 'z') {
+		*out = append(*out, tok...) // a separator
+		return
+	}
+	switch string(tok) {
+	case "M":
+		appendInt(out, int64(f.month))
+	case "Mo":
+		appendOrdinal(out, int64(f.month))
+	case "MM":
+		appendPad(out, int64(f.month), 2, false)
+	case "MMM":
+		if f.month >= 1 && f.month <= 12 {
+			appendByteStr(out, monthShort[f.month-1])
+		}
+	case "MMMM":
+		if f.month >= 1 && f.month <= 12 {
+			appendByteStr(out, monthNames[f.month-1])
+		}
+	case "Q":
+		appendInt(out, int64((f.month-1)/3+1))
+	case "Qo":
+		appendOrdinal(out, int64((f.month-1)/3+1))
+	case "D":
+		appendInt(out, int64(f.day))
+	case "Do":
+		appendOrdinal(out, int64(f.day))
+	case "DD":
+		appendPad(out, int64(f.day), 2, false)
+	case "DDD":
+		appendInt(out, dayOfYearOf(f))
+	case "DDDo":
+		appendOrdinal(out, dayOfYearOf(f))
+	case "DDDD":
+		appendPad(out, dayOfYearOf(f), 3, false)
+	case "d":
+		appendInt(out, int64(f.weekday))
+	case "do":
+		appendOrdinal(out, int64(f.weekday))
+	case "dd":
+		appendByteStr(out, weekdayMin[f.weekday])
+	case "ddd":
+		appendByteStr(out, weekdayShort[f.weekday])
+	case "dddd":
+		appendByteStr(out, weekdayNames[f.weekday])
+	case "e":
+		appendInt(out, int64(f.weekday))
+	case "E":
+		wd := f.weekday
+		if wd == 0 {
+			wd = 7
+		}
+		appendInt(out, int64(wd))
+	case "w":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 0, 6)
+		appendInt(out, r.week)
+	case "wo":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 0, 6)
+		appendOrdinal(out, r.week)
+	case "ww":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 0, 6)
+		appendPad(out, r.week, 2, false)
+	case "W":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 1, 4)
+		appendInt(out, r.week)
+	case "Wo":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 1, 4)
+		appendOrdinal(out, r.week)
+	case "WW":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 1, 4)
+		appendPad(out, r.week, 2, false)
+	case "Y":
+		if f.year <= 9999 {
+			appendPad(out, f.year, 4, false)
+		} else {
+			*out = append(*out, '+')
+			appendInt(out, f.year)
+		}
+	case "YY":
+		appendPad(out, f.year%100, 2, false)
+	case "YYYY":
+		appendPad(out, f.year, 4, false)
+	case "YYYYY":
+		appendPad(out, f.year, 5, false)
+	case "YYYYYY":
+		appendPad(out, f.year, 6, true)
+	case "y", "yy", "yyy", "yyyy":
+		ey := f.year
+		if ey <= 0 {
+			ey = 1 - ey
+		}
+		w := len(tok)
+		appendPad(out, ey, w, false)
+	case "yo":
+		ey := f.year
+		if ey <= 0 {
+			ey = 1 - ey
+		}
+		appendOrdinal(out, ey)
+	case "gg":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 0, 6)
+		appendPad(out, r.year%100, 2, false)
+	case "gggg":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 0, 6)
+		appendPad(out, r.year, 4, false)
+	case "ggggg":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 0, 6)
+		appendPad(out, r.year, 5, false)
+	case "GG":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 1, 4)
+		appendPad(out, r.year%100, 2, false)
+	case "GGGG":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 1, 4)
+		appendPad(out, r.year, 4, false)
+	case "GGGGG":
+		doy := dayOfYearOf(f)
+		r := weekOfYearOf(f.year, doy, 1, 4)
+		appendPad(out, r.year, 5, false)
+	case "N", "NN", "NNN":
+		if f.year > 0 {
+			appendByteStr(out, "AD")
+		} else {
+			appendByteStr(out, "BC")
+		}
+	case "NNNN":
+		if f.year > 0 {
+			appendByteStr(out, "Anno Domini")
+		} else {
+			appendByteStr(out, "Before Christ")
+		}
+	case "NNNNN":
+		if f.year > 0 {
+			appendByteStr(out, "AD")
+		} else {
+			appendByteStr(out, "BC")
+		}
+	case "A":
+		if f.hour > 11 {
+			appendByteStr(out, "PM")
+		} else {
+			appendByteStr(out, "AM")
+		}
+	case "a":
+		if f.hour > 11 {
+			appendByteStr(out, "pm")
+		} else {
+			appendByteStr(out, "am")
+		}
+	case "H":
+		appendInt(out, int64(f.hour))
+	case "HH":
+		appendPad(out, int64(f.hour), 2, false)
+	case "h":
+		h := f.hour % 12
+		if h == 0 {
+			h = 12
+		}
+		appendInt(out, int64(h))
+	case "hh":
+		h := f.hour % 12
+		if h == 0 {
+			h = 12
+		}
+		appendPad(out, int64(h), 2, false)
+	case "k":
+		h := f.hour
+		if h == 0 {
+			h = 24
+		}
+		appendInt(out, int64(h))
+	case "kk":
+		h := f.hour
+		if h == 0 {
+			h = 24
+		}
+		appendPad(out, int64(h), 2, false)
+	case "hmm", "Hmm", "hmmss", "Hmmss":
+		var h int64
+		if tok[0] == 'h' {
+			hv := f.hour % 12
+			if hv == 0 {
+				hv = 12
+			}
+			h = int64(hv)
+		} else {
+			h = int64(f.hour)
+		}
+		appendInt(out, h)
+		appendPad(out, int64(f.minute), 2, false)
+		if string(tok) == "hmmss" || string(tok) == "Hmmss" {
+			appendPad(out, int64(f.second), 2, false)
+		}
+	case "m":
+		appendInt(out, int64(f.minute))
+	case "mm":
+		appendPad(out, int64(f.minute), 2, false)
+	case "s":
+		appendInt(out, int64(f.second))
+	case "ss":
+		appendPad(out, int64(f.second), 2, false)
+	case "S":
+		appendInt(out, int64(f.ms/100))
+	case "SS":
+		appendPad(out, int64(f.ms/10), 2, false)
+	case "SSS":
+		appendPad(out, int64(f.ms), 3, false)
+	case "SSSS":
+		appendPad(out, int64(f.ms)*10, 4, false)
+	case "SSSSS":
+		appendPad(out, int64(f.ms)*100, 5, false)
+	case "SSSSSS":
+		appendPad(out, int64(f.ms)*1000, 6, false)
+	case "SSSSSSS":
+		appendPad(out, int64(f.ms)*10000, 7, false)
+	case "SSSSSSSS":
+		appendPad(out, int64(f.ms)*100000, 8, false)
+	case "SSSSSSSSS":
+		appendPad(out, int64(f.ms)*1000000, 9, false)
+	case "z":
+		if m.utc {
+			appendByteStr(out, "UTC")
+		}
+	case "zz":
+		if m.utc {
+			appendByteStr(out, "Coordinated Universal Time")
+		}
+	case "Z":
+		appendOffset(out, m.off, true)
+	case "ZZ":
+		appendOffset(out, m.off, false)
+	case "X":
+		appendInt(out, floorDiv64(m.instant(), 1000))
+	case "x":
+		appendInt(out, m.instant())
+	default:
+		*out = append(*out, tok...)
+	}
+}
+
+func formatNeedsExpand(pic []const byte) bool {
+	for i := 0; i < len(pic); i++ {
+		if pic[i] == 'L' || pic[i] == 'l' {
+			return true
+		}
+	}
+	return false
+}
+
+// AppendFormat appends the formatted moment using an English-locale picture.
+func (m Moment) AppendFormat(out *Vec[byte], pic []const byte) {
+	if !m.valid {
+		appendByteStr(out, invalidText)
+		return
+	}
+	var expanded Vec[byte]
+	expandedBuf := pic
+	if formatNeedsExpand(pic) {
+		expanded = expandFormat(pic)
+		expandedBuf = expanded[:]
+	}
+	f := fieldsFromWall(m.ms)
+	i := 0
+	n := len(expandedBuf)
+	for i < n {
+		if expandedBuf[i] == '[' {
+
+			next := i + 1
+			for next < n && expandedBuf[next] != '[' {
+				next++
+			}
+			last := -1
+			for k := next - 1; k > i; k-- {
+				if expandedBuf[k] == ']' {
+					last = k
+					break
+				}
+			}
+			if last != -1 {
+				*out = append(*out, expandedBuf[i+1:last]...)
+				i = last + 1
+				continue
+			}
+			*out = append(*out, '[')
+			i++
+			continue
+		}
+		if expandedBuf[i] == '\\' {
+			l := 0
+			if i+1 < n {
+				l = matchToken(expandedBuf, i+1)
+			}
+			if l > 0 {
+				*out = append(*out, expandedBuf[i+1:i+1+l]...)
+			}
+			i += 1 + l
+			continue
+		}
+		l := matchToken(expandedBuf, i)
+		if l < 1 {
+			l = 1
+		}
+		formatToken(&m, &f, expandedBuf[i:i+l], out)
+		i += l
+	}
+}
+
+// Format formats a moment with an English-locale moment picture.
+func (m Moment) Format(pic []const byte) Vec[byte] {
+	var out Vec[byte]
+	m.AppendFormat(&out, pic)
+	return move out
+}
+
+// FormatDefault implements moment.format() with no argument.
+func (m Moment) FormatDefault() Vec[byte] {
+	var out Vec[byte]
+	m.AppendFormatDefault(&out)
+	return move out
+}
+
+// AppendFormatDefault appends moment.format() with no argument.
+func (m Moment) AppendFormatDefault(out *Vec[byte]) {
+	if !m.valid {
+		appendByteStr(out, invalidText)
+		return
+	}
+	if m.isUtc() {
+		m.AppendFormat(out, []const byte("YYYY-MM-DDTHH:mm:ss[Z]"))
+		return
+	}
+	m.AppendFormat(out, []const byte("YYYY-MM-DDTHH:mm:ssZ"))
+}

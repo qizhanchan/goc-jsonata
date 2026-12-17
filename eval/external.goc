@@ -1,0 +1,1484 @@
+package eval
+
+import (
+	"errors"
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/format"
+	"github.com/qizhanchan/goc-jsonata/regex"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// This file isolates every call into the format/ and regex/ packages.
+
+type regexCache struct {
+	re unsafe.Ptr[regex.Regex]
+}
+
+type regexScratch struct {
+	sc regex.Scratch
+}
+
+func (it *Interp) initRegexScratch() {
+	it.regexScratch.sc.SetBudget(regex.DefaultStepBudget)
+}
+
+func (it *Interp) extCompileRegex(pattern value.Str, flags value.Str) (uint32, error) {
+	compiled, err := regex.Compile(it.store.Bytes(pattern), it.store.Bytes(flags))
+	if err != nil {
+		if re := errors.As[regex.Error](err); re != nil {
+			return 0, new(Error{Code: re.Code, RawMessage: re.Message, HasRawMessage: true})
+		}
+		return 0, new(Error{Code: "S0300"})
+	}
+	box := new(move compiled)
+	p := unsafe.Of(&*box)
+	it.regexOwned = append(it.regexOwned, move box)
+	idx := uint32(len(it.regexes))
+	it.regexes = append(it.regexes, regexCache{re: p})
+	it.escapeRollback()
+	return idx, nil
+}
+
+// regexMatchFrom searches text and builds the reference match object.
+// baseUnits is the UTF-16 offset corresponding to fromByte so sequential
+// matches can compute indices incrementally instead of rescanning.
+func (it *Interp) regexMatchFrom(rec *const FuncRec, text value.Str, fromByte, baseUnits int) (value.Val, error) {
+	if int(rec.RegIdx) >= len(it.regexes) {
+		return value.Val.Undef, new(Error{Code: "S0300"})
+	}
+	var m regex.Match
+	found := false
+	var ferr error
+	{
+		raw := it.store.Bytes(text)
+		idx := int(rec.RegIdx)
+		re := unsafe(it.regexes[idx].re.Raw())
+		found, ferr = re.FindWith(raw, fromByte, &m, &it.regexScratch.sc)
+	}
+	if ferr != nil {
+		if re := errors.As[regex.Error](ferr); re != nil {
+			return value.Val.Undef, new(Error{Code: re.Code, RawMessage: re.Message, HasRawMessage: true})
+		}
+		return value.Val.Undef, ferr
+	}
+	if !found {
+		return value.Val.Undef, nil
+	}
+	return it.matchObjectFromRegex(rec, text, &m, fromByte, baseUnits)
+}
+
+func utf16LenBytes(b []const byte, start, end int) int {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(b) {
+		end = len(b)
+	}
+	units := 0
+	i := start
+	for i < end {
+		r, sz := decodeWTF8Rune(b, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		if r >= 0x10000 {
+			units += 2
+		} else {
+			units++
+		}
+		i += sz
+	}
+	return units
+}
+
+func utf16UnitsToByte(b []const byte, units int) int {
+	if units <= 0 {
+		return 0
+	}
+	seen := 0
+	i := 0
+	for i < len(b) && seen < units {
+		r, sz := decodeWTF8Rune(b, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		add := 1
+		if r >= 0x10000 {
+			add = 2
+		}
+		if seen+add > units {
+			return i
+		}
+		seen += add
+		i += sz
+	}
+	return i
+}
+
+func encodeWTF8Rune(r rune, out *Vec[byte]) {
+	u := int(r)
+	if u < 0x80 {
+		*out = append(*out, byte(u))
+		return
+	}
+	if u < 0x800 {
+		*out = append(*out, byte(0xC0|(u>>6)), byte(0x80|(u&0x3F)))
+		return
+	}
+	if u < 0x10000 {
+		*out = append(*out, byte(0xE0|(u>>12)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+		return
+	}
+	*out = append(*out, byte(0xF0|(u>>18)), byte(0x80|((u>>12)&0x3F)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+}
+
+// utf16Cursor tracks a byte/UTF-16 position in a copied raw string while
+// advancing monotonically through matches, keeping total work linear.
+type utf16Cursor struct {
+	raw     []const byte
+	bytePos int
+	unitPos int
+}
+
+func (c *utf16Cursor) advanceTo(target int) (int, bool) {
+	i := c.bytePos
+	u := c.unitPos
+	for u < target && i < len(c.raw) {
+		r, sz := decodeWTF8Rune(c.raw, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		units := 1
+		if r >= 0x10000 {
+			units = 2
+		}
+		if u+units > target {
+			return i, false
+		}
+		i += sz
+		u += units
+	}
+	if u != target {
+		return i, false
+	}
+	c.bytePos = i
+	c.unitPos = u
+	return i, true
+}
+
+// sliceUnits returns the handle for [fromUnit,toUnit) advancing cursor.
+func (it *Interp) sliceUnits(h value.Str, c *utf16Cursor, fromUnit, toUnit int) (value.Str, error) {
+	if fromUnit != c.unitPos {
+		if fromUnit < c.unitPos {
+			return it.sliceUTF16(h, fromUnit, toUnit)
+		}
+		if _, ok := c.advanceTo(fromUnit); !ok {
+			seg, err := it.sliceUTF16(h, fromUnit, toUnit)
+			if err != nil {
+				return value.Str{}, err
+			}
+			c.bytePos = utf16UnitsToByte(c.raw, toUnit)
+			c.unitPos = toUnit
+			return seg, nil
+		}
+	}
+	startByte := c.bytePos
+	endByte, ok := c.advanceTo(toUnit)
+	if !ok {
+		seg, err := it.sliceUTF16(h, fromUnit, toUnit)
+		if err != nil {
+			return value.Str{}, err
+		}
+		c.bytePos = utf16UnitsToByte(c.raw, toUnit)
+		c.unitPos = toUnit
+		return seg, nil
+	}
+	return subHandle(h, startByte, endByte), nil
+}
+
+// sliceUTF16 returns a Str handle for code unit range [startUnit,endUnit).
+func (it *Interp) sliceUTF16(h value.Str, startUnit, endUnit int) (value.Str, error) {
+	raw := it.store.Bytes(h)
+	ascii := true
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= 0x80 {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		if startUnit < 0 {
+			startUnit = 0
+		}
+		if endUnit > len(raw) {
+			endUnit = len(raw)
+		}
+		if startUnit > len(raw) {
+			startUnit = len(raw)
+		}
+		if endUnit < startUnit {
+			endUnit = startUnit
+		}
+		return subHandle(h, startUnit, endUnit), nil
+	}
+	startB := utf16UnitsToByte(raw, startUnit)
+	endB := utf16UnitsToByte(raw, endUnit)
+	// If boundaries split a surrogate pair, produce new WTF-8 bytes.
+	check := true
+	// verify start/end are code point boundaries
+	verifyUnits := func(posByte int, units int) bool {
+		seen := 0
+		i := 0
+		for i < len(raw) {
+			if i == posByte {
+				return seen == units
+			}
+			r, sz := decodeWTF8Rune(raw, i)
+			if sz <= 0 {
+				sz = 1
+			}
+			if r >= 0x10000 {
+				seen += 2
+			} else {
+				seen++
+			}
+			i += sz
+		}
+		return posByte == len(raw) && seen == units
+	}
+	if startB < 0 || endB < startB || endB > len(raw) {
+		check = false
+	}
+	if !check || !verifyUnits(startB, startUnit) || !verifyUnits(endB, endUnit) {
+		// Build from UTF-16 code units (handles splitting surrogate pairs).
+		var units Vec[uint16]
+		i := 0
+		for i < len(raw) && len(units) < endUnit {
+			r, sz := decodeWTF8Rune(raw, i)
+			if sz <= 0 {
+				sz = 1
+			}
+			if r >= 0x10000 {
+				u := int(r) - 0x10000
+				units = append(units, uint16(0xD800+(u>>10)), uint16(0xDC00+(u&0x3FF)))
+			} else {
+				units = append(units, uint16(r))
+			}
+			i += sz
+		}
+		if startUnit > len(units) {
+			startUnit = len(units)
+		}
+		if endUnit > len(units) {
+			endUnit = len(units)
+		}
+		var out Vec[byte]
+		k := startUnit
+		for k < endUnit {
+			u := units[k]
+			if u >= 0xD800 && u <= 0xDBFF && k+1 < endUnit {
+				lo := units[k+1]
+				if lo >= 0xDC00 && lo <= 0xDFFF {
+					r := rune(0x10000 + ((int(u) - 0xD800) << 10) + (int(lo) - 0xDC00))
+					encodeWTF8Rune(r, &out)
+					k += 2
+					continue
+				}
+			}
+			encodeWTF8Rune(rune(u), &out)
+			k++
+		}
+		nh, err := it.store.PutBytes(out[:])
+		if err != nil {
+			return value.Str{}, it.wrapStoreError(err)
+		}
+		return nh, nil
+	}
+	return subHandle(h, startB, endB), nil
+}
+
+func (it *Interp) matchObjectFromRegex(rec *const FuncRec, text value.Str, m *const regex.Match, baseByte, baseUnits int) (value.Val, error) {
+	raw := it.store.Bytes(text)
+	startB := m.Start
+	endB := m.End
+	startU := baseUnits + utf16LenBytes(raw, baseByte, startB)
+	endU := startU + utf16LenBytes(raw, startB, endB)
+	b := it.store.NewObj()
+	matchH := subHandle(text, startB, endB)
+	if err := it.tupleSet(&b, "match", value.Val.Str(matchH)); err != nil {
+		return value.Val.Undef, err
+	}
+	if err := it.tupleSet(&b, "start", value.Val.Int(int64(startU))); err != nil {
+		return value.Val.Undef, err
+	}
+	if err := it.tupleSet(&b, "end", value.Val.Int(int64(endU))); err != nil {
+		return value.Val.Undef, err
+	}
+	var groups Vec[value.Val]
+	for i := 0; i < len(m.Groups); i++ {
+		sp := m.Groups[i]
+		if sp.Start < 0 {
+			groups = append(groups, value.Val.Undef)
+		} else {
+			groups = append(groups, value.Val.Str(subHandle(text, sp.Start, sp.End)))
+		}
+	}
+	gv, err := it.store.PutArr(groups[:], 0)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	if err := it.tupleSet(&b, "groups", gv); err != nil {
+		return value.Val.Undef, err
+	}
+	nextRec := FuncRec{
+		Kind:      FnMatchNext,
+		RegIdx:    rec.RegIdx,
+		Pattern:   rec.Pattern,
+		Flags:     text,
+		Off:       uint32(endB),
+		Len:       uint32(endU),
+		Pos:       rec.Pos,
+		Arity:     0,
+	}
+	nextVal := it.newFunc(nextRec)
+	if err := it.tupleSet(&b, "next", nextVal); err != nil {
+		return value.Val.Undef, err
+	}
+	rv, err := it.putTuple(&b)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return rv, nil
+}
+
+func (it *Interp) appendJSStringVal(v value.Val, out *Vec[byte], inArray bool) error {
+	switch x := v.(type) {
+	case value.Undef:
+		if !inArray {
+			*out = append(*out, "undefined"...)
+		}
+	case value.Null:
+		if !inArray {
+			*out = append(*out, "null"...)
+		}
+	case value.Bool:
+		if bool(x) {
+			*out = append(*out, "true"...)
+		} else {
+			*out = append(*out, "false"...)
+		}
+	case value.Int:
+		value.AppendNumber(it.store, v, out)
+	case value.Big:
+		value.AppendNumber(it.store, v, out)
+	case value.Num:
+		f := float64(x)
+		if math.IsNaN(f) {
+			*out = append(*out, "NaN"...)
+		} else if math.IsInf(f, 0) {
+			if f < 0 {
+				*out = append(*out, "-Infinity"...)
+			} else {
+				*out = append(*out, "Infinity"...)
+			}
+		} else {
+			value.AppendNumber(it.store, v, out)
+		}
+	case value.Str:
+		{
+			sb := it.store.Bytes(x)
+			*out = append(*out, sb...)
+		}
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				*out = append(*out, ',')
+			}
+			if err := it.appendJSStringVal(it.store.ArrAt(x, i), out, true); err != nil {
+				return err
+			}
+		}
+	case value.Obj:
+		*out = append(*out, "[object Object]"...)
+	case value.Func:
+		*out = append(*out, "[object Object]"...)
+	}
+	return nil
+}
+
+func (it *Interp) regexText(v value.Val) (value.Str, error) {
+	if s, ok := valStrOf(v); ok {
+		return s, nil
+	}
+	var out Vec[byte]
+	if err := it.appendJSStringVal(v, &out, false); err != nil {
+		return value.Str{}, err
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Str{}, it.wrapStoreError(err)
+	}
+	return h, nil
+}
+
+func (it *Interp) applyRegexRec(rec *const FuncRec, args []const value.Val) (value.Val, error) {
+	textVal := argAt(args, 0)
+	text, err := it.regexText(textVal)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	fromByte := 0
+	baseUnits := 0
+	fromArg := argAt(args, 1)
+	if !isUndef(fromArg) {
+		// JS regex lastIndex is a UTF-16 code unit index.
+		units := int(value.ToFloat(it.store, fromArg))
+		raw := it.store.Bytes(text)
+		fromByte = utf16UnitsToByte(raw, units)
+		baseUnits = units
+	}
+	return it.regexMatchFrom(rec, text, fromByte, baseUnits)
+}
+
+func (it *Interp) strByteLen(h value.Str) int {
+	b := it.store.Bytes(h)
+	return len(b)
+}
+
+func (it *Interp) applyMatchNextRec(rec *const FuncRec) (value.Val, error) {
+	rawLen := it.strByteLen(rec.Flags)
+	if int(rec.Off) >= rawLen {
+		return value.Val.Undef, nil
+	}
+	res, err := it.regexMatchFrom(rec, rec.Flags, int(rec.Off), int(rec.Len))
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if !isUndef(res) {
+		mv, ok := it.tupleGet(res, "match")
+		if ok {
+			if ms, isStr := valStrOf(mv); isStr && ms.Len == 0 {
+				return value.Val.Undef, new(Error{Code: "D1004", Position: int(rec.Pos), HasPosition: rec.Pos >= 0, Value: value.Val.Str(rec.Pattern), HasValue: true})
+			}
+		}
+	}
+	return res, nil
+}
+
+// evaluateMatcher invokes a regex or user matcher function on str.
+func (it *Interp) evaluateMatcher(matcher value.Val, str value.Val, input value.Val, env uint32) (value.Val, error) {
+	var args [1]value.Val
+	args[0] = str
+	result, err := it.apply(matcher, args[:], input, env, "", false, 0, false)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if !isUndef(result) {
+		valid := false
+		if oi, ok := valObjIdxOf(result); ok {
+			// Check the matcher result has at least one of the reference's
+			// recognized fields with the right kind.
+			if sv, has := it.store.ObjGet(result, []const byte("start")); has {
+				if it.isNumKind(sv) {
+					valid = true
+				}
+			}
+			if !valid {
+				if ev, has := it.store.ObjGet(result, []const byte("end")); has {
+					if it.isNumKind(ev) {
+						valid = true
+					}
+				}
+			}
+			if !valid {
+				if gv, has := it.store.ObjGet(result, []const byte("groups")); has && it.isArr(gv) {
+					valid = true
+				}
+			}
+			if !valid {
+				if nv, has := it.store.ObjGet(result, []const byte("next")); has && isFuncVal(nv) {
+					valid = true
+				}
+			}
+			_ = oi
+		}
+		if !valid {
+			return value.Val.Undef, new(Error{Code: "T1010"})
+		}
+	}
+	return result, nil
+}
+
+func (it *Interp) fieldNumber(obj value.Val, key string) float64 {
+	if v, ok := it.store.ObjGet(obj, []const byte(key)); ok {
+		switch x := v.(type) {
+		case value.Int:
+			_ = x
+			return value.ToFloat(it.store, v)
+		case value.Num:
+			_ = x
+			return value.ToFloat(it.store, v)
+		case value.Big:
+			_ = x
+			return value.ToFloat(it.store, v)
+		default:
+		}
+	}
+	return math.NaN()
+}
+
+func (it *Interp) fieldVal(obj value.Val, key string) value.Val {
+	if v, ok := it.store.ObjGet(obj, []const byte(key)); ok {
+		return v
+	}
+	return value.Val.Undef
+}
+
+func (it *Interp) fnMatchExternal(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	str := argAt(args, 0)
+	if isUndef(str) {
+		return value.Val.Undef, nil
+	}
+	matcher := argAt(args, 1)
+	limitVal := argAt(args, 2)
+	limit := math.Inf(1)
+	hasLimit := !isUndef(limitVal)
+	if hasLimit {
+		limit = value.ToFloat(it.store, limitVal)
+		if limit < 0 {
+			return value.Val.Undef, new(Error{Code: "D3040", Value: limitVal, HasValue: true, Index: 3, HasIndex: true})
+		}
+	}
+	var out Vec[value.Val]
+	if !hasLimit || limit > 0 {
+		count := 0
+		matches, err := it.evaluateMatcher(matcher, str, input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		for !isUndef(matches) && (!hasLimit || float64(count) < limit) {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			b := it.store.NewObj()
+			mv := it.fieldVal(matches, "match")
+			if err := it.tupleSet(&b, "match", mv); err != nil {
+				return value.Val.Undef, err
+			}
+			startV := it.fieldVal(matches, "start")
+			if err := it.tupleSet(&b, "index", startV); err != nil {
+				return value.Val.Undef, err
+			}
+			gv := it.fieldVal(matches, "groups")
+			if err := it.tupleSet(&b, "groups", gv); err != nil {
+				return value.Val.Undef, err
+			}
+			ov, err := it.putTuple(&b)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			out = append(out, ov)
+			nextV := it.fieldVal(matches, "next")
+			if isUndef(nextV) {
+				break
+			}
+			matches, err = it.evaluateMatcher(nextV, str, input, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			count++
+		}
+	}
+	return it.putSeq(out[:])
+}
+
+func (it *Interp) fnContainsExternal(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	str := argAt(args, 0)
+	token := argAt(args, 1)
+	if isUndef(str) || isUndef(token) {
+		return value.Val.Undef, nil
+	}
+	if ts, ok := valStrOf(token); ok {
+		ss, _ := valStrOf(str)
+		sb := it.store.Bytes(ss)
+		tb := it.store.Bytes(ts)
+		return value.Val.Bool(bytesIndex(sb, tb, 0) >= 0), nil
+	}
+	matches, err := it.evaluateMatcher(token, str, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return value.Val.Bool(!isUndef(matches)), nil
+}
+
+// jsParseIntLimited is parseInt(substring(b, pos, pos+maxLen), 10).
+func jsParseIntLimited(b []const byte, pos, maxLen int) (int, bool) {
+	end := pos + maxLen
+	if end > len(b) {
+		end = len(b)
+	}
+	i := pos
+	for i < end && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r' || b[i] == '\v' || b[i] == '\f') {
+		i++
+	}
+	neg := false
+	if i < end && (b[i] == '+' || b[i] == '-') {
+		neg = b[i] == '-'
+		i++
+	}
+	start := i
+	v := 0
+	for i < end && b[i] >= '0' && b[i] <= '9' {
+		v = v*10 + int(b[i]-'0')
+		i++
+	}
+	if i == start {
+		return 0, false
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+func (it *Interp) expandReplacement(repl []const byte, matchObj value.Val) (Vec[byte], error) {
+	var out Vec[byte]
+	position := 0
+	index := bytesIndex(repl, []const byte("$"), position)
+	matchStr := it.fieldVal(matchObj, "match")
+	matchH, _ := valStrOf(matchStr)
+	matchBytes := it.store.Bytes(matchH)
+	var matchCopy Vec[byte]
+	matchCopy = append(matchCopy, matchBytes...)
+	groupsVal := it.fieldVal(matchObj, "groups")
+	groupCount := 0
+	var groups Vec[value.Val]
+	if it.isArr(groupsVal) {
+		groupCount = it.store.ArrLen(groupsVal)
+		for i := 0; i < groupCount; i++ {
+			groups = append(groups, it.store.ArrGet(groupsVal, i))
+		}
+	}
+	for index != -1 && position < len(repl) {
+		if err := it.checkTime(); err != nil {
+			return move out, err
+		}
+		out = append(out, repl[position:index]...)
+		position = index + 1
+		if position >= len(repl) {
+			out = append(out, '$')
+			break
+		}
+		dollarVal := repl[position]
+		if dollarVal == '$' {
+			out = append(out, '$')
+			position++
+		} else if dollarVal == '0' {
+			out = append(out, matchCopy[:]...)
+			position++
+		} else {
+			maxDigits := 1
+			if groupCount > 0 {
+				maxDigits = 1
+				n := groupCount
+				for n >= 10 {
+					maxDigits++
+					n /= 10
+				}
+			}
+			idx, ok := jsParseIntLimited(repl, position, maxDigits)
+			if ok {
+				if maxDigits > 1 && idx > groupCount {
+					idx2, ok2 := jsParseIntLimited(repl, position, maxDigits-1)
+					if ok2 {
+						idx = idx2
+					}
+				}
+				if groupCount > 0 && idx >= 1 && idx <= groupCount {
+					gv := groups[idx-1]
+					if !isUndef(gv) {
+						if gs, isStr := valStrOf(gv); isStr {
+							out = append(out, it.store.Bytes(gs)...)
+						} else {
+							cs, err := it.castString(gv)
+							if err != nil {
+								return move out, err
+							}
+							out = append(out, it.store.Bytes(cs)...)
+						}
+					}
+				}
+				// position += index.toString().length (JS)
+				position += len(strconv.Itoa(idx))
+			} else {
+				out = append(out, '$')
+			}
+		}
+		index = bytesIndex(repl, []const byte("$"), position)
+	}
+	if position < len(repl) {
+		out = append(out, repl[position:]...)
+	}
+	return move out, nil
+}
+
+func (it *Interp) fnReplaceWithString(str value.Str, replStr value.Str, pattern value.Val, limit float64, hasLimit bool, input value.Val, env uint32) (value.Val, error) {
+	outp := unsafe.Of(&it.bytesBuf)
+	out := unsafe(outp.Raw())
+	out.Truncate(0)
+	if isStrPattern(pattern) {
+		ps, _ := valStrOf(pattern)
+		raw := it.store.Bytes(str)
+		pat := it.store.Bytes(ps)
+		repl := it.store.Bytes(replStr)
+		lim := it.store.Limit()
+		used := it.store.UsedBytes()
+		position := 0
+		count := 0
+		idx := bytesIndex(raw, pat, 0)
+		for idx != -1 && (!hasLimit || float64(count) < limit) {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := appendCheckedRaw(out, raw[position:idx], lim, used); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := appendCheckedRaw(out, repl, lim, used); err != nil {
+				return value.Val.Undef, err
+			}
+			position = idx + len(pat)
+			count++
+			idx = bytesIndex(raw, pat, position)
+		}
+		if err := appendCheckedRaw(out, raw[position:], lim, used); err != nil {
+			return value.Val.Undef, err
+		}
+		h, err := it.store.PutBytes((*out)[:])
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return value.Val.Str(h), nil
+	}
+	// Regex/matcher pattern: copy raw and replacement because match objects may
+	// append to the store while iterating.
+	rawp := unsafe.Of(&it.bytesBuf2)
+	rawBuf := unsafe(rawp.Raw())
+	rawBuf.Truncate(0)
+	*rawBuf = append(*rawBuf, it.store.Bytes(str)...)
+	replp := unsafe.Of(&it.bytesBuf3)
+	replBuf := unsafe(replp.Raw())
+	replBuf.Truncate(0)
+	*replBuf = append(*replBuf, it.store.Bytes(replStr)...)
+	repl := (*replBuf)[:]
+	matches, err := it.evaluateMatcher(pattern, value.Val.Str(str), input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if isUndef(matches) {
+		*out = append(*out, (*rawBuf)...)
+		h, perr := it.store.PutBytes((*out)[:])
+		if perr != nil {
+			return value.Val.Undef, it.wrapStoreError(perr)
+		}
+		return value.Val.Str(h), nil
+	}
+	count := 0
+	posUnits := 0
+	cur := utf16Cursor{raw: (*rawBuf)[:]}
+	for !isUndef(matches) && (!hasLimit || float64(count) < limit) {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		startV := it.fieldVal(matches, "start")
+		startU := int(value.ToFloat(it.store, startV))
+		seg, err := it.sliceUnits(str, &cur, posUnits, startU)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		lim := it.store.Limit()
+		used := it.store.UsedBytes()
+		if err := appendCheckedRaw(out, it.store.Bytes(seg), lim, used); err != nil {
+			return value.Val.Undef, err
+		}
+		if len(repl) > 0 {
+			sub, serr := it.expandReplacement(repl, matches)
+			if serr != nil {
+				return value.Val.Undef, serr
+			}
+			if err := appendCheckedRaw(out, sub[:], lim, used); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		endV := it.fieldVal(matches, "end")
+		endU := int(value.ToFloat(it.store, endV))
+		if endU > startU {
+			if _, aerr := it.sliceUnits(str, &cur, startU, endU); aerr != nil {
+				return value.Val.Undef, aerr
+			}
+		}
+		posUnits = endU
+		count++
+		nextV := it.fieldVal(matches, "next")
+		if isUndef(nextV) {
+			matches = value.Val.Undef
+		} else {
+			matches, err = it.evaluateMatcher(nextV, value.Val.Str(str), input, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+		}
+	}
+	seg, err := it.sliceUTF16(str, posUnits, 1<<30)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	lim := it.store.Limit()
+	used := it.store.UsedBytes()
+	if err := appendCheckedRaw(out, it.store.Bytes(seg), lim, used); err != nil {
+		return value.Val.Undef, err
+	}
+	h, err := it.store.PutBytes((*out)[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnReplaceExternal(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	strVal := argAt(args, 0)
+	pattern := argAt(args, 1)
+	replacement := argAt(args, 2)
+	limitVal := argAt(args, 3)
+	if isUndef(strVal) || isUndef(pattern) {
+		return value.Val.Undef, nil
+	}
+	if ps, ok := valStrOf(pattern); ok && ps.Len == 0 {
+		return value.Val.Undef, new(Error{Code: "D3010", Value: pattern, HasValue: true, Index: 2, HasIndex: true})
+	}
+	hasLimit := !isUndef(limitVal)
+	limit := math.Inf(1)
+	if hasLimit {
+		limit = value.ToFloat(it.store, limitVal)
+		if limit < 0 {
+			return value.Val.Undef, new(Error{Code: "D3011", Value: limitVal, HasValue: true, Index: 4, HasIndex: true})
+		}
+	}
+	if isUndef(replacement) && isStrPattern(pattern) {
+		// The reference appends the missing replacement to a string.
+		h, err := it.store.PutBytes([]const byte("undefined"))
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		replacement = value.Val.Str(h)
+	}
+	str, _ := valStrOf(strVal)
+	if replStr, okRepl := valStrOf(replacement); okRepl {
+		return it.fnReplaceWithString(str, replStr, pattern, limit, hasLimit, input, env)
+	}
+	raw := it.store.Bytes(str)
+	var copyRaw Vec[byte]
+	copyRaw = append(copyRaw, raw...)
+	replIsStr := false
+	var replBytes Vec[byte]
+	var out Vec[byte]
+	position := 0
+	isStrPat := isStrPattern(pattern)
+	if okP := isStrPattern(pattern); okP {
+		ps, _ := valStrOf(pattern)
+		pb := it.store.Bytes(ps)
+		var pat Vec[byte]
+		pat = append(pat, pb...)
+		posByte := 0
+		count := 0
+		idx := bytesIndex(copyRaw[:], pat[:], 0)
+		for idx != -1 && (!hasLimit || float64(count) < limit) {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.appendChecked(&out, copyRaw[position:idx]); err != nil {
+				return value.Val.Undef, err
+			}
+			if replIsStr {
+				if err := it.appendChecked(&out, replBytes[:]); err != nil {
+					return value.Val.Undef, err
+				}
+			} else {
+				// build a match object for function replacement with string pattern?
+				b := it.store.NewObj()
+				mh := subHandle(str, idx, idx+len(pat))
+				if err := it.tupleSet(&b, "match", value.Val.Str(mh)); err != nil {
+					return value.Val.Undef, err
+				}
+				if err := it.tupleSet(&b, "start", value.Val.Int(int64(utf16LenBytes(copyRaw[:], 0, idx)))); err != nil {
+					return value.Val.Undef, err
+				}
+				gv, _ := it.store.PutArr([]const value.Val{}, 0)
+				if err := it.tupleSet(&b, "groups", gv); err != nil {
+					return value.Val.Undef, err
+				}
+				mo, err := it.putTuple(&b)
+				if err != nil {
+					return value.Val.Undef, err
+				}
+				if err := it.replaceAppend(&out, replIsStr, replBytes[:], true, replacement, mo, input, env); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			position = idx + len(pat)
+			count++
+			idx = bytesIndex(copyRaw[:], pat[:], position)
+		}
+		if err := it.appendChecked(&out, copyRaw[position:]); err != nil {
+			return value.Val.Undef, err
+		}
+	} else {
+		// regex / matcher path
+		matches, err := it.evaluateMatcher(pattern, strVal, input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		count := 0
+		posUnits := 0
+		if !isUndef(matches) {
+			cur := utf16Cursor{raw: copyRaw[:]}
+			for !isUndef(matches) && (!hasLimit || float64(count) < limit) {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+				startV := it.fieldVal(matches, "start")
+				startU := int(value.ToFloat(it.store, startV))
+				// append substring from posUnits to startU
+				seg, err := it.sliceUnits(str, &cur, posUnits, startU)
+				if err != nil {
+					return value.Val.Undef, err
+				}
+				{
+					lim := it.store.Limit()
+					used := it.store.UsedBytes()
+					if err := appendCheckedRaw(&out, it.store.Bytes(seg), lim, used); err != nil {
+						return value.Val.Undef, err
+					}
+				}
+				if err := it.replaceAppend(&out, replIsStr, replBytes[:], isStrPat, replacement, matches, input, env); err != nil {
+					return value.Val.Undef, err
+				}
+				endV := it.fieldVal(matches, "end")
+				endU := int(value.ToFloat(it.store, endV))
+				matchV := it.fieldVal(matches, "match")
+				if ms, isStr := valStrOf(matchV); isStr {
+					// Ensure progress; zero-length handled by next()
+					_ = ms
+				}
+				if endU > startU {
+					if _, aerr := it.sliceUnits(str, &cur, startU, endU); aerr != nil {
+						return value.Val.Undef, aerr
+					}
+				}
+				posUnits = endU
+				count++
+				nextV := it.fieldVal(matches, "next")
+				if isUndef(nextV) {
+					matches = value.Val.Undef
+				} else {
+					matches, err = it.evaluateMatcher(nextV, strVal, input, env)
+					if err != nil {
+						return value.Val.Undef, err
+					}
+				}
+			}
+			seg, err := it.sliceUTF16(str, posUnits, 1<<30)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			{
+				lim := it.store.Limit()
+				used := it.store.UsedBytes()
+				if err := appendCheckedRaw(&out, it.store.Bytes(seg), lim, used); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+		} else {
+			if err := it.appendChecked(&out, copyRaw[:]); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) replaceAppend(out *Vec[byte], replIsStr bool, replBytes []const byte, strPattern bool, replacement value.Val, matchObj value.Val, input value.Val, env uint32) error {
+	if replIsStr {
+		if strPattern {
+			return it.appendChecked(out, replBytes)
+		}
+		sub, err := it.expandReplacement(replBytes, matchObj)
+		if err != nil {
+			return err
+		}
+		return it.appendChecked(out, sub[:])
+	}
+	var rargs Vec[value.Val]
+	rargs = append(rargs, matchObj)
+	res, err := it.apply(replacement, rargs[:], input, env, "", false, 0, false)
+	if err != nil {
+		return err
+	}
+	rs, isStr := valStrOf(res)
+	if !isStr {
+		return new(Error{Code: "D3012", Value: res, HasValue: true})
+	}
+	lim := it.store.Limit()
+	used := it.store.UsedBytes()
+	return appendCheckedRaw(out, it.store.Bytes(rs), lim, used)
+}
+
+func isStrPattern(v value.Val) bool {
+	_, ok := valStrOf(v)
+	return ok
+}
+
+func (it *Interp) fnSplitExternal(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	strVal := argAt(args, 0)
+	sepVal := argAt(args, 1)
+	limitVal := argAt(args, 2)
+	if isUndef(strVal) || isUndef(sepVal) {
+		return value.Val.Undef, nil
+	}
+	hasLimit := !isUndef(limitVal)
+	limit := math.Inf(1)
+	if hasLimit {
+		limit = value.ToFloat(it.store, limitVal)
+		if limit < 0 {
+			return value.Val.Undef, new(Error{Code: "D3020", Value: limitVal, HasValue: true, Index: 3, HasIndex: true})
+		}
+	}
+	str, _ := valStrOf(strVal)
+	var out smallVals
+	if !hasLimit || limit > 0 {
+		if sepStr, isStr := valStrOf(sepVal); isStr {
+			sepB := it.store.Bytes(sepStr)
+			if len(sepB) == 0 {
+				op := unsafe.Of(&it.bytesBuf2)
+				copyRaw := unsafe(op.Raw())
+				copyRaw.Truncate(0)
+				*copyRaw = append(*copyRaw, it.store.Bytes(str)...)
+				raw := (*copyRaw)[:]
+				count := 0
+				i := 0
+				runes := 0
+				for i < len(raw) && (!hasLimit || float64(count) < limit) {
+					if runes&0x3FF == 0 {
+						if err := it.checkTime(); err != nil {
+							return value.Val.Undef, err
+						}
+						if err := it.checkBudget(int64(out.len()+1) * 16); err != nil {
+							return value.Val.Undef, err
+						}
+					}
+					r, sz := decodeWTF8Rune(raw, i)
+					if sz <= 0 {
+						sz = 1
+					}
+					if r >= 0x10000 {
+						u := int(r) - 0x10000
+						hi := rune(0xD800 + (u >> 10))
+						lo := rune(0xDC00 + (u & 0x3FF))
+						if !hasLimit || float64(count) < limit {
+							tmp := unsafe(unsafe.Of(&it.bytesBuf3).Raw())
+							tmp.Truncate(0)
+							encodeWTF8Rune(hi, tmp)
+							h, err := it.store.PutBytes((*tmp)[:])
+							if err != nil {
+								return value.Val.Undef, it.wrapStoreError(err)
+							}
+							out.add(value.Val.Str(h))
+							count++
+						}
+						if !hasLimit || float64(count) < limit {
+							tmp := unsafe(unsafe.Of(&it.bytesBuf3).Raw())
+							tmp.Truncate(0)
+							encodeWTF8Rune(lo, tmp)
+							h, err := it.store.PutBytes((*tmp)[:])
+							if err != nil {
+								return value.Val.Undef, it.wrapStoreError(err)
+							}
+							out.add(value.Val.Str(h))
+							count++
+						}
+					} else {
+						out.add(value.Val.Str(subHandle(str, i, i+sz)))
+						count++
+					}
+					i += sz
+					runes++
+				}
+			} else {
+				raw := it.store.Bytes(str)
+				if len(raw) == 0 {
+					out.add(value.Val.Str(str))
+				} else {
+					pos := 0
+					pieceCount := 0
+					lim := -1
+					if hasLimit {
+						lim = int(limit)
+					}
+					for {
+						if lim >= 0 && pieceCount >= lim {
+							break
+						}
+						if pieceCount&0x3FF == 0 {
+							if err := it.checkTime(); err != nil {
+								return value.Val.Undef, err
+							}
+							if err := it.checkBudget(int64(out.len()+1) * 16); err != nil {
+								return value.Val.Undef, err
+							}
+						}
+						idx := bytesIndex(raw, sepB, pos)
+						if idx < 0 {
+							part := subHandle(str, pos, len(raw))
+							out.add(value.Val.Str(part))
+							break
+						}
+						part := subHandle(str, pos, idx)
+						out.add(value.Val.Str(part))
+						pieceCount++
+						pos = idx + len(sepB)
+					}
+				}
+			}
+		} else {
+			op := unsafe.Of(&it.bytesBuf2)
+			copyRaw := unsafe(op.Raw())
+			copyRaw.Truncate(0)
+			*copyRaw = append(*copyRaw, it.store.Bytes(str)...)
+			matches, err := it.evaluateMatcher(sepVal, strVal, input, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if isUndef(matches) {
+				out.add(value.Val.Str(str))
+			} else {
+				startUnits := 0
+				count := 0
+				cur := utf16Cursor{raw: (*copyRaw)[:]}
+				for !isUndef(matches) && (!hasLimit || float64(count) < limit) {
+					if err := it.checkTime(); err != nil {
+						return value.Val.Undef, err
+					}
+					startV := it.fieldVal(matches, "start")
+					startU := int(value.ToFloat(it.store, startV))
+					part, err := it.sliceUnits(str, &cur, startUnits, startU)
+					if err != nil {
+						return value.Val.Undef, err
+					}
+					out.add(value.Val.Str(part))
+					endV := it.fieldVal(matches, "end")
+					endU := int(value.ToFloat(it.store, endV))
+					if endU > startU {
+						if _, aerr := it.sliceUnits(str, &cur, startU, endU); aerr != nil {
+							return value.Val.Undef, aerr
+						}
+					}
+					startUnits = endU
+					count++
+					nextV := it.fieldVal(matches, "next")
+					if isUndef(nextV) {
+						matches = value.Val.Undef
+					} else {
+						matches, err = it.evaluateMatcher(nextV, strVal, input, env)
+						if err != nil {
+							return value.Val.Undef, err
+						}
+					}
+				}
+				if !hasLimit || float64(count) < limit {
+					rest, err := it.sliceUTF16(str, startUnits, 1<<30)
+					if err != nil {
+						return value.Val.Undef, err
+					}
+					out.add(value.Val.Str(rest))
+				}
+			}
+		}
+	}
+	rv, err := it.store.PutArr(out.slice(), 0)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+// ---- format package wrappers -------------------------------------------------
+
+func (it *Interp) wrapFormatError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if fe := errors.As[format.Error](err); fe != nil {
+		if fe.Value != "" {
+			h, perr := it.store.PutBytes([]const byte(fe.Value))
+			if perr == nil {
+				return new(Error{Code: fe.Code, Value: value.Val.Str(h), HasValue: true})
+			}
+		}
+		return new(Error{Code: fe.Code})
+	}
+	return err
+}
+
+func (it *Interp) fnFormatNumber(args []const value.Val) (value.Val, error) {
+	valueArg := argAt(args, 0)
+	if isUndef(valueArg) {
+		return value.Val.Undef, nil
+	}
+	picVal := argAt(args, 1)
+	picStr, _ := valStrOf(picVal)
+	picB := it.store.Bytes(picStr)
+	var pic Vec[byte]
+	pic = append(pic, picB...)
+	opts := format.DefaultNumberOptions()
+	optVal := argAt(args, 2)
+	if oi, ok := valObjIdxOf(optVal); ok {
+		cnt := it.store.ObjLenAt(oi)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(oi, i)
+			key := string(it.store.Bytes(e.Key))
+			if sv, isStr := valStrOf(e.Val); isStr {
+				val := string(it.store.Bytes(sv))
+				switch key {
+				case "decimal-separator":
+					opts.DecimalSeparator = val
+				case "grouping-separator":
+					opts.GroupingSeparator = val
+				case "exponent-separator":
+					opts.ExponentSeparator = val
+				case "infinity":
+					opts.Infinity = val
+				case "minus-sign":
+					opts.MinusSign = val
+				case "NaN":
+					opts.NaN = val
+				case "percent":
+					opts.Percent = val
+				case "per-mille":
+					opts.PerMille = val
+				case "zero-digit":
+					opts.ZeroDigit = val
+				case "digit":
+					opts.Digit = val
+				case "pattern-separator":
+					opts.PatternSeparator = val
+				}
+			}
+		}
+	}
+	out, ferr := format.FormatNumber(it.store, valueArg, pic[:], &opts)
+	if ferr != nil {
+		return value.Val.Undef, it.wrapFormatError(ferr)
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnFormatInteger(args []const value.Val) (value.Val, error) {
+	valueArg := argAt(args, 0)
+	if isUndef(valueArg) {
+		return value.Val.Undef, nil
+	}
+	picStr, _ := valStrOf(argAt(args, 1))
+	picB := it.store.Bytes(picStr)
+	var pic Vec[byte]
+	pic = append(pic, picB...)
+	out, ferr := format.FormatInteger(it.store, valueArg, pic[:])
+	if ferr != nil {
+		return value.Val.Undef, it.wrapFormatError(ferr)
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnParseInteger(args []const value.Val) (value.Val, error) {
+	textVal := argAt(args, 0)
+	if isUndef(textVal) {
+		return value.Val.Undef, nil
+	}
+	textStr, _ := valStrOf(textVal)
+	tb := it.store.Bytes(textStr)
+	var text Vec[byte]
+	text = append(text, tb...)
+	picStr, _ := valStrOf(argAt(args, 1))
+	pb := it.store.Bytes(picStr)
+	var pic Vec[byte]
+	pic = append(pic, pb...)
+	res, ferr := format.ParseInteger(it.store, text[:], pic[:])
+	if ferr != nil {
+		return value.Val.Undef, it.wrapFormatError(ferr)
+	}
+	return res, nil
+}
+
+func (it *Interp) fnFromMillis(args []const value.Val) (value.Val, error) {
+	millisArg := argAt(args, 0)
+	if isUndef(millisArg) {
+		return value.Val.Undef, nil
+	}
+	mf := value.ToFloat(it.store, millisArg)
+	var millis int64
+	if math.IsNaN(mf) || math.IsInf(mf, 0) || mf > 8640000000000000.0 || mf < -8640000000000000.0 {
+		millis = 9000000000000000
+	} else {
+		millis = int64(math.Trunc(mf))
+	}
+	var pic ?[]const byte = nil
+	picArg := argAt(args, 1)
+	if !isUndef(picArg) {
+		if ps, ok := valStrOf(picArg); ok {
+			pic = it.store.Bytes(ps)
+		}
+	}
+	var tz ?[]const byte = nil
+	tzArg := argAt(args, 2)
+	if !isUndef(tzArg) {
+		if ts, ok := valStrOf(tzArg); ok {
+			tz = it.store.Bytes(ts)
+		}
+	}
+	out, ferr := format.FormatDateTime(millis, pic, tz)
+	if ferr != nil {
+		return value.Val.Undef, it.wrapFormatError(ferr)
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnToMillis(args []const value.Val) (value.Val, error) {
+	textArg := argAt(args, 0)
+	if isUndef(textArg) {
+		return value.Val.Undef, nil
+	}
+	ts, _ := valStrOf(textArg)
+	tb := it.store.Bytes(ts)
+	var text Vec[byte]
+	text = append(text, tb...)
+	var pic ?[]const byte = nil
+	picArg := argAt(args, 1)
+	if !isUndef(picArg) {
+		if ps, ok := valStrOf(picArg); ok {
+			pic = it.store.Bytes(ps)
+		}
+	}
+	millis, ok, ferr := format.ParseDateTime(text[:], pic, it.nowMillis)
+	if ferr != nil {
+		return value.Val.Undef, it.wrapFormatError(ferr)
+	}
+	if !ok {
+		return value.Val.Undef, nil
+	}
+	return value.Val.Int(millis), nil
+}
+
+// isoNow formats the evaluation's time like $now() without arguments. ok is
+// false for years outside 0000 to 9999.
+func (it *Interp) isoNow() (value.Val, bool, error) {
+	ms := it.nowMillis
+	if ms < -62167219200000 || ms > 253402300799999 {
+		return value.Val.Undef, false, nil
+	}
+	days := ms / 86400000
+	rest := ms % 86400000
+	if rest < 0 {
+		rest += 86400000
+		days--
+	}
+	// Civil date from days since 1970-01-01, counted in 400-year eras.
+	z := days + 719468
+	era := z / 146097
+	if z < 0 {
+		era = (z - 146096) / 146097
+	}
+	doe := z - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	day := doy - (153*mp+2)/5 + 1
+	month := mp + 3
+	year := yoe + era*400
+	if month > 12 {
+		month -= 12
+		year++
+	}
+	var out [24]byte
+	copy(out[:], []const byte("0000-00-00T00:00:00.000Z"))
+	putDigits(out[0:4], year)
+	putDigits(out[5:7], month)
+	putDigits(out[8:10], day)
+	putDigits(out[11:13], rest/3600000)
+	putDigits(out[14:16], rest/60000%60)
+	putDigits(out[17:19], rest/1000%60)
+	putDigits(out[20:23], rest%1000)
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, true, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), true, nil
+}
+
+func putDigits(dst []byte, n int64) {
+	for i := len(dst) - 1; i >= 0; i-- {
+		dst[i] = byte('0' + n%10)
+		n /= 10
+	}
+}
+
+func (it *Interp) fnNow(args []const value.Val) (value.Val, error) {
+	if isUndef(argAt(args, 0)) && isUndef(argAt(args, 1)) {
+		if v, ok, err := it.isoNow(); ok {
+			return v, err
+		}
+	}
+	var pic ?[]const byte = nil
+	picArg := argAt(args, 0)
+	if !isUndef(picArg) {
+		if ps, ok := valStrOf(picArg); ok {
+			pic = it.store.Bytes(ps)
+		}
+	}
+	var tz ?[]const byte = nil
+	tzArg := argAt(args, 1)
+	if !isUndef(tzArg) {
+		if ts, ok := valStrOf(tzArg); ok {
+			tz = it.store.Bytes(ts)
+		}
+	}
+	out, ferr := format.FormatDateTime(it.nowMillis, pic, tz)
+	if ferr != nil {
+		return value.Val.Undef, it.wrapFormatError(ferr)
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnMillis(args []const value.Val) (value.Val, error) {
+	return value.Val.Int(it.nowMillis), nil
+}

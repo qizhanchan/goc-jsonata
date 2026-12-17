@@ -1,0 +1,1176 @@
+package server
+
+import (
+	"errors"
+	"io"
+	"mem"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"queue"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+func serverDefaultInflight(maxBody int) int64 {
+	if maxBody < 1<<30 {
+		return 1 << 30
+	}
+	return int64(maxBody)
+}
+
+type testServer struct {
+	addr    string
+	stop    sync.Mutex[?http.Stopper]
+	done    queue.Queue[string]
+	handle  thread.Handle
+	poolCtl Box[PoolControl]
+}
+
+func startTestServerFull(t *testing.T, dir string, cfg Config, workers, queueSize int) testServer {
+	t.Helper()
+	log := NewLogger()
+	store, err := OpenStore(dir, 10, cfg.MaxExpression, 64, log)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+		panic("unreachable")
+	}
+	metrics := NewMetrics()
+	monitor := NewMonitor()
+	pool, poolCtl := NewPool(workers, queueSize, metrics, store, log)
+	app := NewApp(store, pool, metrics, log, monitor, cfg)
+	stopSlot := sync.NewMutex[?http.Stopper](nil)
+	done := queue.New[string](1)
+	ready := queue.New[string](1)
+	appCopy := app
+	h := thread.Spawn(new(move func() {
+		l, lerr := net.Listen("tcp", "127.0.0.1:0")
+		if lerr != nil {
+			ready.Send("ERR:" + lerr.Error())
+			done.Send("serve: listen failed")
+			return
+		}
+		ready.Send("OK:" + l.Addr())
+		srv := NewHTTPServer(move appCopy, cfg)
+		sp := srv.Stopper()
+		stopSlot.With(func(p *?http.Stopper) { *p = sp })
+		serr := srv.Serve(move l)
+		if serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			done.Send("serve:" + serr.Error())
+		} else {
+			done.Send("")
+		}
+	}))
+	addrMsg := ready.Recv() ?? "ERR:no address"
+	if !strings.HasPrefix(addrMsg, "OK:") {
+		t.Fatalf("Listen: %s", addrMsg)
+		return testServer{}
+	}
+	addr := addrMsg[3:]
+	return testServer{addr: addr, stop: stopSlot, done: done, handle: move h, poolCtl: new(move poolCtl)}
+}
+
+func startTestServer(t *testing.T, dir string, workers, queueSize int, timeoutMs int64, maxBody, maxExpr int, token string) testServer {
+	t.Helper()
+	cfg := Config{
+		Token: token, MaxBody: maxBody, MaxExpression: maxExpr,
+		EvalTimeoutMs: timeoutMs, EvalMemory: 128 << 20,
+		MaxInflight: serverDefaultInflight(maxBody), ReadTimeoutMs: 5000, WriteTimeoutMs: 5000,
+	}
+	return startTestServerFull(t, dir, cfg, workers, queueSize)
+}
+
+func (ts *testServer) shutdown(t *testing.T) {
+	t.Helper()
+	var sp ?http.Stopper
+	for i := 0; i < 500; i++ {
+		ts.stop.With(func(p *?http.Stopper) { sp = mem.Take(p) })
+		if sp != nil {
+			break
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+	if sp == nil {
+		t.Fatalf("server did not publish a stopper")
+		return
+	}
+	sp.Stop()
+	msg := ts.done.Recv() ?? ""
+	if msg != "" {
+		t.Fatalf("Serve: %s", msg)
+	}
+	ts.handle.Join()
+	ts.poolCtl.Close()
+}
+
+func writeAllConn(c *net.Conn, data []const byte) error {
+	off := 0
+	for off < len(data) {
+		n, err := c.Write(data[off:])
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return errors.New("short write")
+		}
+		off += n
+	}
+	return nil
+}
+
+func rawRequest(addr, method, path, body, extra string) string {
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		return "DIAL: " + err.Error()
+	}
+	req := method + " " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nConnection: close\r\nContent-Length: " +
+		strconv.Itoa(len(body)) + "\r\n" + extra + "\r\n" + body
+	_ = writeAllConn(&c, []const byte(req))
+	var out Vec[byte]
+	buf := make(Vec[byte], 4096)
+	for {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			out = append(out, buf[:n]...)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	c.Close()
+	return string(out[:])
+}
+
+type testResp struct {
+	status  int
+	head    string
+	body    string
+	headers string
+}
+
+func parseResp(t *testing.T, raw string) testResp {
+	t.Helper()
+	head, body, ok := strings.Cut(raw, "\r\n\r\n")
+	if !ok {
+		t.Fatalf("malformed HTTP response: %q", raw)
+	}
+	line := head
+	if i := strings.IndexByte(line, '\r'); i >= 0 {
+		line = line[:i]
+	}
+	parts := strings.Split(line, " ")
+	if len(parts) < 2 {
+		t.Fatalf("bad status line: %q", line)
+	}
+	code, err := strconv.Atoi(parts[1])
+	if err != nil {
+		t.Fatalf("bad status code: %q", line)
+	}
+	return testResp{status: code, head: head, body: body}
+}
+
+func headerOf(head, name string) string {
+	lines := strings.Split(head, "\r\n")
+	prefix := name + ": "
+	for i := 1; i < len(lines); i++ {
+		if strings.HasPrefix(lines[i], prefix) {
+			return strings.TrimSpace(lines[i][len(prefix):])
+		}
+	}
+	return ""
+}
+
+func expectStatus(t *testing.T, raw string, want int) testResp {
+	t.Helper()
+	r := parseResp(t, raw)
+	if r.status != want {
+		t.Fatalf("status = %d, want %d; raw=%q", r.status, want, raw)
+	}
+	return r
+}
+
+func expectJSONHeaders(t *testing.T, r *const testResp) {
+	t.Helper()
+	if ct := headerOf(r.head, "Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	cl := headerOf(r.head, "Content-Length")
+	if cl != strconv.Itoa(len(r.body)) {
+		t.Fatalf("Content-Length = %q, body %d bytes", cl, len(r.body))
+	}
+}
+
+func expectError(t *testing.T, raw string, status int, code string) {
+	t.Helper()
+	r := expectStatus(t, raw, status)
+	if ct := headerOf(r.head, "Content-Type"); ct != "application/json" {
+		t.Fatalf("error Content-Type = %q", ct)
+	}
+	if cl := headerOf(r.head, "Content-Length"); cl != strconv.Itoa(len(r.body)) {
+		t.Fatalf("error Content-Length = %q, body %d", cl, len(r.body))
+	}
+	if !strings.Contains(r.body, `"error":{`) {
+		t.Fatalf("error body = %q", r.body)
+	}
+	if code != "" && !strings.Contains(r.body, `"code":"`+code+`"`) {
+		t.Fatalf("error = %q, want code %s", r.body, code)
+	}
+}
+
+func pollMetricsUntil(t *testing.T, addr, needle string) bool {
+	t.Helper()
+	for i := 0; i < 1000; i++ {
+		raw := rawRequest(addr, "GET", "/metrics", "", "")
+		r := parseResp(t, raw)
+		if r.status == 200 && strings.Contains(r.body, needle) {
+			return true
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return false
+}
+
+func TestHandlersEndpoints(t *testing.T) {
+	dir, err := os.MkdirTemp("", "jsonatad-http-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 2, 8, 3000, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	// healthz GET + HEAD
+	raw := rawRequest(ts.addr, "GET", "/healthz", "", "")
+	r := expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if r.body != `{"status":"ok"}` {
+		t.Fatalf("healthz body = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "HEAD", "/healthz", "", "")
+	r = parseResp(t, raw)
+	if r.status != 200 || r.body != "" {
+		t.Fatalf("HEAD healthz status=%d body=%q", r.status, r.body)
+	}
+	if headerOf(r.head, "Content-Type") != "application/json" ||
+		headerOf(r.head, "Content-Length") != strconv.Itoa(len(`{"status":"ok"}`)) {
+		t.Fatalf("HEAD headers: %q", r.head)
+	}
+
+	// Unknown path and wrong method.
+	expectError(t, rawRequest(ts.addr, "GET", "/nope", "", ""), 404, "not_found")
+	raw = rawRequest(ts.addr, "POST", "/healthz", "", "")
+	r = expectStatus(t, raw, 405)
+	if !strings.Contains(headerOf(r.head, "Allow"), "GET") {
+		t.Fatalf("Allow header missing: %q", r.head)
+	}
+	expectError(t, raw, 405, "method_not_allowed")
+	raw = rawRequest(ts.addr, "GET", "/v1/rules/x/evaluate", "", "")
+	r = expectStatus(t, raw, 405)
+	if !strings.Contains(headerOf(r.head, "Allow"), "POST") {
+		t.Fatalf("Allow header = %q", r.head)
+	}
+
+	// List starts empty.
+	raw = rawRequest(ts.addr, "GET", "/v1/rules", "", "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if r.body != `{"rules":[]}` {
+		t.Fatalf("empty list = %q", r.body)
+	}
+
+	// PUT versions and idempotency.
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":"a + 1"}`, "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if r.body != `{"version":1}` {
+		t.Fatalf("PUT v1 = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":"a + 1"}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"version":1}` {
+		t.Fatalf("idempotent PUT = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":"a + 2"}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"version":2}` {
+		t.Fatalf("PUT v2 = %q", r.body)
+	}
+
+	// Invalid inputs and unknown fields.
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":"1 +"}`, ""), 400, "S0207")
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":"1","extra":2}`, ""), 400, "invalid_request")
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":`, ""), 400, "")
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/..", `{"expression":"1"}`, ""), 400, "invalid_name")
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/a%2Fb", `{"expression":"1"}`, ""), 400, "invalid_name")
+
+	// GET rule latest and version.
+	raw = rawRequest(ts.addr, "GET", "/v1/rules/demo", "", "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if !strings.Contains(r.body, `"expression":"a + 2"`) || !strings.Contains(r.body, `"version":2`) {
+		t.Fatalf("GET rule = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "GET", "/v1/rules/demo?version=1", "", "")
+	r = expectStatus(t, raw, 200)
+	if !strings.Contains(r.body, `"expression":"a + 1"`) || !strings.Contains(r.body, `"version":1`) {
+		t.Fatalf("GET old version = %q", r.body)
+	}
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules/demo?version=abc", "", ""), 400, "invalid_request")
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules/missing", "", ""), 404, "not_found")
+
+	// List includes rule.
+	raw = rawRequest(ts.addr, "GET", "/v1/rules", "", "")
+	r = expectStatus(t, raw, 200)
+	if !strings.Contains(r.body, `"name":"demo"`) || !strings.Contains(r.body, `"latest_version":2`) {
+		t.Fatalf("list = %q", r.body)
+	}
+
+	// Evaluate rule (latest and old version) and undefined result.
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/demo/evaluate", `{"a":40}`, "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if r.body != `{"result":42}` {
+		t.Fatalf("eval latest = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/demo/evaluate?version=1", `{"a":40}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":41}` {
+		t.Fatalf("eval v1 = %q", r.body)
+	}
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/missing/evaluate", `{}`, ""), 404, "not_found")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/demo/evaluate", `{bad`, ""), 400, "D2001")
+
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/undef", `{"expression":"$nothing"}`, "")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/undef/evaluate", `{}`, "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if r.body != `{}` || strings.Contains(r.body, "result") {
+		t.Fatalf("undefined result body = %q", r.body)
+	}
+
+	// Evaluation error is 422.
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/bad", `{"expression":"\"s\" - 1"}`, "")
+	expectStatus(t, raw, 200)
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/bad/evaluate", `{}`, ""), 422, "T2001")
+
+	// Debug evaluate endpoint.
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate",
+		`{"expression":"a + $c","input":{"a":1},"bindings":{"c":3}}`, "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	if r.body != `{"result":4}` {
+		t.Fatalf("debug eval = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"$nope","input":null}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{}` {
+		t.Fatalf("debug undefined = %q", r.body)
+	}
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"1 +"}`, ""), 400, "S0207")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"\"s\" - 1"}`, ""), 422, "T2001")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"a","extra":1}`, ""), 400, "invalid_request")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"a","bindings":[]}`, ""), 400, "invalid_request")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"a"`, ""), 400, "")
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/evaluate", "", ""), 405, "method_not_allowed")
+
+	// Big integers must not pass through float64.
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate",
+		`{"expression":"a","input":{"a":9007199254740993}}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":9007199254740993}` {
+		t.Fatalf("debug 2^53+1 = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate",
+		`{"expression":"a","input":{"a":589084071224307838838}}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":589084071224307838838}` {
+		t.Fatalf("debug big = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/big", `{"expression":"a"}`, "")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/big/evaluate", `{"a":589084071224307838838}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":589084071224307838838}` {
+		t.Fatalf("rule big = %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/big/evaluate", `{"a":9007199254740993}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":9007199254740993}` {
+		t.Fatalf("rule 2^53+1 = %q", r.body)
+	}
+
+	// Metrics endpoint.
+	raw = rawRequest(ts.addr, "GET", "/metrics", "", "")
+	r = expectStatus(t, raw, 200)
+	if !strings.HasPrefix(headerOf(r.head, "Content-Type"), "text/plain") {
+		t.Fatalf("metrics content type = %q", headerOf(r.head, "Content-Type"))
+	}
+	if headerOf(r.head, "Content-Length") != strconv.Itoa(len(r.body)) {
+		t.Fatalf("metrics Content-Length wrong")
+	}
+	if !strings.Contains(r.body, "jsonatad_requests_total") ||
+		!strings.Contains(r.body, `rule="demo"`) ||
+		!strings.Contains(r.body, "jsonatad_queue_length") {
+		t.Fatalf("metrics missing expected series: %q", r.body)
+	}
+
+	// DELETE and version not reused.
+	expectError(t, rawRequest(ts.addr, "DELETE", "/v1/rules/missing", "", ""), 404, "not_found")
+	raw = rawRequest(ts.addr, "DELETE", "/v1/rules/demo", "", "")
+	r = expectStatus(t, raw, 200)
+	expectJSONHeaders(t, &r)
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules/demo", "", ""), 404, "not_found")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/demo/evaluate", `{}`, ""), 404, "not_found")
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/demo", `{"expression":"a + 3"}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"version":3}` {
+		t.Fatalf("re-created version = %q", r.body)
+	}
+}
+
+func TestHandlersKeepAlive(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-ka-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 1, 4, 1000, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	c, err := net.Dial("tcp", ts.addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+		panic("unreachable")
+	}
+	defer c.Close()
+	req := "GET /healthz HTTP/1.1\r\nHost: " + ts.addr + "\r\n\r\n"
+	if err := writeAllConn(&c, []const byte(req)); err != nil {
+		t.Fatalf("write first: %v", err)
+	}
+	// Read first response exactly by Content-Length.
+	var buf [4096]byte
+	var got Vec[byte]
+	headEnd := -1
+	for headEnd < 0 {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			got = append(got, buf[:n]...)
+			idx := strings.Index(string(got[:]), "\r\n\r\n")
+			if idx >= 0 {
+				headEnd = idx + 4
+			}
+		}
+		if rerr != nil {
+			t.Fatalf("read first: %v", rerr)
+		}
+	}
+	head := string(got[:headEnd])
+	cl := 0
+	if v := headerOf(head[:headEnd-4], "Content-Length"); v != "" {
+		cl, _ = strconv.Atoi(v)
+	}
+	for len(got)-headEnd < cl {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			got = append(got, buf[:n]...)
+		}
+		if rerr != nil {
+			t.Fatalf("read first body: %v", rerr)
+		}
+	}
+	if !strings.HasPrefix(string(got[:]), "HTTP/1.1 200") {
+		t.Fatalf("first response = %q", string(got[:]))
+	}
+	rest := got[headEnd+cl:]
+	if len(rest) != 0 {
+		t.Fatalf("unexpected extra bytes after first response: %q", string(rest[:]))
+	}
+	// Second request on the same connection (close after this one so the
+	// read loop terminates).
+	req2 := "GET /healthz HTTP/1.1\r\nHost: " + ts.addr + "\r\nConnection: close\r\n\r\n"
+	if err := writeAllConn(&c, []const byte(req2)); err != nil {
+		t.Fatalf("write second: %v", err)
+	}
+	got2 := Vec[byte]{}
+	for {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			got2 = append(got2, buf[:n]...)
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	if !strings.HasPrefix(string(got2[:]), "HTTP/1.1 200") {
+		t.Fatalf("second response = %q", string(got2[:]))
+	}
+}
+
+func TestHandlersAuth(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-auth-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 1, 4, 1000, 1<<20, 1<<20, "s3cret-token")
+	defer ts.shutdown(t)
+
+	raw := rawRequest(ts.addr, "GET", "/healthz", "", "")
+	expectStatus(t, raw, 200)
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules", "", ""), 401, "unauthorized")
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules", "", "Authorization: Bearer wrong\r\n"), 401, "unauthorized")
+	expectError(t, rawRequest(ts.addr, "GET", "/metrics", "", ""), 401, "unauthorized")
+	raw = rawRequest(ts.addr, "GET", "/v1/rules", "", "Authorization: Bearer s3cret-token\r\n")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/a", `{"expression":"1"}`, "Authorization: Bearer s3cret-token\r\n")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/a/evaluate", `{}`, "Authorization: Bearer s3cret-token\r\n")
+	r := expectStatus(t, raw, 200)
+	if r.body != `{"result":1}` {
+		t.Fatalf("auth eval = %q", r.body)
+	}
+}
+
+func TestHandlersBodyAndExpressionLimits(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-limits-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 1, 4, 1000, 128, 12, "")
+	defer ts.shutdown(t)
+
+	// Body over max-body reaches the handler (grace above max) and gets a JSON 413.
+	big := make(Vec[byte], 300)
+	for i := 0; i < len(big); i++ {
+		big[i] = 'x'
+	}
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/a/evaluate", string(big[:]), ""), 413, "payload_too_large")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", string(big[:]), ""), 413, "payload_too_large")
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/a", string(big[:]), ""), 413, "payload_too_large")
+	// Expression limit.
+	expectError(t, rawRequest(ts.addr, "PUT", "/v1/rules/a", `{"expression":"1 + 1 + 1 + 1"}`, ""), 400, "expression_too_large")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/evaluate", `{"expression":"1 + 1 + 1 + 1"}`, ""), 400, "expression_too_large")
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/a", `{"expression":"1 + 1"}`, "")
+	expectStatus(t, raw, 200)
+}
+
+func TestHandlersConcurrentRuleReplace(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-race-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 2, 4, 3000, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	slowExpr := `($f := function($n){ $n <= 0 ? 111 : $f($n - 1) }; $f(400000))`
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/race", `{"expression":`+strconv.Quote(slowExpr)+`}`, "")
+	r := expectStatus(t, raw, 200)
+	if r.body != `{"version":1}` {
+		t.Fatalf("Put race v1 = %q", r.body)
+	}
+	q := queue.New[string](1)
+	addr := ts.addr
+	h := thread.Spawn(new(move func() {
+		q.Send(rawRequest(addr, "POST", "/v1/rules/race/evaluate", `{}`, ""))
+	}))
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_active_evaluations{rule=\"race\"} 1") {
+		t.Fatalf("old evaluation did not become active")
+	}
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/race", `{"expression":"222"}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"version":2}` {
+		t.Fatalf("Put race v2 = %q", r.body)
+	}
+	h.Join()
+	rawResp := q.Recv() ?? ""
+	r = expectStatus(t, rawResp, 200)
+	if r.body != `{"result":111}` {
+		t.Fatalf("in-flight evaluation did not keep old snapshot: %q", r.body)
+	}
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/race/evaluate", `{}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":222}` {
+		t.Fatalf("new evaluation = %q", r.body)
+	}
+}
+
+func TestHandlersQueueOverflowAndSlowRule(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-slow-")
+	defer os.RemoveAll(dir)
+	// One worker, queue of one, 300 ms timeout: the second slow request
+	// queues, the third gets 503 with Retry-After.
+	ts := startTestServer(t, dir, 1, 1, 300, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	slow := `($f := function($n){ $f($n + 1) }; $f(0))`
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/slow", `{"expression":`+strconv.Quote(slow)+`}`, "")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/fast", `{"expression":"a + 1"}`, "")
+	expectStatus(t, raw, 200)
+
+	q := queue.New[string](2)
+	addr := ts.addr
+	h1 := thread.Spawn(new(move func() {
+		q.Send(rawRequest(addr, "POST", "/v1/rules/slow/evaluate", `{}`, ""))
+	}))
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_active_evaluations 1") {
+		t.Fatalf("slow rule did not start")
+	}
+	// Health check must still answer promptly while the worker is busy.
+	start := time.Now()
+	raw = rawRequest(ts.addr, "GET", "/healthz", "", "")
+	expectStatus(t, raw, 200)
+	if time.Since(start) > 150*time.Millisecond {
+		t.Fatalf("/healthz took %v while worker busy", time.Since(start))
+	}
+	h2 := thread.Spawn(new(move func() {
+		q.Send(rawRequest(addr, "POST", "/v1/rules/slow/evaluate", `{}`, ""))
+	}))
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_queue_length 1") {
+		t.Fatalf("second slow rule did not queue")
+	}
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/slow/evaluate", `{}`, "")
+	expectError(t, raw, 503, "queue_full")
+	r := parseResp(t, raw)
+	if headerOf(r.head, "Retry-After") == "" {
+		t.Fatalf("503 missing Retry-After")
+	}
+	// PUT uses the same queue limit.
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/queued", `{"expression":"1"}`, "")
+	expectError(t, raw, 503, "queue_full")
+	r = parseResp(t, raw)
+	if headerOf(r.head, "Retry-After") == "" {
+		t.Fatalf("PUT 503 missing Retry-After")
+	}
+	h1.Join()
+	h2.Join()
+	r1 := expectStatus(t, q.Recv() ?? "", 422)
+	if !strings.Contains(r1.body, "D1012") {
+		t.Fatalf("slow timeout body = %q", r1.body)
+	}
+	r2 := expectStatus(t, q.Recv() ?? "", 422)
+	if !strings.Contains(r2.body, "D1012") {
+		t.Fatalf("queued slow timeout body = %q", r2.body)
+	}
+	// Fast rule still works afterward.
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/fast/evaluate", `{"a":1}`, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":2}` {
+		t.Fatalf("fast rule = %q", r.body)
+	}
+}
+
+func TestHandlersSlowRuleDoesNotDelayFastWithFreeWorker(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-worker2-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 2, 4, 500, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	slow := `($f := function($n){ $f($n + 1) }; $f(0))`
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/slow", `{"expression":`+strconv.Quote(slow)+`}`, "")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/fast", `{"expression":"a + 1"}`, "")
+	expectStatus(t, raw, 200)
+
+	q := queue.New[string](1)
+	addr := ts.addr
+	h := thread.Spawn(new(move func() {
+		q.Send(rawRequest(addr, "POST", "/v1/rules/slow/evaluate", `{}`, ""))
+	}))
+	if !pollMetricsUntil(t, ts.addr, `jsonatad_active_evaluations{rule="slow"} 1`) {
+		t.Fatalf("slow rule did not start")
+	}
+	start := time.Now()
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/fast/evaluate", `{"a":1}`, "")
+	r := expectStatus(t, raw, 200)
+	if r.body != `{"result":2}` {
+		t.Fatalf("fast rule = %q", r.body)
+	}
+	if time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("fast rule delayed by %v while a worker was free", time.Since(start))
+	}
+	h.Join()
+	slowResp := expectStatus(t, q.Recv() ?? "", 422)
+	if !strings.Contains(slowResp.body, "D1012") {
+		t.Fatalf("slow body = %q", slowResp.body)
+	}
+}
+
+func TestHandlersClientDisconnectDropsQueuedJob(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-drop-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 1, 4, 700, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	slow := `($f := function($n){ $f($n + 1) }; $f(0))`
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/slow", `{"expression":`+strconv.Quote(slow)+`}`, "")
+	expectStatus(t, raw, 200)
+
+	// First request occupies the single worker for 700 ms.
+	q1 := queue.New[string](1)
+	addr := ts.addr
+	start := time.Now()
+	h1 := thread.Spawn(new(move func() {
+		q1.Send(rawRequest(addr, "POST", "/v1/rules/slow/evaluate", `{}`, ""))
+	}))
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_active_evaluations{rule=\"slow\"} 1") {
+		t.Fatalf("first slow did not start")
+	}
+	// Queue a second request, wait until queued, then disconnect its client.
+	c, derr := net.Dial("tcp", ts.addr)
+	if derr != nil {
+		t.Fatalf("Dial second: %v", derr)
+		panic("unreachable")
+	}
+	body := "{}"
+	req := "POST /v1/rules/slow/evaluate HTTP/1.1\r\nHost: " + ts.addr +
+		"\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+	if err := writeAllConn(&c, []const byte(req)); err != nil {
+		t.Fatalf("write second: %v", err)
+	}
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_queue_length 1") {
+		t.Fatalf("second request did not queue")
+	}
+	c.Close()
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_queue_length 0") {
+		t.Fatalf("disconnected queued job did not free its queue slot")
+	}
+	h1.Join()
+	r := expectStatus(t, q1.Recv() ?? "", 422)
+	if !strings.Contains(r.body, "D1012") {
+		t.Fatalf("first body = %q", r.body)
+	}
+	// Wait for first to finish; the queued job must be skipped, not run for
+	// another full timeout (total would be ~1.4 s).
+	for i := 0; i < 500; i++ {
+		raw = rawRequest(ts.addr, "GET", "/metrics", "", "")
+		rm := parseResp(t, raw)
+		if rm.status == 200 && strings.Contains(rm.body, "jsonatad_active_evaluations 0") &&
+			strings.Contains(rm.body, "jsonatad_queue_length 0") {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if elapsed := time.Since(start); elapsed > 1100*time.Millisecond {
+		t.Fatalf("queued disconnected job was not dropped; elapsed %v", elapsed)
+	}
+}
+
+func TestHandlersGracefulShutdown(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-shut-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 2, 4, 400, 1<<20, 1<<20, "")
+
+	slow := `($f := function($n){ $f($n + 1) }; $f(0))`
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/slow", `{"expression":`+strconv.Quote(slow)+`}`, "")
+	expectStatus(t, raw, 200)
+	q := queue.New[string](1)
+	addr := ts.addr
+	h := thread.Spawn(new(move func() {
+		q.Send(rawRequest(addr, "POST", "/v1/rules/slow/evaluate", `{}`, ""))
+	}))
+	if !pollMetricsUntil(t, ts.addr, "jsonatad_active_evaluations{rule=\"slow\"} 1") {
+		t.Fatalf("slow evaluation did not start")
+	}
+	start := time.Now()
+	ts.shutdown(t)
+	elapsed := time.Since(start)
+	h.Join()
+	resp := q.Recv() ?? ""
+	r := expectStatus(t, resp, 422)
+	if !strings.Contains(r.body, "D1012") {
+		t.Fatalf("in-flight response = %q", r.body)
+	}
+	if elapsed < 150*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("shutdown elapsed = %v", elapsed)
+	}
+}
+
+func expectParsedError(t *testing.T, r testResp, status int, code string) {
+	t.Helper()
+	if r.status != status {
+		t.Fatalf("status = %d, want %d; body=%q", r.status, status, r.body)
+	}
+	if ct := headerOf(r.head, "Content-Type"); ct != "application/json" {
+		t.Fatalf("error Content-Type = %q", ct)
+	}
+	if cl := headerOf(r.head, "Content-Length"); cl != strconv.Itoa(len(r.body)) {
+		t.Fatalf("error Content-Length = %q, body %d", cl, len(r.body))
+	}
+	if !strings.Contains(r.body, `"error":{`) || !strings.Contains(r.body, `"code":"`+code+`"`) {
+		t.Fatalf("error body = %q, want code %s", r.body, code)
+	}
+}
+
+func readOneResponse(t *testing.T, c *net.Conn) testResp {
+	t.Helper()
+	var buf [4096]byte
+	var got Vec[byte]
+	headEnd := -1
+	for headEnd < 0 {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			got = append(got, buf[:n]...)
+			if idx := strings.Index(string(got[:]), "\r\n\r\n"); idx >= 0 {
+				headEnd = idx + 4
+			}
+		}
+		if rerr != nil && headEnd < 0 {
+			t.Fatalf("read response head: %v", rerr)
+		}
+	}
+	head := string(got[:headEnd-4])
+	cl := 0
+	if v := headerOf(head, "Content-Length"); v != "" {
+		cl, _ = strconv.Atoi(v)
+	}
+	for len(got)-headEnd < cl {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			got = append(got, buf[:n]...)
+		}
+		if rerr != nil && len(got)-headEnd < cl {
+			t.Fatalf("read response body: %v", rerr)
+		}
+	}
+	body := string(got[headEnd : headEnd+cl])
+	return parseResp(t, head+"\r\n\r\n"+body)
+}
+
+// headerOnly sends a request head with Content-Length but no body and expects
+// an immediate response decided in BeforeBody.
+func headerOnly(t *testing.T, addr, method, path, extra string, contentLength int) (testResp, time.Duration) {
+	t.Helper()
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+		panic("unreachable")
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	req := method + " " + path + " HTTP/1.1\r\nHost: " + addr + "\r\nContent-Length: " +
+		strconv.Itoa(contentLength) + "\r\n" + extra + "\r\n"
+	if werr := writeAllConn(&c, []const byte(req)); werr != nil {
+		t.Fatalf("write head: %v", werr)
+	}
+	start := time.Now()
+	r := readOneResponse(t, &c)
+	return r, time.Since(start)
+}
+
+func TestHandlersBeforeBody(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-before-")
+	defer os.RemoveAll(dir)
+	cfg := Config{
+		Token: "tok", MaxBody: 1000, MaxExpression: 1000, EvalTimeoutMs: 1000,
+		EvalMemory: 64 << 20, MaxInflight: 1 << 20, ReadTimeoutMs: 5000, WriteTimeoutMs: 5000,
+	}
+	ts := startTestServerFull(t, dir, cfg, 1, 4)
+	defer ts.shutdown(t)
+
+	// Refusals from the header alone, without sending any body.
+	r, el := headerOnly(t, ts.addr, "POST", "/v1/evaluate", "Authorization: Bearer wrong\r\n", 39000000)
+	expectParsedError(t, r, 401, "unauthorized")
+	if el > time.Second {
+		t.Fatalf("401 took %v before body", el)
+	}
+	r, _ = headerOnly(t, ts.addr, "GET", "/nope", "Authorization: Bearer tok\r\n", 10)
+	expectParsedError(t, r, 404, "not_found")
+	r, _ = headerOnly(t, ts.addr, "POST", "/healthz", "", 10)
+	expectParsedError(t, r, 405, "method_not_allowed")
+	if !strings.Contains(headerOf(r.head, "Allow"), "GET") {
+		t.Fatalf("405 missing Allow")
+	}
+	r, _ = headerOnly(t, ts.addr, "PUT", "/v1/rules/..", "Authorization: Bearer tok\r\n", 10)
+	expectParsedError(t, r, 400, "invalid_name")
+	r, _ = headerOnly(t, ts.addr, "GET", "/v1/rules/missing", "Authorization: Bearer tok\r\n", 10)
+	expectParsedError(t, r, 404, "not_found")
+	r, el = headerOnly(t, ts.addr, "POST", "/v1/evaluate", "Authorization: Bearer tok\r\n", 1001)
+	expectParsedError(t, r, 413, "payload_too_large")
+	if el > time.Second {
+		t.Fatalf("413 took %v before body", el)
+	}
+	// Health is still open without a token.
+	raw := rawRequest(ts.addr, "GET", "/healthz", "", "")
+	expectStatus(t, raw, 200)
+}
+
+func paddedBody(base string, n int) string {
+	if len(base) >= n {
+		return base
+	}
+	return base + strings.Repeat(" ", n-len(base))
+}
+
+func TestHandlersInflightBudget(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-inflight-")
+	defer os.RemoveAll(dir)
+	cfg := Config{
+		MaxBody: 1000, MaxExpression: 1000, EvalTimeoutMs: 1000, EvalMemory: 64 << 20,
+		MaxInflight: 1000, ReadTimeoutMs: 300, WriteTimeoutMs: 5000,
+	}
+	ts := startTestServerFull(t, dir, cfg, 1, 4)
+	defer ts.shutdown(t)
+	full := paddedBody(`{"expression":"1","input":null}`, 1000)
+
+	// First connection announces 1000 bytes but sends none: budget is used.
+	c1, err := net.Dial("tcp", ts.addr)
+	if err != nil {
+		t.Fatalf("Dial c1: %v", err)
+		panic("unreachable")
+	}
+	head := "POST /v1/evaluate HTTP/1.1\r\nHost: " + ts.addr + "\r\nContent-Length: 1000\r\n\r\n"
+	_ = writeAllConn(&c1, []const byte(head))
+	time.Sleep(60 * time.Millisecond)
+	// Second body request gets 503 with Retry-After from BeforeBody.
+	r, _ := headerOnly(t, ts.addr, "POST", "/v1/evaluate", "", 1000)
+	expectParsedError(t, r, 503, "in_flight_limit")
+	if headerOf(r.head, "Retry-After") == "" {
+		t.Fatalf("inflight 503 missing Retry-After")
+	}
+	// Zero-length health request is not blocked.
+	raw := rawRequest(ts.addr, "GET", "/healthz", "", "")
+	expectStatus(t, raw, 200)
+
+	// Client gone: closing the first socket releases the budget via ConnState.
+	c1.Close()
+	time.Sleep(120 * time.Millisecond)
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate", full, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":1}` {
+		t.Fatalf("after disconnect = %q", r.body)
+	}
+	// Read timeout on a never-completed body also releases the budget.
+	c3, derr := net.Dial("tcp", ts.addr)
+	if derr != nil {
+		t.Fatalf("Dial c3: %v", derr)
+		panic("unreachable")
+	}
+	_ = writeAllConn(&c3, []const byte(head))
+	time.Sleep(550 * time.Millisecond)
+	c3.Close()
+	time.Sleep(80 * time.Millisecond)
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate", full, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":1}` {
+		t.Fatalf("after read timeout = %q", r.body)
+	}
+	// Malformed chunked body (error path) also releases the reservation.
+	c4, derr2 := net.Dial("tcp", ts.addr)
+	if derr2 != nil {
+		t.Fatalf("Dial c4: %v", derr2)
+		panic("unreachable")
+	}
+	badChunk := "POST /v1/evaluate HTTP/1.1\r\nHost: " + ts.addr +
+		"\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\n"
+	_ = writeAllConn(&c4, []const byte(badChunk))
+	time.Sleep(100 * time.Millisecond)
+	c4.Close()
+	time.Sleep(80 * time.Millisecond)
+	raw = rawRequest(ts.addr, "POST", "/v1/evaluate", full, "")
+	r = expectStatus(t, raw, 200)
+	if r.body != `{"result":1}` {
+		t.Fatalf("after malformed chunk = %q", r.body)
+	}
+}
+
+func TestHandlersReadTimeout(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-readto-")
+	defer os.RemoveAll(dir)
+	cfg := Config{
+		MaxBody: 1 << 20, MaxExpression: 1 << 20, EvalTimeoutMs: 1000, EvalMemory: 64 << 20,
+		MaxInflight: 1 << 20, ReadTimeoutMs: 150, WriteTimeoutMs: 5000,
+	}
+	ts := startTestServerFull(t, dir, cfg, 1, 4)
+	defer ts.shutdown(t)
+
+	// Idle connection closes after ReadTimeout.
+	c, err := net.Dial("tcp", ts.addr)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+		panic("unreachable")
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var buf [16]byte
+	start := time.Now()
+	_, rerr := c.Read(buf[:])
+	el := time.Since(start)
+	c.Close()
+	if rerr == nil {
+		t.Fatalf("idle connection read succeeded")
+	}
+	if el < 50*time.Millisecond || el > 1500*time.Millisecond {
+		t.Fatalf("idle ReadTimeout elapsed = %v", el)
+	}
+	// Slow partial header also closes after ReadTimeout.
+	c2, err2 := net.Dial("tcp", ts.addr)
+	if err2 != nil {
+		t.Fatalf("Dial 2: %v", err2)
+		panic("unreachable")
+	}
+	_ = writeAllConn(&c2, []const byte("GET /healthz HTTP/1.1\r\nHost:"))
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	start = time.Now()
+	_, rerr2 := c2.Read(buf[:])
+	el = time.Since(start)
+	c2.Close()
+	if rerr2 == nil {
+		t.Fatalf("slow header read succeeded")
+	}
+	if el < 50*time.Millisecond || el > 1500*time.Millisecond {
+		t.Fatalf("slow header ReadTimeout elapsed = %v", el)
+	}
+}
+
+func TestHandlersWriteTimeout(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-writeto-")
+	defer os.RemoveAll(dir)
+	// Evaluation longer than the write timeout is still answered.
+	cfg := Config{
+		MaxBody: 1 << 20, MaxExpression: 1 << 20, EvalTimeoutMs: 400, EvalMemory: 128 << 20,
+		MaxInflight: 1 << 20, ReadTimeoutMs: 5000, WriteTimeoutMs: 150,
+	}
+	ts := startTestServerFull(t, dir, cfg, 1, 4)
+	slow := `($f := function($n){ $f($n + 1) }; $f(0))`
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/slow", `{"expression":`+strconv.Quote(slow)+`}`, "")
+	expectStatus(t, raw, 200)
+	start := time.Now()
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/slow/evaluate", `{}`, "")
+	r := expectStatus(t, raw, 422)
+	if !strings.Contains(r.body, "D1012") {
+		t.Fatalf("slow evaluation body = %q", r.body)
+	}
+	if el := time.Since(start); el < 200*time.Millisecond {
+		t.Fatalf("slow evaluation returned too early: %v", el)
+	}
+	ts.shutdown(t)
+
+	// A client that does not read a large response is cut off at WriteTimeout.
+	dir2, _ := os.MkdirTemp("", "jsonatad-writeto2-")
+	defer os.RemoveAll(dir2)
+	cfg2 := Config{
+		MaxBody: 1 << 20, MaxExpression: 1 << 20, EvalTimeoutMs: 5000, EvalMemory: 256 << 20,
+		MaxInflight: 1 << 20, ReadTimeoutMs: 5000, WriteTimeoutMs: 150,
+	}
+	ts2 := startTestServerFull(t, dir2, cfg2, 1, 4)
+	defer ts2.shutdown(t)
+	raw = rawRequest(ts2.addr, "PUT", "/v1/rules/big", `{"expression":"[1..3000000]"}`, "")
+	expectStatus(t, raw, 200)
+	c, derr := net.Dial("tcp", ts2.addr)
+	if derr != nil {
+		t.Fatalf("Dial big: %v", derr)
+		panic("unreachable")
+	}
+	req := "POST /v1/rules/big/evaluate HTTP/1.1\r\nHost: " + ts2.addr +
+		"\r\nContent-Length: 2\r\n\r\n{}"
+	if werr := writeAllConn(&c, []const byte(req)); werr != nil {
+		t.Fatalf("write big request: %v", werr)
+	}
+	time.Sleep(800 * time.Millisecond)
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make(Vec[byte], 64<<10)
+	readStart := time.Now()
+	total := 0
+	for {
+		n, rerr := c.Read(buf[:])
+		if n > 0 {
+			total += n
+		}
+		if rerr != nil {
+			break
+		}
+	}
+	readElapsed := time.Since(readStart)
+	c.Close()
+	if readElapsed > 800*time.Millisecond {
+		t.Fatalf("slow reader was not cut off promptly: read took %v", readElapsed)
+	}
+	// The response has 22.9 MB. The kernel buffers a few of them for the client
+	// before the server is blocked.
+	if total >= 20_000_000 {
+		t.Fatalf("slow reader received the full big response (%d bytes)", total)
+	}
+}
+
+func TestHandlersPutOffloaded(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-putoff-")
+	defer os.RemoveAll(dir)
+	cfg := Config{
+		MaxBody: 2 << 20, MaxExpression: 2 << 20, EvalTimeoutMs: 5000, EvalMemory: 128 << 20,
+		MaxInflight: 4 << 20, ReadTimeoutMs: 10000, WriteTimeoutMs: 10000,
+	}
+	ts := startTestServerFull(t, dir, cfg, 1, 4)
+	defer ts.shutdown(t)
+	expr := "[" + strings.Repeat("1,", 300000) + "1]"
+	body := `{"expression":` + strconv.Quote(expr) + `}`
+	q := queue.New[string](1)
+	addr := ts.addr
+	h := thread.Spawn(new(move func() {
+		q.Send(rawRequest(addr, "PUT", "/v1/rules/big", body, ""))
+	}))
+	time.Sleep(2 * time.Millisecond)
+	var worst time.Duration = 0
+	for i := 0; i < 60; i++ {
+		t0 := time.Now()
+		raw := rawRequest(ts.addr, "GET", "/healthz", "", "")
+		expectStatus(t, raw, 200)
+		if d := time.Since(t0); d > worst {
+			worst = d
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	h.Join()
+	rawResp := q.Recv() ?? ""
+	r := expectStatus(t, rawResp, 200)
+	if r.body != `{"version":1}` {
+		t.Fatalf("big PUT response = %q", r.body)
+	}
+	if worst > 250*time.Millisecond {
+		t.Fatalf("worst /healthz during big PUT = %v", worst)
+	}
+}
+
+func TestHandlersOldVersionBroken(t *testing.T) {
+	dir, _ := os.MkdirTemp("", "jsonatad-old-")
+	defer os.RemoveAll(dir)
+	ts := startTestServer(t, dir, 1, 4, 1000, 1<<20, 1<<20, "")
+	defer ts.shutdown(t)
+
+	raw := rawRequest(ts.addr, "PUT", "/v1/rules/broken", `{"expression":"1"}`, "")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/broken", `{"expression":"2"}`, "")
+	expectStatus(t, raw, 200)
+	p1 := filepath.Join(dir, encodeRuleName("broken"), "1.json")
+	if err := os.WriteFile(p1, "{bad", 0644); err != nil {
+		t.Fatalf("corrupt old file: %v", err)
+	}
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules/broken?version=1", "", ""), 500, "internal_error")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/broken/evaluate?version=1", `{}`, ""), 500, "internal_error")
+	// Missing old file is also a clean 500.
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/gone", `{"expression":"1"}`, "")
+	expectStatus(t, raw, 200)
+	raw = rawRequest(ts.addr, "PUT", "/v1/rules/gone", `{"expression":"2"}`, "")
+	expectStatus(t, raw, 200)
+	if err := os.Remove(filepath.Join(dir, encodeRuleName("gone"), "1.json")); err != nil {
+		t.Fatalf("remove old file: %v", err)
+	}
+	expectError(t, rawRequest(ts.addr, "GET", "/v1/rules/gone?version=1", "", ""), 500, "internal_error")
+	expectError(t, rawRequest(ts.addr, "POST", "/v1/rules/gone/evaluate?version=1", `{}`, ""), 500, "internal_error")
+	// A healthy old version still evaluates and caches.
+	raw = rawRequest(ts.addr, "POST", "/v1/rules/broken/evaluate?version=2", `{}`, "")
+	r := expectStatus(t, raw, 200)
+	if r.body != `{"result":2}` {
+		t.Fatalf("latest eval = %q", r.body)
+	}
+}
+
+func TestLoggerLevels(t *testing.T) {
+	l := NewLogger()
+	if l.DebugEnabled() {
+		t.Fatalf("debug enabled by default")
+	}
+	l.SetLevel("debug")
+	if !l.DebugEnabled() {
+		t.Fatalf("debug not enabled after SetLevel(debug)")
+	}
+	l.SetLevel("error")
+	if l.DebugEnabled() {
+		t.Fatalf("debug still enabled at error level")
+	}
+}

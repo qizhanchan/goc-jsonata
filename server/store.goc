@@ -1,0 +1,1030 @@
+package server
+
+import (
+	"errors"
+	"mem"
+	"os"
+	"path/filepath"
+	"queue"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/qizhanchan/goc-jsonata"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Store errors.
+var (
+	ErrInvalidName        = errors.New("invalid rule name")
+	ErrExpressionTooLarge = errors.New("expression too large")
+	ErrNotFound           = errors.New("rule not found")
+	ErrVersionUnavailable = errors.New("old rule version unavailable")
+)
+
+// DefaultVersionCache is the default number of compiled old versions kept.
+const DefaultVersionCache = 64
+
+// ValidName reports whether name is a valid rule name: [A-Za-z0-9._-]{1,128}
+// and neither "." nor "..".
+func ValidName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	if name == "." || name == ".." {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// Uppercase letters map to punctuation characters that cannot occur in a
+// valid rule name and have no case folding. On a case-insensitive file
+// system "Order" and "order" therefore become different directory names.
+const upperCodes = "@$%^&*()+={}[]:;',~<>?|!#\""
+const upperLetters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+func encodeRuleName(name string) string {
+	var out Vec[byte]
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 'A' && c <= 'Z' {
+			out = append(out, upperCodes[c-'A'])
+		} else {
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
+
+func decodeRuleName(enc string) (string, bool) {
+	var out Vec[byte]
+	for i := 0; i < len(enc); i++ {
+		c := enc[i]
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-' {
+			out = append(out, c)
+			continue
+		}
+		found := false
+		for k := 0; k < len(upperCodes); k++ {
+			if upperCodes[k] == c {
+				out = append(out, byte('A'+k))
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", false
+		}
+	}
+	name := string(out)
+	if !ValidName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// Version is the immutable compiled payload kept alive by reference counting
+// across threads.
+unsafe @assume(Sendable, Shareable)
+type Version struct {
+	Expr      jsonata.Expr
+	Text      string
+	Number    int64
+	CreatedAt int64
+}
+
+// versionRef is a shared handle to a Version. The sync.Mutex payload is a
+// stable heap allocation whose lifetime is reference counted by the mutex
+// handle; the raw pointer is only read while a versionRef copy is alive and
+// the payload is never mutated after construction.
+unsafe @assume(Sendable, Shareable)
+type versionRef struct {
+	life sync.Mutex[Version]
+	p    unsafe.Ptr[Version]
+}
+
+func newVersionRef(move v Version) versionRef {
+	life := sync.NewMutex[Version](move v)
+	var p unsafe.Ptr[Version]
+	life.With(func(x *Version) { p = unsafe.Of(x) })
+	return versionRef{life: life, p: p}
+}
+
+func (r *const versionRef) get() *const Version {
+	return unsafe(r.p.Raw())
+}
+
+// Compiled is a reference-counted handle to one compiled rule version. It
+// may be copied and sent to worker threads; the Expr stays alive until the
+// last copy is dropped, even if the rule is replaced or deleted.
+type Compiled struct {
+	ref ?versionRef
+}
+
+// Valid reports whether this Compiled holds a version (a zero Compiled is
+// invalid).
+func (c *const Compiled) Valid() bool { return c.ref != nil }
+
+// Version returns the version number.
+func (c *const Compiled) Version() int64 {
+	if r := c.ref; r != nil {
+		return r.get().Number
+	}
+	return 0
+}
+
+// CreatedAt returns the creation time in Unix milliseconds.
+func (c *const Compiled) CreatedAt() int64 {
+	if r := c.ref; r != nil {
+		return r.get().CreatedAt
+	}
+	return 0
+}
+
+// Expression returns the expression source of this version.
+func (c *const Compiled) Expression() string {
+	if r := c.ref; r != nil {
+		return r.get().Text
+	}
+	return ""
+}
+
+// Evaluate runs this compiled expression. The caller keeps c alive for the
+// duration of the call.
+func (c *const Compiled) Evaluate(sess *jsonata.Session, input value.Val, bindings []const jsonata.Binding, opts jsonata.Options) (value.Val, error) {
+	if r := c.ref; r != nil {
+		v := r.get()
+		expr := &v.Expr
+		return sess.Evaluate(expr, input, bindings, opts)
+	}
+	return value.Val.Undef, errors.New("server: invalid compiled rule")
+}
+
+type cacheEntry struct {
+	key string
+	ref versionRef
+}
+
+type flightState struct {
+	ok  bool
+	ref ?versionRef
+}
+
+// flight is the single-flight promise for one old version being compiled:
+// concurrent requests wait on wake until the leader publishes the result.
+unsafe @assume(Sendable, Shareable)
+type flight struct {
+	m    sync.Mutex[flightState]
+	wake queue.Queue[struct{}]
+}
+
+type cacheData struct {
+	cap     int
+	entries Vec[cacheEntry]
+	flights map[string]flight
+}
+
+type cacheCore struct {
+	m sync.Mutex[cacheData]
+}
+
+type ruleWriteLock struct{ pad int }
+
+type ruleData struct {
+	name          string
+	exists        bool
+	last          int64
+	latestNumber  int64
+	latestCreated int64
+	latestRef     ?versionRef
+	oldNumbers    Vec[int64]
+	wlock         sync.Mutex[ruleWriteLock]
+}
+
+type storeCore struct {
+	rw    sync.RWMutex
+	rules map[string]int
+	list  Vec[ruleData]
+	cache cacheCore
+}
+
+// Store is the shared rule store. Copies refer to the same store and may be
+// used concurrently from any thread. Only the newest version of each rule is
+// kept compiled; older versions keep only their number in memory and are
+// compiled on demand through a shared LRU cache.
+unsafe @assume(Sendable, Shareable)
+type Store struct {
+	life    sync.Mutex[storeCore]
+	p       unsafe.Ptr[storeCore]
+	log     Logger
+	dataDir string
+	keep    int
+	maxExpr int
+}
+
+// RuleVersion is one version returned by Get.
+type RuleVersion struct {
+	Name       string
+	Version    int64
+	CreatedAt  int64
+	Expression string
+}
+
+// RuleInfo is one entry of List.
+type RuleInfo struct {
+	Name          string
+	LatestVersion int64
+	UpdatedAt     int64
+}
+
+func makeStore(move core storeCore, log Logger, dataDir string, keep, maxExpr int) Store {
+	life := sync.NewMutex[storeCore](move core)
+	var p unsafe.Ptr[storeCore]
+	life.With(func(x *storeCore) { p = unsafe.Of(x) })
+	return Store{
+		life:    life,
+		p:       p,
+		log:     log,
+		dataDir: dataDir,
+		keep:    keep,
+		maxExpr: maxExpr,
+	}
+}
+
+func (s *const Store) core() *storeCore {
+	return unsafe(s.p.Raw())
+}
+
+// MaxExpression returns the configured expression byte limit.
+func (s *const Store) MaxExpression() int { return s.maxExpr }
+
+func (s *const Store) ruleDir(name string) string {
+	return filepath.Join(s.dataDir, encodeRuleName(name))
+}
+
+func (s *const Store) versionPath(name string, version int64) string {
+	return filepath.Join(s.ruleDir(name), strconv.FormatInt(version, 10)+".json")
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	serr := f.Sync()
+	cerr := f.Close()
+	if serr != nil {
+		return serr
+	}
+	return cerr
+}
+
+func writeAll(f *os.File, data []const byte) error {
+	off := 0
+	for off < len(data) {
+		n, err := f.Write(data[off:])
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return errors.New("short write")
+		}
+		off += n
+	}
+	return nil
+}
+
+// writeFileAtomic writes data to a temporary file in dir, fsyncs it,
+// renames it to finalPath, and fsyncs the directory. Leftover temporary
+// files are ignored by startup.
+func writeFileAtomic(dir, finalPath string, data []const byte) error {
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := writeAll(&tmp, data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, finalPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return syncDir(dir)
+}
+
+func encodeVersionFile(version, created int64, text string) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, `{"version":`...)
+	out = strconv.AppendInt(move out, version, 10)
+	out = append(out, `,"created_at":`...)
+	out = strconv.AppendInt(move out, created, 10)
+	out = append(out, `,"expression":`...)
+	value.EncodeString(&out, []const byte(text))
+	out = append(out, '}')
+	return out
+}
+
+type fileVersion struct {
+	version int64
+	created int64
+	text    string
+}
+
+func decodeVersionFile(data []const byte) (fileVersion, error) {
+	var out fileVersion
+	var st value.Store = value.NewStore(0)
+	root, err := value.Decode(&st, data)
+	if err != nil {
+		return out, err
+	}
+	var objIdx uint32
+	switch x := root.(type) {
+	case value.Obj:
+		objIdx = uint32(x)
+	default:
+		return out, errors.New("rule file is not a JSON object")
+	}
+	haveVersion := false
+	haveCreated := false
+	haveExpr := false
+	n := st.ObjLenAt(objIdx)
+	for i := 0; i < n; i++ {
+		e := st.ObjEntryAt(objIdx, i)
+		key := string(st.Bytes(e.Key))
+		switch key {
+		case "version":
+			switch x := e.Val.(type) {
+			case value.Int:
+				out.version = int64(x)
+				haveVersion = true
+			default:
+				return out, errors.New("bad version field")
+			}
+		case "created_at":
+			switch x := e.Val.(type) {
+			case value.Int:
+				out.created = int64(x)
+				haveCreated = true
+			default:
+				return out, errors.New("bad created_at field")
+			}
+		case "expression":
+			switch x := e.Val.(type) {
+			case value.Str:
+				out.text = string(st.Bytes(x))
+				haveExpr = true
+			default:
+				return out, errors.New("bad expression field")
+			}
+		default:
+			return out, errors.New("unknown field in rule file")
+		}
+	}
+	if !haveVersion || !haveCreated || !haveExpr {
+		return out, errors.New("missing field in rule file")
+	}
+	return out, nil
+}
+
+func parseVersionFileName(name string) (int64, bool) {
+	if len(name) < 6 || name[len(name)-5:] != ".json" {
+		return 0, false
+	}
+	num := name[:len(name)-5]
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	if strconv.FormatInt(n, 10) != num {
+		return 0, false
+	}
+	return n, true
+}
+
+func containsNumber(nums []const int64, v int64) bool {
+	for i := 0; i < len(nums); i++ {
+		if nums[i] == v {
+			return true
+		}
+	}
+	return false
+}
+
+func readDecodedVersion(path string, expected int64, maxExpr int) (fileVersion, error) {
+	var out fileVersion
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return out, err
+	}
+	fv, derr := decodeVersionFile(data[:])
+	if derr != nil {
+		return out, derr
+	}
+	if fv.version != expected {
+		return out, errors.New("version number mismatch")
+	}
+	if len(fv.text) > maxExpr {
+		return out, errors.New("expression too large")
+	}
+	return fv, nil
+}
+
+// OpenStore opens (and creates if needed) the rule data directory, loads the
+// newest valid version of each rule, logs and skips broken files, and
+// ignores leftover temporary files. Older kept versions stay on disk and
+// are compiled on demand through a versionCache-entry LRU cache.
+func OpenStore(dataDir string, keep, maxExpr, versionCache int, log Logger) (Store, error) {
+	if keep < 1 {
+		keep = 1
+	}
+	if maxExpr < 1 {
+		maxExpr = 1
+	}
+	if versionCache < 0 {
+		versionCache = 0
+	}
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return _, err
+	}
+	core := storeCore{
+		rules: map[string]int{},
+		list:  Vec[ruleData]{},
+		cache: cacheCore{m: sync.NewMutex[cacheData](cacheData{cap: versionCache, entries: Vec[cacheEntry]{}, flights: map[string]flight{}})},
+	}
+	entries, err := os.ReadDir(dataDir)
+	if err != nil {
+		return _, err
+	}
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		dirName := de.Name()
+		name, ok := decodeRuleName(dirName)
+		if !ok {
+			log.Warn("skipping rule directory with invalid name", FStr("dir", dirName))
+			continue
+		}
+		dirPath := filepath.Join(dataDir, dirName)
+		var last int64 = 0
+		if b, lerr := os.ReadFile(filepath.Join(dirPath, "last")); lerr == nil {
+			s := strings.TrimSpace(string(b[:]))
+			if n, perr := strconv.ParseInt(s, 10, 64); perr == nil && n > last {
+				last = n
+			}
+		}
+		files, rerr := os.ReadDir(dirPath)
+		if rerr != nil {
+			log.Warn("skipping rule directory that cannot be read", FStr("rule", name))
+			continue
+		}
+		var nums Vec[int64]
+		for _, fe := range files {
+			if fe.IsDir() {
+				continue
+			}
+			fn := fe.Name()
+			if fn == "last" {
+				continue
+			}
+			num, isVersion := parseVersionFileName(fn)
+			if !isVersion {
+				continue
+			}
+			if num > last {
+				last = num
+			}
+			nums = append(nums, num)
+		}
+		// Sort version numbers descending (insertion sort; small N).
+		for i := 1; i < len(nums); i++ {
+			j := i
+			for j > 0 && nums[j] > nums[j-1] {
+				tmp := nums[j]
+				nums[j] = nums[j-1]
+				nums[j-1] = tmp
+				j--
+			}
+		}
+		rd := ruleData{name: name, last: last, wlock: sync.NewMutex[ruleWriteLock](ruleWriteLock{})}
+		latestIdx := -1
+		for i := 0; i < len(nums); i++ {
+			num := nums[i]
+			path := filepath.Join(dirPath, strconv.FormatInt(num, 10)+".json")
+			fv, lerr := readDecodedVersion(path, num, maxExpr)
+			if lerr != nil {
+				log.Warn("skipping broken rule version file", FStr("rule", name), FInt("version", num))
+				continue
+			}
+			compiled, cerr := jsonata.Compile([]const byte(fv.text))
+			if cerr != nil {
+				log.Warn("skipping rule version that does not compile", FStr("rule", name), FInt("version", num))
+				continue
+			}
+			ref := newVersionRef(Version{Expr: move compiled, Text: fv.text, Number: fv.version, CreatedAt: fv.created})
+			var r ?versionRef = ref
+			rd.latestRef = r
+			rd.latestNumber = fv.version
+			rd.latestCreated = fv.created
+			rd.exists = true
+			latestIdx = i
+			break
+		}
+		if latestIdx >= 0 {
+			maxOld := keep - 1
+			if maxOld < 0 {
+				maxOld = 0
+			}
+			var selected Vec[int64] // descending newest old first
+			for i := latestIdx + 1; i < len(nums) && len(selected) < maxOld; i++ {
+				selected = append(selected, nums[i])
+			}
+			// Store old numbers ascending (oldest first).
+			for i := len(selected) - 1; i >= 0; i-- {
+				rd.oldNumbers = append(rd.oldNumbers, selected[i])
+			}
+			// Prune files beyond the kept window (best effort).
+			for i := latestIdx + 1 + len(selected); i < len(nums); i++ {
+				_ = os.Remove(filepath.Join(dirPath, strconv.FormatInt(nums[i], 10)+".json"))
+			}
+		}
+		idx := len(core.list)
+		core.rules[name] = idx
+		core.list = append(core.list, move rd)
+	}
+	return makeStore(move core, log, dataDir, keep, maxExpr), nil
+}
+
+func cacheKey(name string, version int64) string {
+	return name + "\x00" + strconv.FormatInt(version, 10)
+}
+
+func cacheLookup(st *cacheData, key string) ?versionRef {
+	for i := 0; i < len(st.entries); i++ {
+		if st.entries[i].key == key {
+			e := st.entries.Remove(i)
+			var r ?versionRef = e.ref
+			st.entries.Insert(0, move e)
+			return r
+		}
+	}
+	return nil
+}
+
+func cacheInsert(st *cacheData, key string, ref versionRef) {
+	if st.cap <= 0 {
+		return
+	}
+	if len(st.entries) >= st.cap {
+		dropped := st.entries.Remove(len(st.entries) - 1)
+		_ = dropped
+	}
+	st.entries.Insert(0, cacheEntry{key: key, ref: ref})
+}
+
+func (s *const Store) loadOldVersion(name string, version int64) (Version, error) {
+	var out Version
+	fv, err := readDecodedVersion(s.versionPath(name, version), version, s.maxExpr)
+	if err != nil {
+		s.log.Warn("old rule version unavailable", FStr("rule", name), FInt("version", version))
+		return out, ErrVersionUnavailable
+	}
+	compiled, cerr := jsonata.Compile([]const byte(fv.text))
+	if cerr != nil {
+		s.log.Warn("old rule version failed to compile", FStr("rule", name), FInt("version", version))
+		return out, ErrVersionUnavailable
+	}
+	return Version{Expr: move compiled, Text: fv.text, Number: version, CreatedAt: fv.created}, nil
+}
+
+// acquireOld returns a compiled old version through the shared LRU cache and
+// single-flight table. No cache lock is held while reading disk or compiling.
+func (s *const Store) acquireOld(name string, version int64) (Compiled, error) {
+	key := cacheKey(name, version)
+	c := s.core()
+	var hit ?versionRef = nil
+	var flOpt ?flight = nil
+	leader := false
+	c.cache.m.With(func(st *cacheData) {
+		if r := cacheLookup(st, key); r != nil {
+			hit = r
+			return
+		}
+		if p := &st.flights[key]; p != nil {
+			existing := *p
+			var x ?flight = existing
+			flOpt = x
+			return
+		}
+		nf := flight{m: sync.NewMutex[flightState](flightState{}), wake: queue.New[struct{}](1)}
+		st.flights[key] = nf
+		var x ?flight = nf
+		flOpt = x
+		leader = true
+	})
+	if hit != nil {
+		return Compiled{ref: hit}, nil
+	}
+	fl := flOpt ?? panic("server: missing cache flight")
+	if !leader {
+		_ = fl.wake.Recv() // returns when the leader closes the queue
+		var result ?versionRef = nil
+		ok := false
+		fl.m.With(func(fs *flightState) {
+			ok = fs.ok
+			result = fs.ref
+		})
+		if !ok || result == nil {
+			return _, ErrVersionUnavailable
+		}
+		return Compiled{ref: result}, nil
+	}
+	v, lerr := s.loadOldVersion(name, version)
+	if lerr != nil {
+		c.cache.m.With(func(st *cacheData) {
+			delete(st.flights, key)
+		})
+		fl.m.With(func(fs *flightState) { fs.ok = false })
+		fl.wake.Close()
+		return _, ErrVersionUnavailable
+	}
+	ref := newVersionRef(move v)
+	c.cache.m.With(func(st *cacheData) {
+		delete(st.flights, key)
+		cacheInsert(st, key, ref)
+	})
+	fl.m.With(func(fs *flightState) {
+		fs.ok = true
+		var rr ?versionRef = ref
+		fs.ref = rr
+	})
+	fl.wake.Close()
+	return Compiled{ref: ref}, nil
+}
+
+func (s *const Store) ruleForWrite(name string) (sync.Mutex[ruleWriteLock], int) {
+	c := s.core()
+	c.rw.Lock()
+	defer c.rw.Unlock()
+	idx, ok := c.rules[name]
+	if !ok {
+		idx = len(c.list)
+		rd := ruleData{name: name, wlock: sync.NewMutex[ruleWriteLock](ruleWriteLock{})}
+		c.list = append(c.list, move rd)
+		c.rules[name] = idx
+	}
+	return c.list[idx].wlock, idx
+}
+
+// Put compiles and stores expr under name. The same expression as the latest
+// version returns the existing version number without writing a new version.
+// The previous latest becomes an old text-only version; old versions beyond
+// keep are pruned from disk.
+func (s *const Store) Put(name string, expr []const byte) (int64, error) {
+	if !ValidName(name) {
+		return 0, ErrInvalidName
+	}
+	if len(expr) > s.maxExpr {
+		return 0, ErrExpressionTooLarge
+	}
+	compiled, cerr := jsonata.Compile(expr)
+	if cerr != nil {
+		return 0, cerr
+	}
+	text := string(expr)
+	var versionSlot ?Version = Version{Expr: move compiled, Text: text}
+	wl, idx := s.ruleForWrite(name)
+	var version int64 = 0
+	var perr error = nil
+	wl.With(func(_ *ruleWriteLock) {
+		c := s.core()
+		c.rw.RLock()
+		rd := &c.list[idx]
+		last := rd.last
+		isSame := false
+		sameVersion := int64(0)
+		if rd.exists {
+			lr := rd.latestRef
+			if lr != nil {
+				if lr.get().Text == text {
+					isSame = true
+					sameVersion = rd.latestNumber
+				}
+			}
+		}
+		c.rw.RUnlock()
+		if isSame {
+			version = sameVersion
+			return
+		}
+		version = last + 1
+		dir := s.ruleDir(name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			perr = err
+			return
+		}
+		created := time.Now().UnixMilli()
+		data := encodeVersionFile(version, created, text)
+		if err := writeFileAtomic(dir, s.versionPath(name, version), data[:]); err != nil {
+			perr = err
+			return
+		}
+		if pv := mem.Take(&versionSlot); pv != nil {
+			pv.Number = version
+			pv.CreatedAt = created
+			ref := newVersionRef(move pv)
+			c.rw.Lock()
+			rd2 := &c.list[idx]
+			var combined Vec[int64]
+			for i := 0; i < len(rd2.oldNumbers); i++ {
+				combined = append(combined, rd2.oldNumbers[i])
+			}
+			if rd2.exists && rd2.latestNumber > 0 {
+				combined = append(combined, rd2.latestNumber)
+			}
+			maxOld := s.keep - 1
+			if maxOld < 0 {
+				maxOld = 0
+			}
+			var prune Vec[int64]
+			var newOld Vec[int64]
+			if len(combined) > maxOld {
+				drop := len(combined) - maxOld
+				for i := 0; i < drop; i++ {
+					prune = append(prune, combined[i])
+				}
+				for i := drop; i < len(combined); i++ {
+					newOld = append(newOld, combined[i])
+				}
+			} else {
+				for i := 0; i < len(combined); i++ {
+					newOld = append(newOld, combined[i])
+				}
+			}
+			rd2.oldNumbers = move newOld
+			rd2.exists = true
+			rd2.last = version
+			rd2.latestNumber = version
+			rd2.latestCreated = created
+			var r ?versionRef = ref
+			rd2.latestRef = r
+			c.rw.Unlock()
+			for i := 0; i < len(prune); i++ {
+				p := s.versionPath(name, prune[i])
+				if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+					s.log.Warn("failed to prune old rule version", FStr("rule", name), FInt("version", prune[i]))
+				}
+			}
+		} else {
+			perr = errors.New("server: missing version payload")
+		}
+	})
+	if perr != nil {
+		return 0, perr
+	}
+	return version, nil
+}
+
+// Get returns one version (0 means latest) of name, reading old version text
+// from disk when needed. Errors are reported as false; use GetVersion to
+// distinguish missing from unavailable old files.
+func (s *const Store) Get(name string, version int64) (RuleVersion, bool) {
+	rv, err := s.GetVersion(name, version)
+	if err != nil {
+		return RuleVersion{}, false
+	}
+	return rv, true
+}
+
+// GetVersion returns one version (0 means latest) of name.
+func (s *const Store) GetVersion(name string, version int64) (RuleVersion, error) {
+	if !ValidName(name) {
+		return RuleVersion{}, ErrNotFound
+	}
+	c := s.core()
+	c.rw.RLock()
+	idx, ok := c.rules[name]
+	if !ok {
+		c.rw.RUnlock()
+		return RuleVersion{}, ErrNotFound
+	}
+	rd := &c.list[idx]
+	if !rd.exists {
+		c.rw.RUnlock()
+		return RuleVersion{}, ErrNotFound
+	}
+	if version <= 0 || version == rd.latestNumber {
+		lr := rd.latestRef
+		num := rd.latestNumber
+		c.rw.RUnlock()
+		if lr == nil {
+			return RuleVersion{}, ErrNotFound
+		}
+		v := lr.get()
+		return RuleVersion{Name: name, Version: num, CreatedAt: v.CreatedAt, Expression: v.Text}, nil
+	}
+	inOld := containsNumber(rd.oldNumbers[:], version)
+	c.rw.RUnlock()
+	if !inOld {
+		return RuleVersion{}, ErrNotFound
+	}
+	fv, err := readDecodedVersion(s.versionPath(name, version), version, s.maxExpr)
+	if err != nil {
+		s.log.Warn("old rule version unavailable", FStr("rule", name), FInt("version", version))
+		return RuleVersion{}, ErrVersionUnavailable
+	}
+	return RuleVersion{Name: name, Version: fv.version, CreatedAt: fv.created, Expression: fv.text}, nil
+}
+
+// List returns all existing rules ordered by name.
+func (s *const Store) List() Vec[RuleInfo] {
+	c := s.core()
+	c.rw.RLock()
+	defer c.rw.RUnlock()
+	var out Vec[RuleInfo]
+	for i := 0; i < len(c.list); i++ {
+		rd := &c.list[i]
+		if !rd.exists || rd.latestNumber == 0 {
+			continue
+		}
+		out = append(out, RuleInfo{Name: rd.name, LatestVersion: rd.latestNumber, UpdatedAt: rd.latestCreated})
+	}
+	for i := 1; i < len(out); i++ {
+		j := i
+		for j > 0 && out[j].Name < out[j-1].Name {
+			tmp := out[j]
+			out[j] = out[j-1]
+			out[j-1] = tmp
+			j--
+		}
+	}
+	return out
+}
+
+// Exists reports whether a non-deleted rule exists.
+func (s *const Store) Exists(name string) bool {
+	if !ValidName(name) {
+		return false
+	}
+	c := s.core()
+	c.rw.RLock()
+	ok := false
+	if idx, found := c.rules[name]; found {
+		ok = c.list[idx].exists && c.list[idx].latestNumber > 0
+	}
+	c.rw.RUnlock()
+	return ok
+}
+
+// VersionExists reports whether name exists and, when version > 0, whether
+// that version number is kept (latest or an old text-only version).
+func (s *const Store) VersionExists(name string, version int64) bool {
+	if !ValidName(name) {
+		return false
+	}
+	c := s.core()
+	c.rw.RLock()
+	ok := false
+	if idx, found := c.rules[name]; found {
+		rd := &c.list[idx]
+		if rd.exists && rd.latestNumber > 0 {
+			if version <= 0 || version == rd.latestNumber || containsNumber(rd.oldNumbers[:], version) {
+				ok = true
+			}
+		}
+	}
+	c.rw.RUnlock()
+	return ok
+}
+
+// Acquire returns a compiled snapshot of name (version 0 means latest).
+// Latest is already compiled; old versions are compiled on demand through
+// the shared cache. On error the snapshot is invalid.
+func (s *const Store) Acquire(name string, version int64) (Compiled, bool) {
+	comp, err := s.AcquireVersion(name, version)
+	if err != nil {
+		return Compiled{}, false
+	}
+	return comp, true
+}
+
+// AcquireVersion returns a compiled snapshot or ErrNotFound /
+// ErrVersionUnavailable.
+func (s *const Store) AcquireVersion(name string, version int64) (Compiled, error) {
+	if !ValidName(name) {
+		return Compiled{}, ErrNotFound
+	}
+	c := s.core()
+	c.rw.RLock()
+	idx, ok := c.rules[name]
+	if !ok {
+		c.rw.RUnlock()
+		return Compiled{}, ErrNotFound
+	}
+	rd := &c.list[idx]
+	if !rd.exists {
+		c.rw.RUnlock()
+		return Compiled{}, ErrNotFound
+	}
+	if version <= 0 || version == rd.latestNumber {
+		lr := rd.latestRef
+		c.rw.RUnlock()
+		if lr == nil {
+			return Compiled{}, ErrNotFound
+		}
+		return Compiled{ref: lr}, nil
+	}
+	inOld := containsNumber(rd.oldNumbers[:], version)
+	c.rw.RUnlock()
+	if !inOld {
+		return Compiled{}, ErrNotFound
+	}
+	return s.acquireOld(name, version)
+}
+
+// Delete removes the rule's version files (keeping a tiny "last" marker so
+// a re-created rule never reuses a version number a client may have cached).
+// It reports false if the rule does not exist.
+func (s *const Store) Delete(name string) (bool, error) {
+	if !ValidName(name) {
+		return false, ErrInvalidName
+	}
+	wl, idx := s.ruleForWrite(name)
+	var deleted bool = false
+	var derr error = nil
+	wl.With(func(_ *ruleWriteLock) {
+		c := s.core()
+		c.rw.RLock()
+		rd := &c.list[idx]
+		exists := rd.exists && rd.latestNumber > 0
+		last := rd.last
+		c.rw.RUnlock()
+		if !exists {
+			return
+		}
+		dir := s.ruleDir(name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			derr = err
+			return
+		}
+		marker := []const byte(strconv.FormatInt(last, 10))
+		if err := writeFileAtomic(dir, filepath.Join(dir, "last"), marker); err != nil {
+			derr = err
+			return
+		}
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			derr = err
+			return
+		}
+		for _, fe := range files {
+			fn := fe.Name()
+			if fn == "last" {
+				continue
+			}
+			p := filepath.Join(dir, fn)
+			if rerr := os.Remove(p); rerr != nil && !os.IsNotExist(rerr) {
+				s.log.Warn("failed to remove rule file during delete", FStr("rule", name))
+			}
+		}
+		_ = syncDir(dir)
+		c.rw.Lock()
+		rd2 := &c.list[idx]
+		rd2.exists = false
+		rd2.latestNumber = 0
+		rd2.latestRef = nil
+		rd2.oldNumbers.Clear()
+		c.rw.Unlock()
+		deleted = true
+	})
+	if derr != nil {
+		return false, derr
+	}
+	return deleted, nil
+}

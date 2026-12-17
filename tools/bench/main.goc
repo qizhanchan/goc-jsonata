@@ -1,0 +1,183 @@
+// bench RULES.json CASES.jsonl BINDINGS ROUNDS [THREADS [MODE]]
+// Times input bytes -> output bytes. All rules are compiled and all tables
+// loaded before the clock starts. One thread: a line per rule (microseconds
+// per evaluation) and the total. More: the threads take cases from a counter,
+// so that slow cores do not hold up the end. MODE: shared (default), own (a
+// set of tables per thread), spin (arithmetic only: what the machine's cores
+// can give at best).
+package main
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"sync/atomic"
+	"thread"
+	"time"
+
+	jsonata "github.com/qizhanchan/goc-jsonata"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+type testCase struct {
+	rule int
+	data Vec[byte]
+}
+
+func text(s *const value.Store, o value.Val, k string) Vec[byte] {
+	var b Vec[byte]
+	v, _ := s.ObjGet(o, []const byte(k))
+	switch x := v.(type) {
+	case Str:
+		b = append(b, s.Bytes(x)...)
+	default:
+	}
+	return b
+}
+
+func spin(n int) uint64 {
+	x := uint64(88172645463325252)
+	for i := 0; i < n; i++ {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+	}
+	return x
+}
+
+func main() {
+	a := os.Args()
+	rounds, _ := strconv.Atoi(a[4])
+	threads := 1
+	if len(a) > 5 {
+		threads, _ = strconv.Atoi(a[5])
+	}
+	raw, err := os.ReadFile(a[1])
+	if err != nil {
+		panic(err.Error())
+	}
+	globals, err := jsonata.LoadGlobals(a[3])
+	if err != nil {
+		panic(err.Error())
+	}
+	st := value.NewStore(0)
+	rv, err := value.Decode(&st, raw[:])
+	if err != nil {
+		panic(err.Error())
+	}
+	var exprs Vec[jsonata.Expr]
+	var names Vec[Vec[byte]]
+	compile := int64(0)
+	switch _ := rv.(type) {
+	case Arr:
+		for i := 0; i < st.ArrLen(rv); i++ {
+			t := text(&st, st.ArrGet(rv, i), "text")
+			t0 := time.Now().UnixNano()
+			e, cerr := jsonata.Compile(t[:])
+			compile += time.Now().UnixNano() - t0
+			if cerr != nil {
+				panic(cerr.Error())
+			}
+			exprs = append(exprs, move e)
+			names = append(names, text(&st, st.ArrGet(rv, i), "file"))
+		}
+	default:
+	}
+	lines, err := os.ReadFile(a[2])
+	if err != nil {
+		panic(err.Error())
+	}
+	var cases Vec[testCase]
+	start := 0
+	for i := 0; i < len(lines); i++ {
+		if lines[i] != '\n' {
+			continue
+		}
+		s := value.NewStore(0)
+		o, derr := value.Decode(&s, lines[start:i])
+		if derr != nil {
+			panic(derr.Error())
+		}
+		start = i + 1
+		n, _ := s.ObjGet(o, []const byte("r"))
+		cases = append(cases, testCase{rule: int(value.ToFloat(&s, n)), data: text(&s, o, "data")})
+	}
+	opts := jsonata.Options{NowMillis: 1800000000123, NowSet: true, Globals: globals}
+	var none Vec[jsonata.Binding]
+	fmt.Println("compile all us", compile/1000)
+	mode := "shared"
+	if len(a) > 6 {
+		mode = a[6]
+	}
+	dir := a[3]
+	if mode == "spin" {
+		one := time.Now().UnixNano()
+		for i := 0; i < 100; i++ {
+			if spin(5000000) == 0 {
+				panic("zero")
+			}
+		}
+		one = time.Now().UnixNano() - one
+		all := time.Now().UnixNano()
+		var left atomic.Int64
+		left.Store(int64(threads) * 100)
+		thread.Parallel(threads, func(k int) {
+			for left.Add(-1) >= 0 {
+				if spin(5000000) == 0 {
+					panic("zero")
+				}
+			}
+		})
+		all = time.Now().UnixNano() - all
+		fmt.Println("spin speedup x100", one*int64(threads)*100/all)
+		return
+	}
+	var next atomic.Int64
+	jobs := int64(rounds) * int64(len(cases)) * int64(threads)
+	t0 := time.Now().UnixNano()
+	if threads > 1 {
+		thread.Parallel(threads, func(k int) {
+			o := opts
+			if mode == "own" { // a set of tables per thread: nothing shared is locked by two
+				g, gerr := jsonata.LoadGlobals(dir)
+				if gerr != nil {
+					panic(gerr.Error())
+				}
+				o.Globals = g
+			}
+			var sess jsonata.Session
+			for {
+				j := next.Add(1) - 1
+				if j >= jobs {
+					break
+				}
+				i := int(j % int64(len(cases)))
+				_, _, _ = sess.EvaluateJSON(&exprs[cases[i].rule], cases[i].data[:], none[:], o)
+			}
+		})
+	} else {
+		var sess jsonata.Session
+		ns := make(Vec[int64], len(exprs))
+		cnt := make(Vec[int], len(exprs))
+		for r := 0; r < rounds; r++ {
+			for i := range cases {
+				c := &cases[i]
+				t := time.Now().UnixNano()
+				_, _, eerr := sess.EvaluateJSON(&exprs[c.rule], c.data[:], none[:], opts)
+				if eerr != nil {
+					panic(eerr.Error())
+				}
+				ns[c.rule] += time.Now().UnixNano() - t
+				cnt[c.rule]++
+			}
+		}
+		for i := range exprs {
+			if cnt[i] > 0 {
+				fmt.Println("rule", string(names[i][:]), float64(ns[i]/int64(cnt[i])/100)/10)
+			}
+		}
+	}
+	el := time.Now().UnixNano() - t0
+	total := int64(rounds) * int64(len(cases)) * int64(threads)
+	fmt.Println("total evals", total, "ns per eval", el/total, "evals per s", total*1000000000/el)
+}

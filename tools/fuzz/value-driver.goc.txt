@@ -1,0 +1,49 @@
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"github.com/qizhanchan/goc-jsonata/value"
+	"os"
+)
+
+func show(s *const value.Store, v value.Val) {
+	var o Vec[byte]
+	value.Encode(s, v, &o)
+	fmt.Print(string(o[:]))
+}
+
+func main() {
+	sc := bufio.NewScanner(&os.Stdin())
+	sc.Buffer(make(Vec[byte], 1<<20), 1<<28)
+	for sc.Scan() {
+		s := value.NewStore(1 << 30)
+		v, err := value.Decode(&s, sc.Bytes())
+		if err != nil {
+			fmt.Println("ERR")
+			continue
+		}
+		show(&s, v)
+		if s.ArrLen(v) == 2 {
+			a := s.ArrGet(v, 0)
+			b := s.ArrGet(v, 1)
+			fmt.Print("\t")
+			fmt.Print(value.CompareNumbers(&s, a, b))
+			fmt.Print("\t")
+			show(&s, value.Add(&s, a, b))
+			fmt.Print("\t")
+			show(&s, value.Sub(&s, a, b))
+			fmt.Print("\t")
+			show(&s, value.Mul(&s, a, b))
+			fmt.Print("\t")
+			show(&s, value.Div(&s, a, b))
+			fmt.Print("\t")
+			show(&s, value.Mod(&s, a, b))
+			fmt.Print("\t")
+			var o Vec[byte]
+			value.AppendNumber15(&s, a, &o)
+			fmt.Print(string(o[:]))
+		}
+		fmt.Println()
+	}
+}

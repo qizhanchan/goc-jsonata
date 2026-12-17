@@ -1,0 +1,1409 @@
+package format
+
+import (
+	"math"
+	"strconv"
+	"unicode"
+)
+
+const (
+	nameLower uint8 = 1
+	nameUpper uint8 = 2
+	nameTitle uint8 = 3
+	dayMillis   int64 = 86400000
+	weekMillis  int64 = 604800000
+	maxDateAbs  int64 = 8640000000000000
+	maxWidthModifier = 100
+	maxMatchSize = 1000000
+)
+
+type DateParts struct {
+	millis  int64
+	year    int64
+	month   int // 1..12
+	day     int // 1..31
+	weekday int // 0 Sunday .. 6 Saturday
+	hour    int
+	minute  int
+	second  int
+	ms      int
+	valid   bool
+}
+
+func floorDiv64(a, b int64) int64 {
+	q := a / b
+	r := a % b
+	if r != 0 && ((r < 0) != (b < 0)) {
+		q--
+	}
+	return q
+}
+
+func daysFromCivil(y int64, m int, d int) int64 {
+	yy := y
+	if m <= 2 {
+		yy--
+	}
+	era := floorDiv64(yy, 400)
+	yoe := yy - era*400
+	var mp int64
+	if m > 2 {
+		mp = int64(m) - 3
+	} else {
+		mp = int64(m) + 9
+	}
+	doy := (153*mp+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
+func civilFromDays(z int64) (int64, int, int) {
+	zz := z + 719468
+	era := floorDiv64(zz, 146097)
+	doe := zz - era*146097
+	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365
+	y := yoe + era*400
+	doy := doe - (365*yoe + yoe/4 - yoe/100)
+	mp := (5*doy + 2) / 153
+	d := int(doy - (153*mp+2)/5 + 1)
+	var m int
+	if mp < 10 {
+		m = int(mp) + 3
+	} else {
+		m = int(mp) - 9
+	}
+	if m <= 2 {
+		y++
+	}
+	return y, m, d
+}
+
+func weekdayFromDays(days int64) int {
+	w := (days + 4) % 7
+	if w < 0 {
+		w += 7
+	}
+	return int(w)
+}
+
+func dateFromMillis(ms int64) DateParts {
+	var dp DateParts
+	dp.millis = ms
+	if ms < -maxDateAbs || ms > maxDateAbs {
+		return dp
+	}
+	days := floorDiv64(ms, dayMillis)
+	tod := ms - days*dayMillis
+	y, m, d := civilFromDays(days)
+	dp.year = y
+	dp.month = m
+	dp.day = d
+	dp.weekday = weekdayFromDays(days)
+	dp.hour = int(tod / 3600000)
+	rem := tod % 3600000
+	dp.minute = int(rem / 60000)
+	rem = rem % 60000
+	dp.second = int(rem / 1000)
+	dp.ms = int(rem % 1000)
+	dp.valid = true
+	return dp
+}
+
+func checkedAdd(a, b int64) (int64, bool) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, false
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func checkedMul(a, b int64) (int64, bool) {
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	if a > 0 {
+		if b > 0 {
+			if a > math.MaxInt64/b {
+				return 0, false
+			}
+		} else {
+			if b < math.MinInt64/a {
+				return 0, false
+			}
+		}
+	} else {
+		if b > 0 {
+			if a < math.MinInt64/b {
+				return 0, false
+			}
+		} else {
+			if a < math.MaxInt64/b {
+				return 0, false
+			}
+		}
+	}
+	return a * b, true
+}
+
+// utcMillis implements JavaScript Date.UTC/MakeDate normalization with int64
+// arithmetic. The result is clipped to the JavaScript time value range.
+func utcMillis(year, month, day, hour, minute, second, ms int64) (int64, bool) {
+	return utcMillisMode(year, month, day, hour, minute, second, ms, true)
+}
+
+func utcMillisMode(year, month, day, hour, minute, second, ms int64, mapTwoDigit bool) (int64, bool) {
+	if mapTwoDigit && year >= 0 && year <= 99 {
+		year += 1900
+	}
+	if year > 100000000 || year < -100000000 {
+		return 0, false
+	}
+	// Normalize month.
+	totalMonths, ok := checkedMul(year, 12)
+	if !ok {
+		return 0, false
+	}
+	totalMonths, ok = checkedAdd(totalMonths, month)
+	if !ok {
+		return 0, false
+	}
+	y := floorDiv64(totalMonths, 12)
+	m0 := totalMonths - y*12 // 0..11
+	if y > 100000000 || y < -100000000 {
+		return 0, false
+	}
+	baseDays := daysFromCivil(y, int(m0)+1, 1)
+	baseDays, ok = checkedAdd(baseDays, day-1)
+	if !ok {
+		return 0, false
+	}
+	dayMs, ok := checkedMul(baseDays, dayMillis)
+	if !ok {
+		return 0, false
+	}
+	// Time of day.
+	hr := hour
+	mn := minute
+	sc := second
+	milli := ms
+	// ECMAScript MakeTime multiplies then adds; check overflow.
+	t1, ok := checkedMul(hr, 3600000)
+	if !ok {
+		return 0, false
+	}
+	t2, ok := checkedMul(mn, 60000)
+	if !ok {
+		return 0, false
+	}
+	t3, ok := checkedMul(sc, 1000)
+	if !ok {
+		return 0, false
+	}
+	t, ok := checkedAdd(t1, t2)
+	if !ok {
+		return 0, false
+	}
+	t, ok = checkedAdd(t, t3)
+	if !ok {
+		return 0, false
+	}
+	t, ok = checkedAdd(t, milli)
+	if !ok {
+		return 0, false
+	}
+	res, ok := checkedAdd(dayMs, t)
+	if !ok {
+		return 0, false
+	}
+	if res < -maxDateAbs || res > maxDateAbs {
+		return 0, false
+	}
+	return res, true
+}
+
+func canonicalizeRunes(rs []const rune) Vec[rune] {
+	var out Vec[rune]
+	out = make(Vec[rune], 0, len(rs))
+	for i := 0; i < len(rs); i++ {
+		r := rs[i]
+		if r < 128 {
+			if r >= 'a' && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			out = append(out, r)
+		} else {
+			u := unicode.ToUpper(r)
+			if u >= 128 {
+				out = append(out, u)
+			} else {
+				out = append(out, r)
+			}
+		}
+	}
+	return out
+}
+
+func canonicalizeStr(s []const byte) Vec[rune] {
+	rs := bytesToRunes(s)
+	return canonicalizeRunes(rs[:])
+}
+
+// ---- Picture analysis ----
+
+type DTPart struct {
+	isLiteral         bool
+	literal           Vec[rune]
+	component         rune
+	hasComponent      bool
+	presentation1     Vec[rune]
+	hasPresentation1  bool
+	presentation2     rune
+	hasPresentation2  bool
+	ordinal           bool
+	namesCase         uint8
+	hasIntegerFormat  bool
+	intFmt            IntFormat
+	hasWidth          bool
+	widthHasMin       bool
+	widthMin          int
+	widthHasMax       bool
+	widthMax          int
+	n                 int
+	hasN              bool
+}
+
+type DTSpec struct {
+	parts Vec[DTPart]
+}
+
+func defaultPresentation(c rune) (Vec[rune], bool) {
+	var out Vec[rune]
+	switch c {
+	case 'Y', 'M', 'D', 'd', 'W', 'w', 'X', 'x', 'H', 'h', 'f':
+		out = append(out, '1')
+		return move out, true
+	case 'F', 'P', 'C', 'E':
+		out = append(out, 'n')
+		return move out, true
+	case 'm', 's':
+		out = append(out, '0', '1')
+		return move out, true
+	case 'Z', 'z':
+		out = append(out, '0', '1', ':', '0', '1')
+		return move out, true
+	default:
+		return move out, false
+	}
+}
+
+func isHexRune(r rune) bool {
+	return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+}
+
+func hexRuneValue(r rune) int {
+	if r >= '0' && r <= '9' {
+		return int(r - '0')
+	}
+	if r >= 'a' && r <= 'f' {
+		return int(r-'a') + 10
+	}
+	return int(r-'A') + 10
+}
+
+func parseIntRunes(rs []const rune) (int64, bool) {
+	i := 0
+	for i < len(rs) && isJsSpaceRune(rs[i]) {
+		i++
+	}
+	neg := false
+	if i < len(rs) && (rs[i] == '+' || rs[i] == '-') {
+		neg = rs[i] == '-'
+		i++
+	}
+	start := i
+	var v int64 = 0
+	overflow := false
+	// JavaScript parseInt with no radix auto-detects 0x/0X hexadecimal.
+	if i+1 < len(rs) && rs[i] == '0' && (rs[i+1] == 'x' || rs[i+1] == 'X') && i+2 < len(rs) && isHexRune(rs[i+2]) {
+		i += 2
+		for i < len(rs) && isHexRune(rs[i]) {
+			d := int64(hexRuneValue(rs[i]))
+			if v > (9223372036854775807-d)/16 {
+				overflow = true
+			} else {
+				v = v*16 + d
+			}
+			i++
+		}
+	} else {
+		for i < len(rs) && rs[i] >= '0' && rs[i] <= '9' {
+			d := int64(rs[i] - '0')
+			if v > (9223372036854775807-d)/10 {
+				overflow = true
+			} else {
+				v = v*10 + d
+			}
+			i++
+		}
+	}
+	if i == start {
+		return 0, false
+	}
+	if overflow {
+		if neg {
+			return -9223372036854775808, true
+		}
+		return 9223372036854775807, true
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+func parseWidthRunes(wm []const rune, present bool) (int, bool, error) {
+	if !present || runesEqualString(wm, "*") {
+		return 0, false, nil
+	}
+	v, ok := parseIntRunes(wm)
+	if !ok {
+		// JavaScript parseInt gives NaN; comparisons with NaN are false and
+		// the width behaves as NaN (undefined for our purposes).
+		return 0, false, nil
+	}
+	if v > maxWidthModifier {
+		return 0, false, errVal("D3142", wm)
+	}
+	if v > 2000000000 {
+		return 0, false, errVal("D3142", wm)
+	}
+	return int(v), true, nil
+}
+
+func jsSubstringRunes(s []const rune, a, b int) []const rune {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > len(s) {
+		a = len(s)
+	}
+	if b > len(s) {
+		b = len(s)
+	}
+	if a > b {
+		tmp := a
+		a = b
+		b = tmp
+	}
+	return s[a:b]
+}
+
+func replaceDoubleBrackets(rs []const rune) Vec[rune] {
+	var out Vec[rune]
+	i := 0
+	for i < len(rs) {
+		if rs[i] == ']' && i+1 < len(rs) && rs[i+1] == ']' {
+			out = append(out, ']')
+			i += 2
+		} else {
+			out = append(out, rs[i])
+			i++
+		}
+	}
+	return out
+}
+
+func addDateLiteral(spec *DTSpec, picture []const rune, start, end int) int {
+	if end <= start {
+		return 0
+	}
+	lit := replaceDoubleBrackets(picture[start:end])
+	var p DTPart
+	p.isLiteral = true
+	p.literal = move lit
+	n := len(p.literal)
+	spec.parts = append(spec.parts, move p)
+	return n
+}
+
+func dateCannotMatch(minLength, partCount, maxLength int, hasMax bool) bool {
+	if !hasMax {
+		return false
+	}
+	if minLength > maxLength {
+		return true
+	}
+	if int64(partCount)*int64(maxLength+1) > maxMatchSize {
+		return true
+	}
+	return false
+}
+
+func analyseDateTimePicture(picture []const rune, maxLength int, hasMaxLength bool) (DTSpec, bool, error) {
+	var spec DTSpec
+	var empty DTSpec
+	minLength := 0
+	start := 0
+	pos := 0
+	for pos < len(picture) {
+		if picture[pos] == '[' {
+			if pos+1 < len(picture) && picture[pos+1] == '[' {
+				minLength += addDateLiteral(&spec, picture, start, pos)
+				var lp DTPart
+				lp.isLiteral = true
+				lp.literal = append(lp.literal, '[')
+				minLength++
+				spec.parts = append(spec.parts, move lp)
+				pos += 2
+				start = pos
+				continue
+			}
+			minLength += addDateLiteral(&spec, picture, start, pos)
+			start = pos
+			closeIdx := indexRuneFrom(picture, ']', start)
+			if closeIdx == -1 {
+				return empty, false, errCode("D3135")
+			}
+			rawMarker := picture[start+1 : closeIdx]
+			var marker Vec[rune]
+			for i := 0; i < len(rawMarker); i++ {
+				if !isJsSpaceRune(rawMarker[i]) {
+					marker = append(marker, rawMarker[i])
+				}
+			}
+			var def DTPart
+			if len(marker) > 0 {
+				def.hasComponent = true
+				def.component = marker[0]
+			}
+			comma := lastIndexRune(marker[:], ',')
+			var presMod []const rune
+			if comma != -1 {
+				var widthMod []const rune = marker[comma+1:]
+				dash := indexRune(widthMod, '-')
+				var minSlice []const rune = marker[comma+1:]
+				var maxSlice []const rune = marker[0:0]
+				hasMinPart := true
+				hasMaxPart := false
+				if dash != -1 {
+					minSlice = marker[comma+1 : comma+1+dash]
+					maxSlice = marker[comma+1+dash+1:]
+					hasMaxPart = true
+				}
+				minV, minOK, werr := parseWidthRunes(minSlice, hasMinPart)
+				if werr != nil {
+					return empty, false, werr
+				}
+				maxV := 0
+				maxOK := false
+				if hasMaxPart {
+					var werr2 error
+					maxV, maxOK, werr2 = parseWidthRunes(maxSlice, true)
+					if werr2 != nil {
+						return empty, false, werr2
+					}
+				}
+				def.hasWidth = true
+				def.widthHasMin = minOK
+				def.widthMin = minV
+				def.widthHasMax = maxOK
+				def.widthMax = maxV
+				presMod = jsSubstringRunes(marker[:], 1, comma)
+			} else {
+				presMod = jsSubstringRunes(marker[:], 1, len(marker))
+			}
+			if len(presMod) == 1 {
+				def.presentation1 = copyRunes(presMod)
+				def.hasPresentation1 = true
+			} else if len(presMod) > 1 {
+				lastChar := presMod[len(presMod)-1]
+				if lastChar == 'a' || lastChar == 't' || lastChar == 'c' || lastChar == 'o' {
+					def.hasPresentation2 = true
+					def.presentation2 = lastChar
+					if lastChar == 'o' {
+						def.ordinal = true
+					}
+					def.presentation1 = copyRunes(presMod[0 : len(presMod)-1])
+					def.hasPresentation1 = true
+				} else {
+					def.presentation1 = copyRunes(presMod)
+					def.hasPresentation1 = true
+				}
+			} else {
+				if def.hasComponent {
+					if dp, ok := defaultPresentation(def.component); ok {
+						def.presentation1 = move dp
+						def.hasPresentation1 = true
+					}
+				}
+			}
+			if !def.hasPresentation1 {
+				val := ""
+				if def.hasComponent {
+					val = runeString([]const rune{def.component})
+				}
+				return empty, false, new(Error{Code: "D3132", Value: val})
+			}
+			if len(def.presentation1) > 0 && def.presentation1[0] == 'n' {
+				def.namesCase = nameLower
+			} else if len(def.presentation1) > 0 && def.presentation1[0] == 'N' {
+				if len(def.presentation1) > 1 && def.presentation1[1] == 'n' {
+					def.namesCase = nameTitle
+				} else {
+					def.namesCase = nameUpper
+				}
+			} else if def.hasComponent && containsRune([]const rune{'Y', 'M', 'D', 'd', 'F', 'W', 'w', 'X', 'x', 'H', 'h', 'm', 's', 'f'}, def.component) {
+				var integerPattern Vec[rune]
+				integerPattern = append(integerPattern, def.presentation1[:]...)
+				if def.hasPresentation2 {
+					integerPattern = append(integerPattern, ';', def.presentation2)
+				}
+				ifmt, aerr := analyseIntegerPicture(integerPattern[:])
+				if aerr != nil {
+					return empty, false, aerr
+				}
+				def.hasIntegerFormat = true
+				def.intFmt = move ifmt
+				if def.hasWidth && def.widthHasMin && def.intFmt.primary == fmtDecimal {
+					if def.intFmt.mandatoryDigits < def.widthMin {
+						def.intFmt.mandatoryDigits = def.widthMin
+					}
+				}
+				if def.component == 'Y' {
+					def.hasN = true
+					def.n = -1
+					if def.hasWidth && def.widthHasMax {
+						def.n = def.widthMax
+						def.intFmt.mandatoryDigits = def.n
+					} else if def.intFmt.primary == fmtDecimal {
+						w := def.intFmt.mandatoryDigits + def.intFmt.optionalDigits
+						if w >= 2 {
+							def.n = w
+						}
+					}
+				}
+				if len(spec.parts) > 0 {
+					prev := &spec.parts[len(spec.parts)-1]
+					if !prev.isLiteral && prev.hasIntegerFormat && (def.intFmt.primary == fmtDecimal || def.component == 'f') {
+						prev.intFmt.parseWidth = prev.intFmt.mandatoryDigits
+					}
+				}
+			}
+			if def.hasComponent && (def.component == 'Z' || def.component == 'z') {
+				ifmt, aerr := analyseIntegerPicture(def.presentation1[:])
+				if aerr != nil {
+					return empty, false, aerr
+				}
+				def.hasIntegerFormat = true
+				def.intFmt = move ifmt
+			}
+			spec.parts = append(spec.parts, move def)
+			minLength++
+			start = closeIdx + 1
+			pos = start
+			continue
+		}
+		pos++
+	}
+	minLength += addDateLiteral(&spec, picture, start, len(picture))
+	if dateCannotMatch(minLength, len(spec.parts), maxLength, hasMaxLength) {
+		return empty, true, nil
+	}
+	return spec, false, nil
+}
+
+// Fractional seconds format info.
+type FracFormat struct {
+	picture    Vec[rune]
+	format     IntFormat
+	minDigits  int
+	maxDigits  int
+}
+
+func fractionalSecondsFormat(part *const DTPart) (FracFormat, error) {
+	var ff FracFormat
+	ff.picture = copyRunes(part.presentation1[:])
+	var pat Vec[rune]
+	pat = append(pat, part.presentation1[:]...)
+	pat = append(pat, ';')
+	fmtp, err := analyseIntegerPicture(pat[:])
+	if err != nil {
+		return ff, err
+	}
+	ff.format = move fmtp
+	minDigits := ff.format.mandatoryDigits
+	maxDigits := minDigits + ff.format.optionalDigits
+	if part.hasWidth {
+		if part.widthHasMin {
+			if part.widthMin > minDigits {
+				minDigits = part.widthMin
+			}
+		}
+		if minDigits > maxDigits {
+			maxDigits = minDigits
+		}
+		if part.widthHasMax {
+			if part.widthMax > maxDigits {
+				maxDigits = part.widthMax
+			}
+		}
+	} else if len(ff.picture) == 1 {
+		maxDigits = 3
+	}
+	ff.minDigits = minDigits
+	ff.maxDigits = maxDigits
+	return ff, nil
+}
+
+// ---- Date fragments ----
+
+var dayNames = []const string{"", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"}
+var monthNames = []const string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
+
+func startOfFirstWeek(year int64, month0 int) (int64, bool) {
+	jan1, ok := utcMillis(year, int64(month0), 1, 0, 0, 0, 0)
+	if !ok {
+		return 0, false
+	}
+	days := floorDiv64(jan1, dayMillis)
+	dayOfJan1 := weekdayFromDays(days)
+	if dayOfJan1 == 0 {
+		dayOfJan1 = 7
+	}
+	if dayOfJan1 > 4 {
+		return jan1 + int64(8-dayOfJan1)*dayMillis, true
+	}
+	return jan1 - int64(dayOfJan1-1)*dayMillis, true
+}
+
+func deltaWeeks(start, end int64) float64 {
+	return float64(end-start)/float64(weekMillis) + 1
+}
+
+func fragmentDayOfYear(dp *const DateParts) (int64, bool) {
+	today, okToday := utcMillis(dp.year, int64(dp.month-1), int64(dp.day), 0, 0, 0, 0)
+	first, okFirst := utcMillis(dp.year, 0, 1, 0, 0, 0, 0)
+	if !okToday || !okFirst {
+		return 0, false
+	}
+	return (today-first)/dayMillis + 1, true
+}
+
+func fragmentWeekYear(dp *const DateParts) (int64, bool) {
+	thisYear := dp.year
+	startWeek1, okStart := startOfFirstWeek(thisYear, 0)
+	today, okToday := utcMillis(dp.year, int64(dp.month-1), int64(dp.day), 0, 0, 0, 0)
+	if !okStart || !okToday {
+		return 0, false
+	}
+	week := deltaWeeks(startWeek1, today)
+	if week > 52 {
+		startFollowing, okF := startOfFirstWeek(thisYear+1, 0)
+		if okF && today >= startFollowing {
+			week = 1
+		}
+	} else if week < 1 {
+		startPrev, okP := startOfFirstWeek(thisYear-1, 0)
+		if !okP {
+			return 0, false
+		}
+		week = deltaWeeks(startPrev, today)
+	}
+	return int64(math.Floor(week)), true
+}
+
+func fragmentWeekMonth(dp *const DateParts) (int64, bool) {
+	thisYear := dp.year
+	thisMonth := dp.month - 1
+	startWeek1, okStart := startOfFirstWeek(thisYear, thisMonth)
+	today, okToday := utcMillis(dp.year, int64(dp.month-1), int64(dp.day), 0, 0, 0, 0)
+	if !okStart || !okToday {
+		return 0, false
+	}
+	week := deltaWeeks(startWeek1, today)
+	if week > 4 {
+		nextY := thisYear
+		nextM := thisMonth + 1
+		if nextM == 12 {
+			nextY++
+			nextM = 0
+		}
+		startFollowing, okF := startOfFirstWeek(nextY, nextM)
+		if okF && today >= startFollowing {
+			week = 1
+		}
+	} else if week < 1 {
+		prevY := thisYear
+		prevM := thisMonth - 1
+		if prevM < 0 {
+			prevY--
+			prevM = 11
+		}
+		startPrev, okP := startOfFirstWeek(prevY, prevM)
+		if !okP {
+			return 0, false
+		}
+		week = deltaWeeks(startPrev, today)
+	}
+	return int64(math.Floor(week)), true
+}
+
+func fragmentISOYear(dp *const DateParts) int64 {
+	thisYear := dp.year
+	startISO, okStart := startOfFirstWeek(thisYear, 0)
+	endISO, okEnd := startOfFirstWeek(thisYear+1, 0)
+	now := dp.millis
+	if okStart && now < startISO {
+		return thisYear - 1
+	}
+	if okEnd && now >= endISO {
+		return thisYear + 1
+	}
+	return thisYear
+}
+
+func fragmentISOMonth(dp *const DateParts) int64 {
+	thisYear := dp.year
+	thisMonth := dp.month - 1
+	startISO, okStart := startOfFirstWeek(thisYear, thisMonth)
+	nextY := thisYear
+	nextM := thisMonth + 1
+	if nextM == 12 {
+		nextY++
+		nextM = 0
+	}
+	endISO, okEnd := startOfFirstWeek(nextY, nextM)
+	now := dp.millis
+	if okStart && now < startISO {
+		prevM := thisMonth - 1
+		if prevM < 0 {
+			prevM = 11
+		}
+		return int64(prevM + 1)
+	}
+	if okEnd && now >= endISO {
+		return int64(nextM + 1)
+	}
+	return int64(thisMonth + 1)
+}
+
+func getDateTimeFragmentInt(dp *const DateParts, component rune) int64 {
+	v, _ := getDateTimeFragmentValid(dp, component)
+	return v
+}
+
+func getDateTimeFragmentValid(dp *const DateParts, component rune) (int64, bool) {
+	if !dp.valid {
+		if component == 'P' {
+			return 0, true
+		}
+		return 0, false
+	}
+	switch component {
+	case 'Y':
+		return dp.year, true
+	case 'M':
+		return int64(dp.month), true
+	case 'D':
+		return int64(dp.day), true
+	case 'd':
+		return fragmentDayOfYear(dp)
+	case 'F':
+		w := dp.weekday
+		if w == 0 {
+			w = 7
+		}
+		return int64(w), true
+	case 'W':
+		return fragmentWeekYear(dp)
+	case 'w':
+		return fragmentWeekMonth(dp)
+	case 'X':
+		return fragmentISOYear(dp), true
+	case 'x':
+		return fragmentISOMonth(dp), true
+	case 'H':
+		return int64(dp.hour), true
+	case 'h':
+		h := int64(dp.hour % 12)
+		if h == 0 {
+			h = 12
+		}
+		return h, true
+	case 'P':
+		if dp.hour >= 12 {
+			return 1, true
+		}
+		return 0, true
+	case 'm':
+		return int64(dp.minute), true
+	case 's':
+		return int64(dp.second), true
+	case 'f':
+		return int64(dp.ms), true
+	default:
+		return 0, false
+	}
+}
+
+func formatNaNInt(f *const IntFormat) (Vec[rune], error) {
+	var out Vec[rune]
+	switch f.primary {
+	case fmtSequence:
+		return out, errVal("D3130", f.token[:])
+	case fmtDecimal:
+		out = append(out, 'N', 'a', 'N')
+		padLength := f.mandatoryDigits - len(out)
+		if padLength > 0 {
+			var padded Vec[rune]
+			for i := 0; i < padLength; i++ {
+				padded = append(padded, '0')
+			}
+			padded = append(padded, out[:]...)
+			out = move padded
+		}
+		if f.zeroCode != 0x30 {
+			for i := 0; i < len(out); i++ {
+				if out[i] >= '0' && out[i] <= '9' {
+					out[i] = out[i] + f.zeroCode - 0x30
+				}
+			}
+		}
+		if f.regular {
+			grouped := applyRegularGroupRunes(out[:], f.groupPos, f.groupChar)
+			out = move grouped
+		} else {
+			for k := len(f.groups) - 1; k >= 0; k-- {
+				sep := f.groups[k]
+				pos := len(out) - sep.position
+				insertSubstrRune(&out, pos, sep.character)
+			}
+		}
+		if f.ordinal {
+			last := rune(0)
+			prev := rune(0)
+			hasPrev := len(out) > 1
+			if len(out) > 0 {
+				last = out[len(out)-1]
+			}
+			if hasPrev {
+				prev = out[len(out)-2]
+			}
+			appendAsciiString(&out, ordinalSuffix(last, prev, hasPrev))
+		}
+		return out, nil
+	default:
+		return out, nil
+	}
+}
+
+func appendAsciiString(out *Vec[rune], s string) {
+	b := []const byte(s)
+	for i := 0; i < len(b); i++ {
+		*out = append(*out, rune(b[i]))
+	}
+}
+
+func nameOfMonth(month int) string {
+	if month >= 1 && month <= 12 {
+		return monthNames[month-1]
+	}
+	return ""
+}
+
+func nameOfDay(day int) string {
+	if day >= 1 && day <= 7 {
+		return dayNames[day]
+	}
+	return ""
+}
+
+func formatDateComponent(part *const DTPart, dp *const DateParts, offsetHours, offsetMinutes int64, tzValid bool) (Vec[rune], error) {
+	var out Vec[rune]
+	comp := part.component
+	if containsRune([]const rune{'Y', 'M', 'D', 'd', 'F', 'W', 'w', 'X', 'x', 'H', 'h', 'm', 's'}, comp) {
+		val, valid := getDateTimeFragmentValid(dp, comp)
+		if comp == 'Y' && valid {
+			if part.hasN && part.n != -1 {
+				n := part.n
+				if n >= 0 && n <= 18 {
+					pow := int64(1)
+					for i := 0; i < n; i++ {
+						pow *= 10
+					}
+					if pow != 0 {
+						val = val % pow
+					}
+				}
+			}
+		}
+		if part.namesCase != 0 {
+			name := ""
+			if valid {
+				if comp == 'M' || comp == 'x' {
+					name = nameOfMonth(int(val))
+				} else if comp == 'F' {
+					name = nameOfDay(int(val))
+				} else {
+					return out, new(Error{Code: "D3133", Value: runeString([]const rune{comp})})
+				}
+			} else {
+				if comp != 'M' && comp != 'x' && comp != 'F' {
+					return out, new(Error{Code: "D3133", Value: runeString([]const rune{comp})})
+				}
+			}
+			for i := 0; i < len(name); i++ {
+				out = append(out, rune(name[i]))
+			}
+			if part.hasWidth && part.widthHasMax && len(out) > part.widthMax {
+				cut := part.widthMax
+				if cut < 0 {
+					cut = 0
+				}
+				out.Truncate(cut)
+			}
+			if part.namesCase == nameUpper {
+				out = mapCaseWords(out[:], caseUpper)
+			} else if part.namesCase == nameLower {
+				out = mapCaseWords(out[:], caseLower)
+			}
+			return out, nil
+		}
+		if !part.hasIntegerFormat {
+			return out, errCode("D3131")
+		}
+		if !valid {
+			return formatNaNInt(&part.intFmt)
+		}
+		return formatInt64WithFormat(val, &part.intFmt)
+	}
+	if comp == 'f' {
+		if part.namesCase != 0 {
+			return out, new(Error{Code: "D3133", Value: "f"})
+		}
+		if !dp.valid {
+			if part.hasIntegerFormat {
+				return formatNaNInt(&part.intFmt)
+			}
+			return out, errCode("D3131")
+		}
+		if !part.hasIntegerFormat || part.intFmt.primary != fmtDecimal {
+			return formatInt64WithFormat(int64(dp.ms), &part.intFmt)
+		}
+		ff, ferr := fractionalSecondsFormat(part)
+		if ferr != nil {
+			return out, ferr
+		}
+		// fraction = ('00'+ms).slice(-3).replace(/0+$/,'')
+		var fracDigits Vec[rune]
+		ms := dp.ms
+		fracDigits = append(fracDigits, rune('0'+((ms/100)%10)), rune('0'+((ms/10)%10)), rune('0'+(ms%10)))
+		// Strip trailing zeros.
+		end := len(fracDigits)
+		for end > 0 && fracDigits[end-1] == '0' {
+			end--
+		}
+		fracDigits.Truncate(end)
+		if len(fracDigits) < ff.minDigits {
+			for len(fracDigits) < ff.minDigits {
+				fracDigits = append(fracDigits, '0')
+			}
+		}
+		if len(fracDigits) > ff.maxDigits {
+			if ff.maxDigits < 0 {
+				fracDigits.Truncate(0)
+			} else {
+				fracDigits.Truncate(ff.maxDigits)
+			}
+		}
+		// Map digits to the zero digit family.
+		var digits Vec[rune]
+		for i := 0; i < len(fracDigits); i++ {
+			d := fracDigits[i]
+			if d >= '0' && d <= '9' {
+				digits = append(digits, ff.format.zeroCode+(d-'0'))
+			} else {
+				digits = append(digits, d)
+			}
+		}
+		// Count grouping positions from the left and prepend them to digits.
+		var digitStrings Vec[Vec[rune]]
+		for i := 0; i < len(digits); i++ {
+			var ds Vec[rune]
+			ds = append(ds, digits[i])
+			digitStrings = append(digitStrings, move ds)
+		}
+		position := 0
+		for pi := 0; pi < len(ff.picture); pi++ {
+			ch := ff.picture[pi]
+			isDigit := ch == '#' || (ch >= ff.format.zeroCode && ch <= ff.format.zeroCode+9)
+			if isDigit {
+				position++
+			} else if position < len(digitStrings) {
+				var ds Vec[rune]
+				ds = append(ds, ch)
+				ds = append(ds, digitStrings[position][:]...)
+				digitStrings[position] = move ds
+			}
+		}
+		for i := 0; i < len(digitStrings); i++ {
+			out = append(out, digitStrings[i][:]...)
+		}
+		return out, nil
+	}
+	if comp == 'Z' || comp == 'z' {
+		if !part.hasIntegerFormat {
+			return out, errCode("D3131")
+		}
+		if !tzValid {
+			nanOut, ferr := formatNaNInt(&part.intFmt)
+			if ferr != nil {
+				return out, ferr
+			}
+			var pref Vec[rune]
+			pref = append(pref, '+')
+			pref = append(pref, nanOut[:]...)
+			if comp == 'z' {
+				var g Vec[rune]
+				g = append(g, 'G', 'M', 'T')
+				g = append(g, pref[:]...)
+				pref = move g
+			}
+			return pref, nil
+		}
+		offset := offsetHours*100 + offsetMinutes
+		if part.intFmt.regular {
+			absOff := offset
+			if absOff < 0 {
+				absOff = -absOff
+			}
+			val, ferr := formatInt64WithFormat(absOff, &part.intFmt)
+			if ferr != nil {
+				return out, ferr
+			}
+			out = append(out, val[:]...)
+		} else {
+			numDigits := part.intFmt.mandatoryDigits
+			if numDigits == 1 || numDigits == 2 {
+				absH := offsetHours
+				if absH < 0 {
+					absH = -absH
+				}
+				val, ferr := formatInt64WithFormat(absH, &part.intFmt)
+				if ferr != nil {
+					return out, ferr
+				}
+				out = append(out, val[:]...)
+				if offsetMinutes != 0 {
+					absM := offsetMinutes
+					if absM < 0 {
+						absM = -absM
+					}
+					// formatInteger(abs(offsetMinutes), '00')
+					mf, aerr := analyseIntegerPicture([]const rune{'0', '0'})
+					if aerr != nil {
+						return out, aerr
+					}
+					mv, ferr2 := formatInt64WithFormat(absM, &mf)
+					if ferr2 != nil {
+						return out, ferr2
+					}
+					out = append(out, ':')
+					out = append(out, mv[:]...)
+				}
+			} else if numDigits == 3 || numDigits == 4 {
+				absOff := offset
+				if absOff < 0 {
+					absOff = -absOff
+				}
+				val, ferr := formatInt64WithFormat(absOff, &part.intFmt)
+				if ferr != nil {
+					return out, ferr
+				}
+				out = append(out, val[:]...)
+			} else {
+				return out, new(Error{Code: "D3134", Value: strconv.Itoa(numDigits)})
+			}
+		}
+		var prefixed Vec[rune]
+		if offset < 0 {
+			prefixed = append(prefixed, '-')
+		} else {
+			prefixed = append(prefixed, '+')
+		}
+		prefixed = append(prefixed, out[:]...)
+		out = move prefixed
+		if comp == 'z' {
+			var g Vec[rune]
+			g = append(g, 'G', 'M', 'T')
+			g = append(g, out[:]...)
+			out = move g
+		}
+		if offset == 0 && part.hasPresentation2 && part.presentation2 == 't' {
+			out.Truncate(0)
+			out = append(out, 'Z')
+		}
+		return out, nil
+	}
+	if comp == 'P' {
+		if dp.valid && dp.hour >= 12 {
+			out = append(out, 'p', 'm')
+		} else {
+			out = append(out, 'a', 'm')
+		}
+		if part.namesCase == nameUpper {
+			for i := 0; i < len(out); i++ {
+				if out[i] >= 'a' && out[i] <= 'z' {
+					out[i] -= 'a' - 'A'
+				}
+			}
+		}
+		return out, nil
+	}
+	if comp == 'C' || comp == 'E' {
+		out = append(out, 'I', 'S', 'O')
+		return out, nil
+	}
+	appendAsciiString(&out, "undefined")
+	return out, nil
+}
+
+// ParseIntRunesOpt is a small helper for timezone offsets.
+func parseIntDefaultZero(rs []const rune) int64 {
+	v, ok := parseIntRunes(rs)
+	if !ok {
+		return 0
+	}
+	return v
+}
+
+// FormatDateTime implements XPath F&O fn:format-dateTime (JSONata
+// $fromMillis). picture nil selects the ISO 8601 default. timezone, when
+// given, is a numeric offset such as +0530 or -0500.
+func FormatDateTime(millis int64, picture ?[]const byte, timezone ?[]const byte) (Vec[byte], error) {
+	var empty Vec[byte]
+	var offsetHours int64 = 0
+	var offsetMinutes int64 = 0
+	tzValid := true
+	if timezone != nil {
+		tr := bytesToRunes(timezone)
+		offset, okParse := parseIntRunes(tr[:])
+		if !okParse {
+			tzValid = false
+		} else {
+			offsetMinutes = offset % 100
+			offsetHours = (offset - offsetMinutes) / 100
+			if offsetHours > 1000000000 || offsetHours < -1000000000 {
+				tzValid = false
+			}
+		}
+	}
+	var spec DTSpec
+	var serr error
+	if picture != nil {
+		pr := bytesToRunes(picture)
+		var spec0 DTSpec
+		var nullFlag bool
+		spec0, nullFlag, serr = analyseDateTimePicture(pr[:], 0, false)
+		if serr != nil {
+			return move empty, serr
+		}
+		_ = nullFlag
+		spec = move spec0
+	} else {
+		isoPic := bytesToRunes([]const byte("[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01].[f001][Z01:01t]"))
+		var spec0 DTSpec
+		var nullFlag bool
+		spec0, nullFlag, serr = analyseDateTimePicture(isoPic[:], 0, false)
+		if serr != nil {
+			return move empty, serr
+		}
+		_ = nullFlag
+		spec = move spec0
+	}
+	var dp DateParts
+	if tzValid {
+		h60, ok1 := checkedMul(offsetHours, 60)
+		totalMin, ok2 := checkedAdd(h60, offsetMinutes)
+		offsetMillis, ok3 := checkedMul(totalMin, 60000)
+		adjMillis, ok4 := checkedAdd(millis, offsetMillis)
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			dp = DateParts{valid: false}
+		} else {
+			dp = dateFromMillis(adjMillis)
+		}
+	} else {
+		dp = DateParts{valid: false}
+	}
+	var out Vec[rune]
+	for pi := 0; pi < len(spec.parts); pi++ {
+		part := &spec.parts[pi]
+		if part.isLiteral {
+			out = append(out, part.literal[:]...)
+		} else {
+			val, ferr := formatDateComponent(part, &dp, offsetHours, offsetMinutes, tzValid)
+			if ferr != nil {
+				return move empty, ferr
+			}
+			out = append(out, val[:]...)
+		}
+	}
+	res := runesToBytes(out[:])
+	return move res, nil
+}
+
+// ParseISO8601Default parses the JSONata default ISO 8601 timestamp syntax
+// (used when ParseDateTime is called with no picture). A timestamp without an
+// offset is read as UTC.
+func badISOError(text []const rune) error {
+	return new(Error{Code: "D3110", Value: runeString(text)})
+}
+
+func parseISO8601Default(text []const rune) (int64, bool, error) {
+	n := len(text)
+	isDigit := func(c rune) bool { return c >= '0' && c <= '9' }
+	if n < 4 {
+		return 0, false, badISOError(text)
+	}
+	for k := 0; k < 4; k++ {
+		if !isDigit(text[k]) {
+			return 0, false, badISOError(text)
+		}
+	}
+	year := int64(text[0]-'0')*1000 + int64(text[1]-'0')*100 + int64(text[2]-'0')*10 + int64(text[3]-'0')
+	i := 4
+	month := int64(1)
+	day := int64(1)
+	hasMonth := false
+	hasDay := false
+	if i+3 <= n && text[i] == '-' && text[i+1] >= '0' && text[i+1] <= '1' && isDigit(text[i+2]) {
+		month = int64(text[i+1]-'0')*10 + int64(text[i+2]-'0')
+		hasMonth = true
+		i += 3
+	}
+	if i+3 <= n && text[i] == '-' && text[i+1] >= '0' && text[i+1] <= '3' && isDigit(text[i+2]) {
+		day = int64(text[i+1]-'0')*10 + int64(text[i+2]-'0')
+		hasDay = true
+		i += 3
+	}
+	hour := int64(0)
+	minute := int64(0)
+	second := int64(0)
+	hasTime := false
+	if i < n && text[i] == 'T' {
+		if i+9 > n {
+			return 0, false, badISOError(text)
+		}
+		if !isDigit(text[i+1]) || !isDigit(text[i+2]) || text[i+1] > '2' || text[i+3] != ':' ||
+			!isDigit(text[i+4]) || !isDigit(text[i+5]) || text[i+4] > '5' || text[i+6] != ':' ||
+			!isDigit(text[i+7]) || !isDigit(text[i+8]) || text[i+7] > '5' {
+			return 0, false, badISOError(text)
+		}
+		hour = int64(text[i+1]-'0')*10 + int64(text[i+2]-'0')
+		minute = int64(text[i+4]-'0')*10 + int64(text[i+5]-'0')
+		second = int64(text[i+7]-'0')*10 + int64(text[i+8]-'0')
+		hasTime = true
+		i += 9
+	}
+	millis := int64(0)
+	hasFraction := false
+	fracNonZero := false
+	if i < n && text[i] == '.' {
+		i++
+		digits := 0
+		for i < n && isDigit(text[i]) {
+			if digits < 3 {
+				millis = millis*10 + int64(text[i]-'0')
+			}
+			if text[i] != '0' {
+				fracNonZero = true
+			}
+			digits++
+			i++
+		}
+		if digits == 0 {
+			return 0, false, badISOError(text)
+		}
+		for digits < 3 {
+			millis *= 10
+			digits++
+		}
+		hasFraction = true
+	}
+	var offsetMin int64 = 0
+	hasOffset := false
+	offsetHour := int64(0)
+	if i < n {
+		if text[i] == 'Z' {
+			i++
+		} else if text[i] == '+' || text[i] == '-' {
+			neg := text[i] == '-'
+			i++
+			if i+2 > n || !isDigit(text[i]) || text[i] > '2' || !isDigit(text[i+1]) {
+				return 0, false, badISOError(text)
+			}
+			offsetHour = int64(text[i]-'0')*10 + int64(text[i+1]-'0')
+			i += 2
+			if i < n && text[i] == ':' {
+				i++
+			}
+			if i+2 > n || !isDigit(text[i]) || text[i] > '5' || !isDigit(text[i+1]) {
+				return 0, false, badISOError(text)
+			}
+			om := int64(text[i]-'0')*10 + int64(text[i+1]-'0')
+			i += 2
+			offsetMin = offsetHour*60 + om
+			if neg {
+				offsetMin = -offsetMin
+			}
+			hasOffset = true
+		} else {
+			return 0, false, badISOError(text)
+		}
+	}
+	if i != n {
+		return 0, false, badISOError(text)
+	}
+	// The string has the reference regex's shape. Semantic checks correspond
+	// to where the reference Date.parse yields NaN; upstream 2.4.0 reports
+	// those as D3110 rather than an undefined result.
+	if hasMonth && (month < 1 || month > 12) {
+		return 0, false, badISOError(text)
+	}
+	if hasDay {
+		if !hasMonth {
+			return 0, false, badISOError(text)
+		}
+		if day < 1 || day > 31 {
+			return 0, false, badISOError(text)
+		}
+	}
+	if hasTime {
+		if hour > 24 || (hour == 24 && (minute != 0 || second != 0 || millis != 0 || fracNonZero)) {
+			return 0, false, badISOError(text)
+		}
+	} else {
+		if hasFraction && (hasMonth || hasDay) {
+			return 0, false, badISOError(text)
+		}
+	}
+	if hasOffset {
+		if !hasTime {
+			return 0, false, badISOError(text)
+		}
+		if offsetHour > 23 {
+			return 0, false, badISOError(text)
+		}
+	}
+	ms, ok := utcMillisMode(year, month-1, day, hour, minute, second, millis, false)
+	if !ok {
+		return 0, false, badISOError(text)
+	}
+	ms -= offsetMin * 60000
+	return ms, true, nil
+}

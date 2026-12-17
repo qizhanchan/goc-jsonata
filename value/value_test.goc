@@ -1,0 +1,792 @@
+package value
+
+import (
+	"errors"
+	"math"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func decodeOK(t *testing.T, s *Store, input string) Val {
+	t.Helper()
+	v, err := Decode(s, []const byte(input))
+	if err != nil {
+		t.Fatalf("Decode(%q): %v", input, err)
+	}
+	return v
+}
+
+func encodedString(t *testing.T, s *const Store, v Val) string {
+	t.Helper()
+	return encoded(t, s, v)
+}
+
+func encodeIndented(t *testing.T, s *const Store, v Val) string {
+	t.Helper()
+	var out Vec[byte]
+	EncodeIndent(s, v, &out)
+	return string(out[:])
+}
+
+func putStr(t *testing.T, s *Store, text string) Str {
+	t.Helper()
+	r, err := s.PutBytes([]const byte(text))
+	if err != nil {
+		t.Fatalf("PutBytes(%q): %v", text, err)
+	}
+	return r
+}
+
+func TestDecodeEncodeRoundTrip(t *testing.T) {
+	s := NewStore(0)
+	input := ` { "a": [1, -0, 1.0, 1e3, 1e21, 1e-7, 123e-20, 5e-324, 1.7976931348623157e308,
+		9007199254740993, 9223372036854775808, 589084071224307838838,
+		12345678901234567.89, 19.90],
+		"b": {"c": null, "d": true, "e": false},
+		"s": "hi\n\"\\/\u0001" } `
+	v := decodeOK(t, &s, input)
+	want := `{"a":[1,0,1,1000,1e+21,1e-7,1.23e-18,5e-324,1.7976931348623157e+308,9007199254740993,9223372036854775808,589084071224307838838,12345678901234567.89,19.9],"b":{"c":null,"d":true,"e":false},"s":"hi\n\"\\/\u0001"}`
+	if got := encodedString(t, &s, v); got != want {
+		t.Errorf("round trip:\n got %s\nwant %s", got, want)
+	}
+}
+
+func TestDecodeRejectsInvalidJSON(t *testing.T) {
+	bad := []const string{
+		"", " ", "\n\t",
+		"{", "[", "]", "}", "{\"a\":1", "[1,2",
+		"{\"a\":1,}", "[1,]", "[,1]", "{\"a\":1,,\"b\":2}",
+		"01", "-01", "00", "1.", ".5", "1e", "1e+", "1e-",
+		"+1", "1 2", "{\"a\":1} x", "{\"a\":1}{}",
+		"\"abc", "\"a\x01b\"", "\"\x00\"",
+		"\"\\x\"", "\"\\a\"", "\"\\u12\"", "\"\\uZZZZ\"", "\"\\u12G4\"",
+		"tru", "fals", "nul", "truex", "NaN", "Infinity", "undefined",
+		"{1:2}", "{\"a\" 1}", "{\"a\":}", "{\"a\":1 \"b\":2}",
+		"'a'", "\"a\" \"b\"", "[1 2]",
+	}
+	for _, in := range bad {
+		s := NewStore(0)
+		v, err := Decode(&s, []const byte(in))
+		if err == nil {
+			t.Errorf("Decode(%q) = %s; want error", in, valKind(v))
+			continue
+		}
+		e := errors.As[Error](err)
+		if e == nil || e.Code != CodeJSON || e.Offset < 0 {
+			t.Errorf("Decode(%q): error %v, want JSON Error with offset", in, err)
+		}
+	}
+}
+
+func TestDecodeErrorOffsets(t *testing.T) {
+	cases := []const struct {
+		in     string
+		offset int
+	}{
+		{`{"a":1} x`, 8},
+		{`[1,]`, 3},
+		{`{"a":1,}`, 7},
+		{`01`, 1},
+		{`1.`, 2},
+		{`"a` + "\x01" + `b"`, 2},
+		{`"\x"`, 1},
+	}
+	for _, tc := range cases {
+		s := NewStore(0)
+		_, err := Decode(&s, []const byte(tc.in))
+		if err == nil {
+			t.Errorf("Decode(%q): no error", tc.in)
+			continue
+		}
+		e := errors.As[Error](err)
+		if e == nil || e.Offset != tc.offset {
+			t.Errorf("Decode(%q): offset %v, want %d (%v)", tc.in, e, tc.offset, err)
+		}
+	}
+}
+
+func TestDecodeSurrogatesAndUTF8(t *testing.T) {
+	cases := []const struct {
+		in    string
+		bytes []const byte
+		out   string
+	}{
+		{`"\ud83d\ude00"`, []const byte{0xF0, 0x9F, 0x98, 0x80}, `"😀"`},
+		{`"\uD83D\uDE00"`, []const byte{0xF0, 0x9F, 0x98, 0x80}, `"😀"`},
+		{`"\ud800"`, []const byte{0xED, 0xA0, 0x80}, `"\ud800"`},
+		{`"\udfff"`, []const byte{0xED, 0xBF, 0xBF}, `"\udfff"`},
+		{`"\ud83dx"`, []const byte{0xED, 0xA0, 0xBD, 'x'}, `"\ud83dx"`},
+		{`"\ude42\ud83d"`, []const byte{0xED, 0xB9, 0x82, 0xED, 0xA0, 0xBD}, `"\ude42\ud83d"`},
+		{`"\ud800\udc00"`, []const byte{0xF0, 0x90, 0x80, 0x80}, "\"" + string([]const byte{0xF0, 0x90, 0x80, 0x80}) + "\""},
+		{`"\ud800\u0041"`, []const byte{0xED, 0xA0, 0x80, 'A'}, `"\ud800A"`},
+	}
+	for _, tc := range cases {
+		s := NewStore(0)
+		v := decodeOK(t, &s, tc.in)
+		var r Str
+		switch x := v.(type) {
+		case Str:
+			r = x
+		default:
+			t.Fatalf("%s: not a string", tc.in)
+		}
+		b := s.Bytes(r)
+		if !bytesEqual(b, tc.bytes) {
+			t.Errorf("%s: bytes %v, want %v", tc.in, b, tc.bytes)
+		}
+		if got := encodedString(t, &s, v); got != tc.out {
+			t.Errorf("%s: encoded %s, want %s", tc.in, got, tc.out)
+		}
+	}
+
+	// Invalid UTF-8 input becomes U+FFFD.
+	s := NewStore(0)
+	in := Vec[byte]{'"', 0xFF, 'b', '"'}
+	v, err := Decode(&s, in[:])
+	if err != nil {
+		t.Fatalf("invalid UTF-8 string rejected: %v", err)
+	}
+	wantBytes := []const byte{0xEF, 0xBF, 0xBD, 'b'}
+	var r Str
+	switch x := v.(type) {
+	case Str:
+		r = x
+	default:
+		t.Fatalf("not a string")
+	}
+	if !bytesEqual(s.Bytes(r), wantBytes) {
+		t.Errorf("invalid UTF-8 bytes = %v, want %v", s.Bytes(r), wantBytes)
+	}
+	if got := encodedString(t, &s, v); got != "\""+string(wantBytes)+"\"" {
+		t.Errorf("invalid UTF-8 encoded = %q", got)
+	}
+}
+
+func TestObjectsDuplicateKeysAndLookup(t *testing.T) {
+	s := NewStore(0)
+	v := decodeOK(t, &s, `{"a":1,"b":2,"a":3}`)
+	if s.ObjLen(v) != 2 {
+		t.Fatalf("len = %d", s.ObjLen(v))
+	}
+	if got := encodedString(t, &s, v); got != `{"a":3,"b":2}` {
+		t.Fatalf("encoded = %s", got)
+	}
+	k0 := putStr(t, &s, "a")
+	if !bytesEqual(s.Bytes(s.ObjKey(v, 0)), []const byte("a")) {
+		t.Errorf("key 0 wrong")
+	}
+	if !bytesEqual(s.Bytes(s.ObjKey(v, 1)), []const byte("b")) {
+		t.Errorf("key 1 wrong")
+	}
+	if got := s.ObjVal(v, 0); valKind(got) != "int" || encodedString(t, &s, got) != "3" {
+		t.Errorf("val 0 = %s", valKind(got))
+	}
+	got, ok := s.ObjGet(v, []const byte("a"))
+	if !ok || valKind(got) != "int" || encodedString(t, &s, got) != "3" {
+		t.Errorf("ObjGet a = %s %v", valKind(got), ok)
+	}
+	got, ok = s.ObjGetStr(v, k0)
+	if !ok || encodedString(t, &s, got) != "3" {
+		t.Errorf("ObjGetStr a = %s %v", valKind(got), ok)
+	}
+	if _, ok := s.ObjGet(v, []const byte("z")); ok {
+		t.Errorf("ObjGet z found")
+	}
+	if _, ok := s.ObjGet(v, []const byte("a ")); ok {
+		t.Errorf("ObjGet longer key found")
+	}
+
+	// Builder deduplication and many-key lookup.
+	b := s.NewObj()
+	for i := 0; i < 12; i++ {
+		k := "k" + string(rune('a'+i))
+		if err := b.Add(&s, []const byte(k), Val.Int(int64(i))); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+	}
+	if err := b.Add(&s, []const byte("ka"), Val.Int(99)); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if err := b.AddString(&s, "kb", Val.Int(98)); err != nil {
+		t.Fatalf("AddString: %v", err)
+	}
+	if b.Len() != 12 {
+		t.Errorf("builder len = %d", b.Len())
+	}
+	ov, err := s.PutObj(&b)
+	if err != nil {
+		t.Fatalf("PutObj: %v", err)
+	}
+	if s.ObjLen(ov) != 12 {
+		t.Errorf("obj len = %d", s.ObjLen(ov))
+	}
+	for i := 0; i < 12; i++ {
+		k := "k" + string(rune('a'+i))
+		x, ok := s.ObjGet(ov, []const byte(k))
+		if !ok {
+			t.Errorf("missing key %s", k)
+			continue
+		}
+		want := int64(i)
+		if i == 0 {
+			want = 99
+		} else if i == 1 {
+			want = 98
+		}
+		if x != Val.Int(want) {
+			t.Errorf("key %s = %v, want %d", k, x, want)
+		}
+	}
+	if !bytesEqual(s.Bytes(s.ObjKey(ov, 0)), []const byte("ka")) {
+		t.Errorf("duplicate key moved position")
+	}
+}
+
+func TestStoreMemoryLimit(t *testing.T) {
+	s := NewStore(4)
+	if _, err := s.PutBytes([]const byte("abcd")); err != nil {
+		t.Fatalf("within limit: %v", err)
+	}
+	if s.UsedBytes() != 4 {
+		t.Errorf("used = %d", s.UsedBytes())
+	}
+	_, err := s.PutBytes([]const byte("e"))
+	e := errors.As[Error](err)
+	if e == nil || e.Code != CodeLimit || e.Code != "U1002" {
+		t.Fatalf("over limit error = %v", err)
+	}
+
+	s2 := NewStore(47)
+	v, err := s2.PutArr([]const Val{Val.Int(1), Val.Int(2)}, FlagSequence)
+	if err == nil {
+		t.Errorf("array over limit accepted: %s", valKind(v))
+	}
+	e = errors.As[Error](err)
+	if e == nil || e.Code != CodeLimit {
+		t.Errorf("array limit error = %v", err)
+	}
+
+	// One entry "ab": Add charges 2 key bytes; PutObj charges 32 + 20.
+	s3 := NewStore(54)
+	b := s3.NewObj()
+	if err := b.Add(&s3, []const byte("ab"), Val.Int(1)); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if _, err := s3.PutObj(&b); err != nil {
+		t.Errorf("object at exact limit: %v", err)
+	}
+	s4 := NewStore(53)
+	b2 := s4.NewObj()
+	if err := b2.Add(&s4, []const byte("ab"), Val.Int(1)); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	_, err = s4.PutObj(&b2)
+	e = errors.As[Error](err)
+	if e == nil || e.Code != CodeLimit {
+		t.Errorf("object over limit error = %v", err)
+	}
+
+	// 17 one-byte keys: 17 key bytes + 17*32 entries + 20 record +
+	// 64 index slots * 4 bytes = 837 bytes.
+	limit := 837
+	s6 := NewStore(limit)
+	b6 := s6.NewObj()
+	for i := 0; i < 17; i++ {
+		key := []const byte{byte('a' + i)}
+		if err := b6.Add(&s6, key, Val.Int(int64(i))); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	if _, err := s6.PutObj(&b6); err != nil {
+		t.Errorf("17-key object at exact limit: %v", err)
+	}
+	if s6.UsedBytes() != int64(limit) {
+		t.Errorf("17-key used = %d, want %d", s6.UsedBytes(), limit)
+	}
+
+	s5 := NewStore(3)
+	_, err = Decode(&s5, []const byte(`"hello"`))
+	e = errors.As[Error](err)
+	if e == nil || e.Code != CodeLimit {
+		t.Errorf("decode limit error = %v", err)
+	}
+
+	def := NewStore(0)
+	if def.Limit() != int64(DefaultLimit) {
+		t.Errorf("default limit = %d", def.Limit())
+	}
+	clamped := NewStore(1 << 40)
+	if clamped.Limit() != int64(MaxLimit) {
+		t.Errorf("clamped limit = %d", clamped.Limit())
+	}
+}
+
+func TestDecodeNestingLimit(t *testing.T) {
+	s := NewStore(0)
+	ok1000 := strings.Repeat("[", 1000) + "1" + strings.Repeat("]", 1000)
+	v, err := Decode(&s, []const byte(ok1000))
+	if err != nil {
+		t.Fatalf("depth 1000 rejected: %v", err)
+	}
+	if valKind(v) != "arr" {
+		t.Fatalf("depth 1000 kind %s", valKind(v))
+	}
+
+	for _, n := range []int{1001, 5000} {
+		s2 := NewStore(0)
+		deep := strings.Repeat("[", n) + "1" + strings.Repeat("]", n)
+		_, err := Decode(&s2, []const byte(deep))
+		if err == nil {
+			t.Errorf("depth %d accepted", n)
+		} else if e := errors.As[Error](err); e == nil || e.Code != CodeDepth {
+			t.Errorf("depth %d error type: %v", n, err)
+		}
+	}
+	{
+		emptyDeep := strings.Repeat("[", 1001) + strings.Repeat("]", 1001)
+		s2 := NewStore(0)
+		_, err := Decode(&s2, []const byte(emptyDeep))
+		if err == nil {
+			t.Errorf("empty depth 1001 accepted")
+		} else if e := errors.As[Error](err); e == nil || e.Code != CodeDepth {
+			t.Errorf("empty depth 1001 error type: %v", err)
+		}
+	}
+	{
+		okDeep := strings.Repeat("[", 1000) + strings.Repeat("]", 1000)
+		s2 := NewStore(0)
+		v2, err := Decode(&s2, []const byte(okDeep))
+		if err != nil {
+			t.Errorf("empty depth 1000 rejected: %v", err)
+		} else if got := encodedString(t, &s2, v2); len(got) != 2000 {
+			t.Errorf("empty depth 1000 encode len %d", len(got))
+		}
+	}
+
+	s3 := NewStore(0)
+	obj1000 := strings.Repeat(`{"a":`, 1000) + "1" + strings.Repeat("}", 1000)
+	if _, err := Decode(&s3, []const byte(obj1000)); err != nil {
+		t.Fatalf("object depth 1000 rejected: %v", err)
+	}
+	s4 := NewStore(0)
+	obj1001 := strings.Repeat(`{"a":`, 1001) + "1" + strings.Repeat("}", 1001)
+	if _, err := Decode(&s4, []const byte(obj1001)); err == nil {
+		t.Errorf("object depth 1001 accepted")
+	} else if e := errors.As[Error](err); e == nil || e.Code != CodeDepth {
+		t.Errorf("object depth 1001 error type: %v", err)
+	}
+}
+
+func TestValueDepthLimit(t *testing.T) {
+	s := NewStore(0)
+	v := Val.Int(1)
+	for i := 0; i < 1000; i++ {
+		nv, err := s.PutArr([]const Val{v}, 0)
+		if err != nil {
+			t.Fatalf("depth %d: %v", i+1, err)
+		}
+		if s.Depth(nv) != uint32(i+1) {
+			t.Fatalf("depth = %d, want %d", s.Depth(nv), i+1)
+		}
+		v = nv
+	}
+	if got := encodedString(t, &s, v); len(got) != 2001 {
+		t.Errorf("encoding depth 1000 length = %d, want 2001", len(got))
+	}
+	_, err := s.PutArr([]const Val{v}, 0)
+	if err == nil {
+		t.Fatalf("depth 1001 array accepted")
+	}
+	if e := errors.As[Error](err); e == nil || e.Code != CodeDepth || e.Code != "U1003" {
+		t.Errorf("depth error = %v", err)
+	}
+
+	// Same for objects.
+	s2 := NewStore(0)
+	ov := Val.Int(1)
+	for i := 0; i < 1000; i++ {
+		b := s2.NewObj()
+		if err := b.Add(&s2, []const byte("a"), ov); err != nil {
+			t.Fatalf("Add: %v", err)
+		}
+		nv, err := s2.PutObj(&b)
+		if err != nil {
+			t.Fatalf("obj depth %d: %v", i+1, err)
+		}
+		ov = nv
+	}
+	b2 := s2.NewObj()
+	if err := b2.Add(&s2, []const byte("a"), ov); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	_, err = s2.PutObj(&b2)
+	if err == nil {
+		t.Fatalf("depth 1001 object accepted")
+	}
+	if e := errors.As[Error](err); e == nil || e.Code != CodeDepth {
+		t.Errorf("object depth error = %v", err)
+	}
+}
+
+func TestEncodeStringEscapes(t *testing.T) {
+	s := NewStore(0)
+	r := putStr(t, &s, "\"\\/\b\t\n\f\r")
+	v := Val.Str(r)
+	want := `"\"\\/\b\t\n\f\r"`
+	if got := encodedString(t, &s, v); got != want {
+		t.Errorf("escape output = %q, want %q", got, want)
+	}
+
+	s2 := NewStore(0)
+	ctrl := make(Vec[byte], 0, 4)
+	ctrl = append(ctrl, 0x00, 0x01, 0x0B, 0x1F)
+	r2, err := s2.PutBytes(ctrl[:])
+	if err != nil {
+		t.Fatalf("PutBytes: %v", err)
+	}
+	if got := encodedString(t, &s2, Val.Str(r2)); got != `"\u0000\u0001\u000b\u001f"` {
+		t.Errorf("controls = %s", got)
+	}
+
+	// U+2028 is not escaped, nor are valid non-ASCII characters.
+	s3 := NewStore(0)
+	u2028 := []const byte{0xE2, 0x80, 0xA8}
+	r3, _ := s3.PutBytes(u2028)
+	if got := encodedString(t, &s3, Val.Str(r3)); got != "\""+string(u2028)+"\"" {
+		t.Errorf("u2028 encoded = %q", got)
+	}
+
+	s4 := NewStore(0)
+	emoji := []const byte{0xF0, 0x9F, 0x98, 0x80}
+	r4, _ := s4.PutBytes(emoji)
+	if got := encodedString(t, &s4, Val.Str(r4)); got != "\""+string(emoji)+"\"" {
+		t.Errorf("emoji encoded = %q", got)
+	}
+
+	s5 := NewStore(0)
+	r5, _ := s5.PutBytes([]const byte{0xED, 0xA0, 0x80})
+	if got := encodedString(t, &s5, Val.Str(r5)); got != `"\ud800"` {
+		t.Errorf("lone surrogate encoded = %q", got)
+	}
+}
+
+func TestEncodeUndefFuncAndIndent(t *testing.T) {
+	s := NewStore(0)
+	if got := encodedString(t, &s, Val.Undef); got != "" {
+		t.Errorf("top Undef = %q", got)
+	}
+	if got := encodedString(t, &s, Val.Func(4)); got != "" {
+		t.Errorf("top Func = %q", got)
+	}
+	if got := encodeIndented(t, &s, Val.Undef); got != "" {
+		t.Errorf("top Undef indent = %q", got)
+	}
+
+	arr, err := s.PutArr([]const Val{Val.Int(1), Val.Undef, Val.Func(2)}, 0)
+	if err != nil {
+		t.Fatalf("PutArr: %v", err)
+	}
+	if got := encodedString(t, &s, arr); got != `[1,null,null]` {
+		t.Errorf("array with undef/func = %s", got)
+	}
+
+	b := s.NewObj()
+	b.Add(&s, []const byte("a"), Val.Int(1))
+	b.Add(&s, []const byte("b"), Val.Undef)
+	b.Add(&s, []const byte("c"), Val.Func(3))
+	b.Add(&s, []const byte("d"), Val.Int(2))
+	obj, err := s.PutObj(&b)
+	if err != nil {
+		t.Fatalf("PutObj: %v", err)
+	}
+	if got := encodedString(t, &s, obj); got != `{"a":1,"d":2}` {
+		t.Errorf("object skipping undef/func = %s", got)
+	}
+	wantIndent := "{\n  \"a\": 1,\n  \"d\": 2\n}"
+	if got := encodeIndented(t, &s, obj); got != wantIndent {
+		t.Errorf("indent skipping:\n%s\nwant\n%s", got, wantIndent)
+	}
+
+	emptyB := s.NewObj()
+	emptyB.Add(&s, []const byte("x"), Val.Undef)
+	emptyObj, err := s.PutObj(&emptyB)
+	if err != nil {
+		t.Fatalf("PutObj: %v", err)
+	}
+	if got := encodedString(t, &s, emptyObj); got != `{}` {
+		t.Errorf("empty after skip = %s", got)
+	}
+	if got := encodeIndented(t, &s, emptyObj); got != `{}` {
+		t.Errorf("empty after skip indent = %s", got)
+	}
+
+	emptyArr, _ := s.PutArr([]const Val{}, 0)
+	if got := encodeIndented(t, &s, emptyArr); got != `[]` {
+		t.Errorf("empty array indent = %s", got)
+	}
+
+	s2 := NewStore(0)
+	doc := decodeOK(t, &s2, `{"a":[],"b":{},"c":[1,{"d":"x","e":[true,null]}],"f":2}`)
+	want := "{\n  \"a\": [],\n  \"b\": {},\n  \"c\": [\n    1,\n    {\n      \"d\": \"x\",\n      \"e\": [\n        true,\n        null\n      ]\n    }\n  ],\n  \"f\": 2\n}"
+	if got := encodeIndented(t, &s2, doc); got != want {
+		t.Errorf("indent:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestNumbersEncodeAsNullInsideContainers(t *testing.T) {
+	s := NewStore(0)
+	a, _ := s.PutArr([]const Val{Val.Num(math.NaN()), Val.Num(math.Inf(1)), Val.Int(1)}, 0)
+	got := encodedString(t, &s, a)
+	if got != `[null,null,1]` {
+		t.Errorf("nonfinite array = %s", got)
+	}
+}
+
+func TestStrCompareAndEquality(t *testing.T) {
+	s := NewStore(0)
+	check := func(a, b string, want int) {
+		t.Helper()
+		ra := putStr(t, &s, a)
+		rb := putStr(t, &s, b)
+		if got := s.StrCompare(ra, rb); got != want {
+			t.Errorf("StrCompare(%q, %q) = %d, want %d", a, b, got, want)
+		}
+		if got := s.StrCompare(rb, ra); got != -want {
+			t.Errorf("StrCompare reverse = %d, want %d", got, -want)
+		}
+		if got := s.StrEqual(ra, rb); got != (want == 0) {
+			t.Errorf("StrEqual(%q, %q) = %v", a, b, got)
+		}
+	}
+	check("a", "b", -1)
+	check("ab", "abc", -1)
+	check("abc", "abc", 0)
+	check("é", "z", 1)
+
+	r1 := putStr(t, &s, "same")
+	_ = putStr(t, &s, "intermediate")
+	r2 := putStr(t, &s, "same")
+	if !s.StrEqual(r1, r2) || s.StrCompare(r1, r2) != 0 {
+		t.Errorf("same content at different offsets not equal")
+	}
+	if !bytesEqual(s.Bytes(r1), s.Bytes(r2)) {
+		t.Errorf("Bytes differ")
+	}
+
+	u10000, _ := s.PutBytes([]const byte{0xF0, 0x90, 0x80, 0x80}) // U+10000
+	ue000, _ := s.PutBytes([]const byte{0xEE, 0x80, 0x80})       // U+E000
+	uffff, _ := s.PutBytes([]const byte{0xEF, 0xBF, 0xBF})       // U+FFFF
+	ud800, _ := s.PutBytes([]const byte{0xED, 0xA0, 0x80})       // lone U+D800
+	u1f600, _ := s.PutBytes([]const byte{0xF0, 0x9F, 0x98, 0x80})
+	if got := s.StrCompare(u10000, ue000); got != -1 {
+		t.Errorf("U+10000 vs U+E000 = %d, want -1 (UTF-16 order)", got)
+	}
+	if got := s.StrCompare(u10000, uffff); got != -1 {
+		t.Errorf("U+10000 vs U+FFFF = %d, want -1", got)
+	}
+	if got := s.StrCompare(ud800, u10000); got != -1 {
+		t.Errorf("U+D800 vs U+10000 = %d, want -1", got)
+	}
+	if got := s.StrCompare(ud800, ue000); got != -1 {
+		t.Errorf("U+D800 vs U+E000 = %d, want -1", got)
+	}
+	if got := s.StrCompare(u1f600, ue000); got != -1 {
+		t.Errorf("U+1F600 vs U+E000 = %d, want -1", got)
+	}
+}
+
+func TestDeepEqual(t *testing.T) {
+	s := NewStore(0)
+	a := decodeOK(t, &s, `{"a":1,"b":[2,3],"c":{"x":"y"}}`)
+	b := decodeOK(t, &s, `{"c":{"x":"y"},"b":[2,3],"a":1}`)
+	if !Equal(&s, a, b) {
+		t.Errorf("objects with different key order not equal")
+	}
+	c := decodeOK(t, &s, `{"a":1,"b":[3,2],"c":{"x":"y"}}`)
+	if Equal(&s, a, c) {
+		t.Errorf("arrays with different order equal")
+	}
+	d := decodeOK(t, &s, `{"a":1,"b":[2,3]}`)
+	if Equal(&s, a, d) {
+		t.Errorf("objects with different key counts equal")
+	}
+
+	if !Equal(&s, Val.Int(1), Val.Num(1.0)) {
+		t.Errorf("Int(1) != Num(1)")
+	}
+	if Equal(&s, Val.Int(1), Val.Num(1.5)) {
+		t.Errorf("Int(1) == Num(1.5)")
+	}
+	b1 := makeBig(t, &s, "1")
+	if !Equal(&s, Val.Int(1), b1) {
+		t.Errorf("Int(1) != Big(1)")
+	}
+	b10 := makeBig(t, &s, "1.0")
+	if !Equal(&s, Val.Int(1), b10) {
+		t.Errorf("Int(1) != Big(1.0)")
+	}
+	b15 := makeBig(t, &s, "1.5")
+	if !Equal(&s, Val.Num(1.5), b15) {
+		t.Errorf("Num(1.5) != Big(1.5)")
+	}
+	b01 := makeBig(t, &s, "0.1")
+	if Equal(&s, Val.Num(0.1), b01) {
+		t.Errorf("Num(0.1) == Big(0.1) (must compare decimal exactly)")
+	}
+	if Equal(&s, Val.Num(math.NaN()), Val.Num(math.NaN())) {
+		t.Errorf("NaN equal to NaN")
+	}
+
+	s1 := putStr(t, &s, "abc")
+	_ = putStr(t, &s, "padding")
+	s2 := putStr(t, &s, "abc")
+	s3 := putStr(t, &s, "abd")
+	if !Equal(&s, Val.Str(s1), Val.Str(s2)) || Equal(&s, Val.Str(s1), Val.Str(s3)) {
+		t.Errorf("string equality wrong")
+	}
+	if Equal(&s, Val.Null, Val.Undef) || !Equal(&s, Val.Undef, Val.Undef) {
+		t.Errorf("undef/null equality wrong")
+	}
+	if !Equal(&s, Val.Bool(true), Val.Bool(true)) || Equal(&s, Val.Bool(true), Val.Bool(false)) {
+		t.Errorf("bool equality wrong")
+	}
+	if !Equal(&s, Val.Func(1), Val.Func(1)) || Equal(&s, Val.Func(1), Val.Func(2)) {
+		t.Errorf("func equality wrong")
+	}
+}
+
+func TestLargeObject200k(t *testing.T) {
+	var data Vec[byte]
+	data = append(data, '{')
+	const n = 200000
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			data = append(data, ',')
+		}
+		data = append(data, '"', 'k')
+		data = strconv.AppendInt(data, int64(i), 10)
+		data = append(data, '"', ':')
+		data = strconv.AppendInt(data, int64(i), 10)
+	}
+	// Duplicate key k0 at the end: keeps position, takes the last value.
+	data = append(data, `,"k0":-1}`...)
+	s := NewStore(0)
+	v, err := Decode(&s, data[:])
+	if err != nil {
+		t.Fatalf("Decode 200k object: %v", err)
+	}
+	if s.ObjLen(v) != n {
+		t.Fatalf("len = %d, want %d", s.ObjLen(v), n)
+	}
+	first := s.ObjEntryAt(0, 0)
+	if !bytesEqual(s.Bytes(first.Key), []const byte("k0")) || first.Val != Val.Int(-1) {
+		t.Errorf("first entry wrong")
+	}
+	second := s.ObjEntryAt(0, 1)
+	if !bytesEqual(s.Bytes(second.Key), []const byte("k1")) || second.Val != Val.Int(1) {
+		t.Errorf("second entry wrong")
+	}
+	last := s.ObjEntryAt(0, n-1)
+	if !bytesEqual(s.Bytes(last.Key), []const byte("k199999")) || last.Val != Val.Int(199999) {
+		t.Errorf("last entry wrong")
+	}
+	for _, idx := range []int{0, 1, 15, 16, 17, 42, 1000, 100000, 199999} {
+		key := "k" + strconv.Itoa(idx)
+		got, ok := s.ObjGet(v, []const byte(key))
+		if !ok {
+			t.Errorf("missing key %s", key)
+			continue
+		}
+		want := int64(idx)
+		if idx == 0 {
+			want = -1
+		}
+		if got != Val.Int(want) {
+			t.Errorf("value %s = %v, want %d", key, got, want)
+		}
+		ks := putStr(t, &s, key)
+		got2, ok2 := s.ObjGetStr(v, ks)
+		if !ok2 || got2 != got {
+			t.Errorf("ObjGetStr %s failed", key)
+		}
+	}
+	if _, ok := s.ObjGet(v, []const byte("k200000")); ok {
+		t.Errorf("found missing key")
+	}
+}
+
+func TestBuilderLargeIndexDedup(t *testing.T) {
+	s := NewStore(0)
+	b := s.NewObj()
+	for i := 0; i < 1000; i++ {
+		key := "key" + strconv.Itoa(i)
+		if err := b.Add(&s, []const byte(key), Val.Int(int64(i))); err != nil {
+			t.Fatalf("Add %d: %v", i, err)
+		}
+	}
+	// Duplicates across the index: existing positions, last values.
+	for i := 0; i < 1000; i += 37 {
+		key := "key" + strconv.Itoa(i)
+		if err := b.Add(&s, []const byte(key), Val.Int(int64(i+10000))); err != nil {
+			t.Fatalf("dup Add %d: %v", i, err)
+		}
+	}
+	if b.Len() != 1000 {
+		t.Fatalf("builder len = %d", b.Len())
+	}
+	v, err := s.PutObj(&b)
+	if err != nil {
+		t.Fatalf("PutObj: %v", err)
+	}
+	if s.ObjLen(v) != 1000 {
+		t.Fatalf("obj len = %d", s.ObjLen(v))
+	}
+	for i := 0; i < 1000; i++ {
+		key := "key" + strconv.Itoa(i)
+		want := int64(i)
+		if i%37 == 0 {
+			want += 10000
+		}
+		got, ok := s.ObjGet(v, []const byte(key))
+		if !ok || got != Val.Int(want) {
+			t.Errorf("key %s = %v %v, want %d", key, got, ok, want)
+		}
+		if i > 0 && i%37 == 0 {
+			// first position preserved
+			e := s.ObjEntryAt(0, i)
+			if !bytesEqual(s.Bytes(e.Key), []const byte(key)) {
+				t.Errorf("entry position moved for %s", key)
+			}
+		}
+	}
+}
+
+func TestArrayStoreAndFlags(t *testing.T) {
+	s := NewStore(0)
+	v, err := s.PutArr([]const Val{Val.Int(10), Val.Int(20)}, FlagSequence|FlagKeepSingleton)
+	if err != nil {
+		t.Fatalf("PutArr: %v", err)
+	}
+	if s.ArrLen(v) != 2 || s.ArrLenAt(0) != 2 {
+		t.Errorf("ArrLen = %d", s.ArrLen(v))
+	}
+	if s.ArrGet(v, 0) != Val.Int(10) || s.ArrGet(v, 1) != Val.Int(20) {
+		t.Errorf("ArrGet wrong")
+	}
+	if valKind(s.ArrGet(v, 2)) != "undef" {
+		t.Errorf("out of range not Undef")
+	}
+	if s.ArrFlags(v) != FlagSequence|FlagKeepSingleton {
+		t.Errorf("flags = %d", s.ArrFlags(v))
+	}
+	if !s.SetArrFlags(v, FlagCons) || s.ArrFlags(v) != FlagCons {
+		t.Errorf("SetArrFlags failed")
+	}
+	if !s.AddArrFlags(v, FlagTupleStream) || s.ArrFlags(v) != FlagCons|FlagTupleStream {
+		t.Errorf("AddArrFlags failed")
+	}
+	if s.ArrLen(Val.Int(1)) != 0 {
+		t.Errorf("ArrLen non-array")
+	}
+}

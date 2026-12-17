@@ -1,0 +1,713 @@
+package eval
+
+import (
+	"math"
+	"math/big"
+	"mem"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Decimal profile: exact decimal $sum following decimal.js input parsing.
+// Results are normalised through value.ParseNumber and are not rounded to
+// decimal.js's default 20 significant digits. Arithmetic uses the session's
+// reusable digit buffers so steady-state sums allocate nothing.
+
+type decMeta struct {
+	neg  bool
+	zero bool
+	nan  bool
+	inf  int8 // +1 or -1 when non-zero
+	exp  int64
+}
+
+func isDecDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+// normalizeDec trims leading and trailing zeros in place, adjusting exp for
+// trailing zeros. Returns true when the value is zero.
+func normalizeDec(buf *Vec[byte], exp int64) (bool, int64) {
+	b := (*buf)[:]
+	i := 0
+	for i < len(b) && b[i] == '0' {
+		i++
+	}
+	if i == len(b) {
+		buf.Truncate(0)
+		return true, 0
+	}
+	j := len(b)
+	for j > i && b[j-1] == '0' {
+		j--
+		exp++
+	}
+	if i > 0 {
+		n := j - i
+		for k := 0; k < n; k++ {
+			b[k] = b[i+k]
+		}
+		buf.Truncate(n)
+	} else {
+		buf.Truncate(j)
+	}
+	return false, exp
+}
+
+// parseDecimalInto parses a decimal.js string (including optional sign) into
+// canonical digits in dst and metadata.
+func parseDecimalInto(raw []const byte, dst *Vec[byte], strip *Vec[byte]) (decMeta, bool) {
+	var m decMeta
+	if len(raw) == 0 {
+		return m, false
+	}
+	signAt := 0
+	if raw[0] == '-' {
+		m.neg = true
+		signAt = 1
+	} else if raw[0] == '+' {
+		signAt = 1
+	}
+	if signAt >= len(raw) {
+		return m, false
+	}
+	body := raw[signAt:]
+	strip.Truncate(0)
+	hadUnderscore := false
+	for i := 0; i < len(body); i++ {
+		if body[i] == '_' {
+			hadUnderscore = true
+			if i > 0 && i+1 < len(body) && isDecDigit(body[i-1]) && isDecDigit(body[i+1]) {
+				continue
+			}
+		}
+		*strip = append(*strip, body[i])
+	}
+	s := (*strip)[:]
+	if !hadUnderscore {
+		if len(s) == 8 && s[0] == 'I' && s[1] == 'n' && s[2] == 'f' && s[3] == 'i' && s[4] == 'n' && s[5] == 'i' && s[6] == 't' && s[7] == 'y' {
+			if m.neg {
+				m.inf = -1
+			} else {
+				m.inf = 1
+			}
+			return m, true
+		}
+		if len(s) == 3 && s[0] == 'N' && s[1] == 'a' && s[2] == 'N' {
+			m.nan = true
+			return m, true
+		}
+	}
+	n := len(s)
+	if n > 0 {
+		i := 0
+		hasInt := false
+		for i < n && isDecDigit(s[i]) {
+			hasInt = true
+			i++
+		}
+		hasFrac := false
+		frac := int64(0)
+		if i < n && s[i] == '.' {
+			i++
+			for i < n && isDecDigit(s[i]) {
+				hasFrac = true
+				frac++
+				i++
+			}
+		}
+		if hasInt || hasFrac {
+			exp := int64(0)
+			okExp := true
+			if i < n && (s[i] == 'e' || s[i] == 'E') {
+				i++
+				eneg := false
+				if i < n && (s[i] == '+' || s[i] == '-') {
+					eneg = s[i] == '-'
+					i++
+				}
+				start := i
+				var mag int64 = 0
+				for i < n && isDecDigit(s[i]) {
+					d := int64(s[i] - '0')
+					if mag > 4000000000 {
+						mag = 4000000000
+					} else {
+						mag = mag*10 + d
+					}
+					i++
+				}
+				if i == start {
+					okExp = false
+				} else if eneg {
+					exp = -mag
+				} else {
+					exp = mag
+				}
+			}
+			if okExp && i == n {
+				dst.Truncate(0)
+				for j := 0; j < n; j++ {
+					c := s[j]
+					if c >= '0' && c <= '9' {
+						*dst = append(*dst, c)
+					} else if c == 'e' || c == 'E' {
+						break
+					}
+				}
+				zero, newExp := normalizeDec(dst, exp-frac)
+				m.zero = zero
+				m.exp = newExp
+				return m, true
+			}
+		}
+	}
+	// Other bases: 0x/0b/0o with optional fraction and p exponent.
+	if len(s) < 3 || s[0] != '0' {
+		return m, false
+	}
+	base := 0
+	var kbits int64 = 0
+	switch s[1] {
+	case 'x', 'X':
+		base = 16
+		kbits = 4
+	case 'b', 'B':
+		base = 2
+		kbits = 1
+	case 'o', 'O':
+		base = 8
+		kbits = 3
+	default:
+		return m, false
+	}
+	i := 2
+	var coeff big.Int
+	coeff.SetInt64(0)
+	var b16 big.Int
+	b16.SetInt64(16)
+	fracDigits := int64(0)
+	seenDot := false
+	digitCount := 0
+	for i < n {
+		c := s[i]
+		if c == '.' {
+			if seenDot {
+				return m, false
+			}
+			seenDot = true
+			i++
+			continue
+		}
+		if c == 'p' || c == 'P' {
+			break
+		}
+		var d int64 = -1
+		if c >= '0' && c <= '9' {
+			d = int64(c - '0')
+		} else if c >= 'a' && c <= 'f' {
+			d = int64(c-'a') + 10
+		} else if c >= 'A' && c <= 'F' {
+			d = int64(c-'A') + 10
+		}
+		if d < 0 || d >= int64(base) {
+			return m, false
+		}
+		var dd big.Int
+		dd.SetInt64(d)
+		var prod big.Int
+		if base == 16 {
+			prod.Mul(coeff, b16)
+		} else {
+			var bb big.Int
+			bb.SetInt64(int64(base))
+			prod.Mul(coeff, bb)
+		}
+		var tmp big.Int
+		tmp.Add(prod, dd)
+		coeff.Set(tmp)
+		digitCount++
+		if seenDot {
+			fracDigits++
+		}
+		i++
+	}
+	if digitCount == 0 {
+		return m, false
+	}
+	var p int64 = 0
+	if i < n && (s[i] == 'p' || s[i] == 'P') {
+		i++
+		eneg := false
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			eneg = s[i] == '-'
+			i++
+		}
+		start := i
+		var mag int64 = 0
+		for i < n && isDecDigit(s[i]) {
+			d := int64(s[i] - '0')
+			if mag > 4000000000 {
+				mag = 4000000000
+			} else {
+				mag = mag*10 + d
+			}
+			i++
+		}
+		if i == start || i != n {
+			return m, false
+		}
+		if eneg {
+			p = -mag
+		} else {
+			p = mag
+		}
+	} else if i != n {
+		return m, false
+	}
+	if coeff.Sign() == 0 {
+		m.zero = true
+		dst.Truncate(0)
+		return m, true
+	}
+	exp2 := p - kbits*fracDigits
+	var digits big.Int
+	var exp10 int64 = 0
+	if exp2 >= 0 {
+		if exp2 > 2000000 {
+			return m, false
+		}
+		var two big.Int
+		two.SetInt64(2)
+		var pw big.Int
+		pw.SetInt64(exp2)
+		var f big.Int
+		f.Exp(two, pw, nil)
+		var prod big.Int
+		prod.Mul(coeff, f)
+		coeff.Set(prod)
+		digits.Set(coeff)
+	} else {
+		k := -exp2
+		if k > 2000000 {
+			return m, false
+		}
+		var five big.Int
+		five.SetInt64(5)
+		var pw big.Int
+		pw.SetInt64(k)
+		var f big.Int
+		f.Exp(five, pw, nil)
+		var prod big.Int
+		prod.Mul(coeff, f)
+		coeff.Set(prod)
+		digits.Set(coeff)
+		exp10 = -k
+	}
+	txt := digits.String()
+	dst.Truncate(0)
+	*dst = append(*dst, []const byte(txt)...)
+	zero, newExp := normalizeDec(dst, exp10)
+	m.zero = zero
+	m.exp = newExp
+	return m, true
+}
+
+func (it *Interp) decFromVal(v value.Val, dst *Vec[byte], strip *Vec[byte], numBuf *Vec[byte]) (decMeta, bool, error) {
+	var m decMeta
+	switch x := v.(type) {
+	case value.Int:
+		numBuf.Truncate(0)
+		value.AppendNumber(it.store, v, numBuf)
+		m, ok := parseDecimalInto((*numBuf)[:], dst, strip)
+		return m, ok, nil
+	case value.Num:
+		f := float64(x)
+		if f != f {
+			m.nan = true
+			return m, true, nil
+		}
+		if math.IsInf(f, 0) {
+			if f < 0 {
+				m.inf = -1
+			} else {
+				m.inf = 1
+			}
+			return m, true, nil
+		}
+		if f == 0 {
+			m.zero = true
+			return m, true, nil
+		}
+		numBuf.Truncate(0)
+		value.AppendNumber(it.store, v, numBuf)
+		m, ok := parseDecimalInto((*numBuf)[:], dst, strip)
+		return m, ok, nil
+	case value.Big:
+		m, ok := parseDecimalInto(it.store.Bytes(x), dst, strip)
+		return m, ok, nil
+	case value.Str:
+		m, ok := parseDecimalInto(it.store.Bytes(x), dst, strip)
+		return m, ok, nil
+	default:
+		return m, false, nil
+	}
+}
+
+func decCopy(dst *Vec[byte], src *const Vec[byte]) {
+	dst.Truncate(0)
+	*dst = append(*dst, (*src)[:]...)
+}
+
+func decDigitAt(buf *const Vec[byte], exp int64, k int64) int {
+	b := (*buf)[:]
+	idx := int64(len(b)) - 1 - (k - exp)
+	if idx < 0 || idx >= int64(len(b)) {
+		return 0
+	}
+	return int(b[int(idx)] - '0')
+}
+
+func cmpDecMag(a *const Vec[byte], expA int64, b *const Vec[byte], expB int64) int {
+	orderA := int64(len(*a)) + expA
+	orderB := int64(len(*b)) + expB
+	if orderA < orderB {
+		return -1
+	}
+	if orderA > orderB {
+		return 1
+	}
+	hi := orderA - 1
+	lo := expA
+	if expB < lo {
+		lo = expB
+	}
+	if hi-lo > 2000000 {
+		// Only reached for very large aligned ranges; compare digit by digit
+		// anyway in chunks by shared index without iterating zeros.
+	}
+	for k := hi; k >= lo; k-- {
+		da := decDigitAt(a, expA, k)
+		db := decDigitAt(b, expB, k)
+		if da < db {
+			return -1
+		}
+		if da > db {
+			return 1
+		}
+	}
+	return 0
+}
+
+func reverseBytes(buf *Vec[byte]) {
+	b := (*buf)[:]
+	i := 0
+	j := len(b) - 1
+	for i < j {
+		t := b[i]
+		b[i] = b[j]
+		b[j] = t
+		i++
+		j--
+	}
+}
+
+func (it *Interp) decAdd(acc *Vec[byte], am *decMeta, b *const Vec[byte], bm *const decMeta, tmp *Vec[byte]) error {
+	if am.nan || bm.nan {
+		am.neg = false
+		am.zero = false
+		am.nan = true
+		am.inf = 0
+		acc.Truncate(0)
+		return nil
+	}
+	if am.inf != 0 || bm.inf != 0 {
+		if am.inf != 0 && bm.inf != 0 {
+			if am.inf == bm.inf {
+				return nil
+			}
+			am.nan = true
+			am.inf = 0
+			am.zero = false
+			acc.Truncate(0)
+			return nil
+		}
+		if bm.inf != 0 {
+			am.neg = bm.neg
+			am.zero = false
+			am.nan = false
+			am.inf = bm.inf
+			am.exp = 0
+			acc.Truncate(0)
+		}
+		return nil
+	}
+	if bm.zero {
+		return nil
+	}
+	if am.zero {
+		am.neg = bm.neg
+		am.zero = false
+		am.nan = false
+		am.inf = 0
+		am.exp = bm.exp
+		decCopy(acc, b)
+		return nil
+	}
+	if err := it.checkTime(); err != nil {
+		return err
+	}
+	minExp := am.exp
+	shiftA := int64(0)
+	shiftB := int64(0)
+	if bm.exp < minExp {
+		shiftA = am.exp - bm.exp
+		minExp = bm.exp
+	} else {
+		shiftB = bm.exp - am.exp
+	}
+	diff := shiftA
+	if shiftB > diff {
+		diff = shiftB
+	}
+	if diff > 2000000 {
+		return it.memError()
+	}
+	totalA := int64(len(*acc)) + shiftA
+	totalB := int64(len(*b)) + shiftB
+	total := totalA
+	if totalB > total {
+		total = totalB
+	}
+	if err := it.checkBudget(total + int64(len(*acc)) + int64(len(*b)) + 16); err != nil {
+		return err
+	}
+	sameSign := am.neg == bm.neg
+	if sameSign {
+		tmp.Truncate(0)
+		carry := 0
+		for p := int64(0); p < total; p++ {
+			var da int
+			if p >= shiftA {
+				qa := p - shiftA
+				if qa < int64(len(*acc)) {
+					da = int((*acc)[len(*acc)-1-int(qa)] - '0')
+				}
+			}
+			var db int
+			if p >= shiftB {
+				qb := p - shiftB
+				if qb < int64(len(*b)) {
+					db = int((*b)[len(*b)-1-int(qb)] - '0')
+				}
+			}
+			s := da + db + carry
+			*tmp = append(*tmp, byte('0'+s%10))
+			carry = s / 10
+		}
+		for carry > 0 {
+			*tmp = append(*tmp, byte('0'+carry%10))
+			carry /= 10
+		}
+		reverseBytes(tmp)
+		zero, newExp := normalizeDec(tmp, minExp)
+		decCopy(acc, tmp)
+		am.zero = zero
+		am.exp = newExp
+		return nil
+	}
+	// Opposite signs: subtract smaller magnitude from larger.
+	cmp := cmpDecMag(acc, am.exp, b, bm.exp)
+	if cmp == 0 {
+		acc.Truncate(0)
+		am.neg = false
+		am.zero = true
+		am.exp = 0
+		return nil
+	}
+	var bigBuf *const Vec[byte]
+	var bigExp int64
+	var smallBuf *const Vec[byte]
+	var smallExp int64
+	if cmp > 0 {
+		bigBuf = acc
+		bigExp = am.exp
+		smallBuf = b
+		smallExp = bm.exp
+	} else {
+		bigBuf = b
+		bigExp = bm.exp
+		smallBuf = acc
+		smallExp = am.exp
+		am.neg = bm.neg
+	}
+	bigShift := bigExp - minExp
+	smallShift := smallExp - minExp
+	tmin := int64(len(*bigBuf)) + bigShift
+	t2 := int64(len(*smallBuf)) + smallShift
+	if t2 > tmin {
+		tmin = t2
+	}
+	tmp.Truncate(0)
+	borrow := 0
+	for p := int64(0); p < tmin; p++ {
+		var da int
+		if p >= bigShift {
+			qa := p - bigShift
+			if qa < int64(len(*bigBuf)) {
+				da = int((*bigBuf)[len(*bigBuf)-1-int(qa)] - '0')
+			}
+		}
+		var db int
+		if p >= smallShift {
+			qb := p - smallShift
+			if qb < int64(len(*smallBuf)) {
+				db = int((*smallBuf)[len(*smallBuf)-1-int(qb)] - '0')
+			}
+		}
+		d := da - db - borrow
+		if d < 0 {
+			d += 10
+			borrow = 1
+		} else {
+			borrow = 0
+		}
+		*tmp = append(*tmp, byte('0'+d))
+	}
+	reverseBytes(tmp)
+	zero, newExp := normalizeDec(tmp, minExp)
+	decCopy(acc, tmp)
+	am.zero = zero
+	am.exp = newExp
+	return nil
+}
+
+func appendDecSigned(out *Vec[byte], n int64) {
+	if n == 0 {
+		*out = append(*out, '0')
+		return
+	}
+	if n < 0 {
+		*out = append(*out, '-')
+		n = -n
+	}
+	var buf [24]byte
+	pos := len(buf)
+	for n > 0 {
+		pos--
+		buf[pos] = byte('0' + n%10)
+		n /= 10
+	}
+	*out = append(*out, buf[pos:]...)
+}
+
+func (it *Interp) decimalOutVal(acc *const Vec[byte], m *const decMeta, txt *Vec[byte], parseBuf *Vec[byte]) (value.Val, error) {
+	if m.nan {
+		return value.Val.Num(math.NaN()), nil
+	}
+	if m.inf > 0 {
+		return value.Val.Num(math.Inf(1)), nil
+	}
+	if m.inf < 0 {
+		return value.Val.Num(math.Inf(-1)), nil
+	}
+	if m.zero {
+		return value.Val.Int(0), nil
+	}
+	txt.Truncate(0)
+	if m.neg {
+		*txt = append(*txt, '-')
+	}
+	digits := (*acc)[:]
+	dl := int64(len(digits))
+	e := m.exp + dl - 1
+	if e <= -7 || e >= 21 {
+		*txt = append(*txt, digits[0])
+		if len(digits) > 1 {
+			*txt = append(*txt, '.')
+			*txt = append(*txt, digits[1:]...)
+		}
+		*txt = append(*txt, 'e')
+		if e >= 0 {
+			*txt = append(*txt, '+')
+		}
+		appendDecSigned(txt, e)
+	} else if m.exp >= 0 {
+		*txt = append(*txt, digits...)
+		for i := int64(0); i < m.exp; i++ {
+			*txt = append(*txt, '0')
+		}
+	} else {
+		pos := dl + m.exp
+		if pos > 0 {
+			*txt = append(*txt, digits[:int(pos)]...)
+			*txt = append(*txt, '.')
+			*txt = append(*txt, digits[int(pos):]...)
+		} else {
+			*txt = append(*txt, '0', '.')
+			for i := int64(0); i < -pos; i++ {
+				*txt = append(*txt, '0')
+			}
+			*txt = append(*txt, digits...)
+		}
+	}
+	parseBuf.Truncate(0)
+	*parseBuf = append(*parseBuf, (*txt)...)
+	v, err, ok := value.ParseNumberWithError(it.store, (*parseBuf)[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	if !ok {
+		return value.Val.Undef, new(Error{Code: "D3030"})
+	}
+	return v, nil
+}
+
+func (it *Interp) fnSumDecimalCore(args []const value.Val, acc, b, tmp, txt, strip, numBuf *Vec[byte]) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Int(0), nil
+	}
+	if !it.isArr(v) {
+		return v, nil
+	}
+	var am decMeta
+	am.zero = true
+	acc.Truncate(0)
+	cnt := it.store.ArrLen(v)
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		elem := it.store.ArrGet(v, i)
+		b.Truncate(0)
+		bm, ok, err := it.decFromVal(elem, b, strip, numBuf)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !ok {
+			return value.Val.Undef, new(Error{Code: "D3030", Value: elem, HasValue: true})
+		}
+		if err := it.decAdd(acc, &am, b, &bm, tmp); err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	return it.decimalOutVal(acc, &am, txt, numBuf)
+}
+
+func (it *Interp) fnSumDecimal(args []const value.Val) (value.Val, error) {
+	acc := mem.Take(&it.decAcc)
+	b := mem.Take(&it.decB)
+	tmp := mem.Take(&it.decT)
+	txt := mem.Take(&it.decOut)
+	strip := mem.Take(&it.decStrip)
+	numBuf := mem.Take(&it.decNum)
+	res, err := it.fnSumDecimalCore(args, &acc, &b, &tmp, &txt, &strip, &numBuf)
+	it.decAcc = move acc
+	it.decB = move b
+	it.decT = move tmp
+	it.decOut = move txt
+	it.decStrip = move strip
+	it.decNum = move numBuf
+	return res, err
+}

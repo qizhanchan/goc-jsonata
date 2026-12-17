@@ -1,0 +1,276 @@
+package regex
+
+import "unicode"
+
+func calcNullable(p *const Parser, id int) bool {
+	if id < 0 || id >= len(p.nodes) {
+		return true
+	}
+	nd := p.nodes[id]
+	switch nd.kind {
+	case nkEmpty, nkAssert, nkLook:
+		return true
+	case nkChar, nkAny, nkClass:
+		return false
+	case nkBackref:
+		return true
+	case nkGroup:
+		return calcNullable(p, nd.child)
+	case nkConcat:
+		for i := 0; i < nd.n; i++ {
+			if !calcNullable(p, p.kids[nd.off+i]) {
+				return false
+			}
+		}
+		return true
+	case nkAlt:
+		for i := 0; i < nd.n; i++ {
+			if calcNullable(p, p.kids[nd.off+i]) {
+				return true
+			}
+		}
+		return false
+	case nkQuant:
+		if nd.qmax == 0 || nd.qmin == 0 {
+			return true
+		}
+		return calcNullable(p, nd.child)
+	default:
+		return true
+	}
+}
+
+func isZeroWidth(p *const Parser, id int) bool {
+	if id < 0 || id >= len(p.nodes) {
+		return true
+	}
+	switch p.nodes[id].kind {
+	case nkEmpty, nkAssert, nkLook:
+		return true
+	default:
+		return false
+	}
+}
+
+// literalExact appends the node's literal text if it matches exactly that
+// fixed text, and returns true. It is only used when the i flag is off.
+func literalExact(p *const Parser, id int, out *Vec[byte]) bool {
+	if id < 0 || id >= len(p.nodes) {
+		return false
+	}
+	nd := p.nodes[id]
+	switch nd.kind {
+	case nkEmpty:
+		return true
+	case nkChar:
+		appendWF8(out, nd.r)
+		return true
+	case nkGroup:
+		return literalExact(p, nd.child, out)
+	case nkConcat:
+		for i := 0; i < nd.n; i++ {
+			if !literalExact(p, p.kids[nd.off+i], out) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func prefixOf(p *const Parser, id int, out *Vec[byte]) {
+	if id < 0 || id >= len(p.nodes) {
+		return
+	}
+	nd := p.nodes[id]
+	switch nd.kind {
+	case nkEmpty, nkAssert, nkLook, nkAlt, nkClass, nkAny, nkBackref:
+		return
+	case nkChar:
+		appendWF8(out, nd.r)
+	case nkGroup:
+		prefixOf(p, nd.child, out)
+	case nkConcat:
+		for i := 0; i < nd.n; i++ {
+			child := p.kids[nd.off+i]
+			if isZeroWidth(p, child) {
+				continue
+			}
+			// If the child is an exact literal, append it and continue to
+			// the next child. Otherwise append this child's prefix and stop.
+			n0 := len(out)
+			if literalExact(p, child, out) {
+				continue
+			}
+			out.Truncate(n0)
+			prefixOf(p, child, out)
+			return
+		}
+	case nkQuant:
+		if nd.qmax != 0 && nd.qmin >= 1 && !calcNullable(p, nd.child) {
+			prefixOf(p, nd.child, out)
+		}
+	default:
+	}
+}
+
+func firstByteOfRune(r rune) byte {
+	u := int(r)
+	if u < 0 || u > 0x10FFFF {
+		return 0xEF
+	}
+	if u < 0x80 {
+		return byte(u)
+	}
+	if u < 0x800 {
+		return byte(0xC0 | (u >> 6))
+	}
+	if u < 0x10000 {
+		return byte(0xE0 | (u >> 12))
+	}
+	return byte(0xF0 | (u >> 18))
+}
+
+func addAllNonAsciiLeadBytes(mask *[256]byte) {
+	for b := 0xC2; b <= 0xF4; b++ {
+		mask[b] = 1
+	}
+}
+
+func addCharFirstByte(r rune, icase bool, mask *[256]byte) {
+	mask[int(firstByteOfRune(r))] = 1
+	if !icase {
+		return
+	}
+	f := r
+	for k := 0; k < 32; k++ {
+		f = unicode.SimpleFold(f)
+		if f == r {
+			break
+		}
+		mask[int(firstByteOfRune(f))] = 1
+	}
+}
+
+func addRangeLeadBytes(lo, hi rune, mask *[256]byte) {
+	if hi < 0x80 {
+		return
+	}
+	if lo < 0x80 {
+		lo = 0x80
+	}
+	for b := 0xC2; b <= 0xF4; b++ {
+		var cpMin, cpMax int
+		if b <= 0xDF {
+			cpMin = (b & 0x1F) << 6
+			cpMax = cpMin + 63
+		} else if b <= 0xEF {
+			cpMin = (b & 0x0F) << 12
+			cpMax = cpMin + 4095
+		} else {
+			cpMin = (b & 0x07) << 18
+			cpMax = cpMin + 0x3FFFF
+		}
+		if int(hi) >= cpMin && int(lo) <= cpMax {
+			mask[b] = 1
+		}
+	}
+}
+
+func collectClassFirstBytes(p *const Parser, cls *const Class, mask *[256]byte) {
+	for r := 0; r < 128; r++ {
+		if classMatches(cls.items[:], cls.neg, rune(r), p.flags.icase, p.flags.unicode) {
+			mask[r] = 1
+		}
+	}
+	if p.flags.icase {
+		// Case folding can make a non-ASCII character match an ASCII range
+		// (for example Kelvin sign with u); be conservative for non-ASCII
+		// leading bytes while keeping ASCII exact.
+		addAllNonAsciiLeadBytes(mask)
+		return
+	}
+	if cls.neg {
+		addAllNonAsciiLeadBytes(mask)
+		return
+	}
+	for i := 0; i < len(cls.items); i++ {
+		it := cls.items[i]
+		switch it.kind {
+		case ciRange:
+			addRangeLeadBytes(it.lo, it.hi, mask)
+		case ciDigit, ciWord:
+			// ASCII only
+		default:
+			// \s, \S, \D, \W can match non-ASCII characters.
+			addAllNonAsciiLeadBytes(mask)
+		}
+	}
+}
+
+func collectFirstBytes(p *const Parser, id int, mask *[256]byte) {
+	if id < 0 || id >= len(p.nodes) {
+		return
+	}
+	nd := p.nodes[id]
+	switch nd.kind {
+	case nkEmpty, nkAssert, nkLook:
+		return
+	case nkChar:
+		addCharFirstByte(nd.r, p.flags.icase, mask)
+	case nkAny:
+		for r := 0; r < 128; r++ {
+			if p.flags.dotall || (r != 0x0A && r != 0x0D) {
+				mask[r] = 1
+			}
+		}
+		addAllNonAsciiLeadBytes(mask)
+	case nkClass:
+		collectClassFirstBytes(p, &p.classes[nd.cls], mask)
+	case nkBackref:
+		// A backreference can consume arbitrary captured text; allow all
+		// bytes rather than risk skipping a valid start.
+		for i := 0; i < 256; i++ {
+			mask[i] = 1
+		}
+	case nkGroup:
+		collectFirstBytes(p, nd.child, mask)
+	case nkConcat:
+		for i := 0; i < nd.n; i++ {
+			child := p.kids[nd.off+i]
+			collectFirstBytes(p, child, mask)
+			if !calcNullable(p, child) {
+				break
+			}
+		}
+	case nkAlt:
+		for i := 0; i < nd.n; i++ {
+			collectFirstBytes(p, p.kids[nd.off+i], mask)
+		}
+	case nkQuant:
+		if nd.qmax != 0 {
+			collectFirstBytes(p, nd.child, mask)
+		}
+	default:
+	}
+}
+
+func computeMeta(p *const Parser, re *Regex) {
+	re.nullable = calcNullable(p, p.root)
+	if !p.flags.icase {
+		var pref Vec[byte]
+		prefixOf(p, p.root, &pref)
+		if len(pref) > 0 {
+			re.hasPrefix = true
+			re.prefix = move pref
+		}
+	}
+	var mask [256]byte
+	collectFirstBytes(p, p.root, &mask)
+	re.startBytes = mask
+	// A nullable pattern can match the empty string at any position, so
+	// skipping positions would be incorrect. The set is still computed (and
+	// used by non-nullable patterns) for every pattern.
+	re.useStartFilter = !re.nullable
+}

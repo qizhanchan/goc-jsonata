@@ -1,0 +1,317 @@
+package eval
+
+import (
+	"mem"
+	"time"
+
+	"github.com/qizhanchan/goc-jsonata/moment"
+	"github.com/qizhanchan/goc-jsonata/regex"
+
+	"rc"
+
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Session holds reusable evaluation scratch (buffers, maps, function and
+// frame tables). A Session is not safe for concurrent use; use one per thread.
+// The zero value is ready to use.
+type Session struct {
+	sc sessionScratch
+}
+
+type sessionScratch struct {
+	evalProgs    Vec[rc.Rc[EvalProg]]
+	funcs        Vec[FuncRec]
+	partialArgs  Vec[PartialSlot]
+	frames       Vec[Frame]
+	binds        Vec[BindingRec]
+	regexes      Vec[regexCache]
+	regexScratch regexScratch
+	bytesBuf     Vec[byte]
+	bytesBuf2    Vec[byte]
+	bytesBuf3    Vec[byte]
+	regexOwned   Vec[Box[regex.Regex]]
+	decAcc       Vec[byte]
+	decB         Vec[byte]
+	decT         Vec[byte]
+	decOut       Vec[byte]
+	decStrip     Vec[byte]
+	decNum       Vec[byte]
+	scopes       Vec[rbScope]
+	moments      Vec[moment.Moment]
+	vals         Vec[value.Val]
+	groups       Vec[groupEntry]
+	gitems       Vec[groupItem]
+	gheads       Vec[int32]
+	text         Vec[byte]
+	bound        Vec[bool]
+}
+
+// Reset empties the scratch and frees the buffers that one unusually large
+// evaluation left behind.
+func (s *Session) Reset() {
+	value.TrimBuffer(&s.sc.evalProgs)
+	value.TrimBuffer(&s.sc.funcs)
+	value.TrimBuffer(&s.sc.partialArgs)
+	value.TrimBuffer(&s.sc.frames)
+	value.TrimBuffer(&s.sc.binds)
+	value.TrimBuffer(&s.sc.regexes)
+	value.TrimBuffer(&s.sc.bytesBuf)
+	value.TrimBuffer(&s.sc.bytesBuf2)
+	value.TrimBuffer(&s.sc.bytesBuf3)
+	value.TrimBuffer(&s.sc.regexOwned)
+	value.TrimBuffer(&s.sc.decAcc)
+	value.TrimBuffer(&s.sc.decB)
+	value.TrimBuffer(&s.sc.decT)
+	value.TrimBuffer(&s.sc.decOut)
+	value.TrimBuffer(&s.sc.decStrip)
+	value.TrimBuffer(&s.sc.decNum)
+	value.TrimBuffer(&s.sc.scopes)
+	value.TrimBuffer(&s.sc.moments)
+	value.TrimBuffer(&s.sc.vals)
+	value.TrimBuffer(&s.sc.groups)
+	value.TrimBuffer(&s.sc.gitems)
+	value.TrimBuffer(&s.sc.gheads)
+	value.TrimBuffer(&s.sc.text)
+	value.TrimBuffer(&s.sc.bound)
+}
+
+// Evaluate runs prog against input in store with bindings and options using
+// reusable scratch. The caller must not keep values returned by an earlier
+// call on the same Session.
+func (s *Session) Evaluate(prog *const parser.Program, prep *const Prepared, store *value.Store, input value.Val, bindings []const Binding, opts Options) (value.Val, error) {
+	s.Reset()
+	sc := mem.Take(&s.sc)
+	it := Interp{
+		store:        store,
+		root:         prog,
+		prep:         prep,
+		input:        input,
+		bindings:     bindings,
+		evalProgs:    move sc.evalProgs,
+		funcs:        move sc.funcs,
+		partialArgs:  move sc.partialArgs,
+		frames:       move sc.frames,
+		binds:        move sc.binds,
+		regexes:      move sc.regexes,
+		regexScratch: move sc.regexScratch,
+		bytesBuf:     move sc.bytesBuf,
+		bytesBuf2:    move sc.bytesBuf2,
+		bytesBuf3:    move sc.bytesBuf3,
+		regexOwned:   move sc.regexOwned,
+		decAcc:       move sc.decAcc,
+		decB:         move sc.decB,
+		decT:         move sc.decT,
+		decOut:       move sc.decOut,
+		decStrip:     move sc.decStrip,
+		decNum:       move sc.decNum,
+		scopes:       move sc.scopes,
+		moments:      move sc.moments,
+		vals:         move sc.vals,
+		groups:       move sc.groups,
+		gitems:       move sc.gitems,
+		gheads:       move sc.gheads,
+		text:         move sc.text,
+		bound:        move sc.bound,
+	}
+	it.execEnv = 0
+	it.rootSym = ""
+	it.depth = 0
+	it.escapes = 0
+	res, err := it.run(prog, opts)
+	sc.evalProgs = move it.evalProgs
+	sc.funcs = move it.funcs
+	sc.partialArgs = move it.partialArgs
+	sc.frames = move it.frames
+	sc.binds = move it.binds
+	sc.regexes = move it.regexes
+	sc.regexScratch = move it.regexScratch
+	sc.bytesBuf = move it.bytesBuf
+	sc.bytesBuf2 = move it.bytesBuf2
+	sc.bytesBuf3 = move it.bytesBuf3
+	sc.regexOwned = move it.regexOwned
+	sc.decAcc = move it.decAcc
+	sc.decB = move it.decB
+	sc.decT = move it.decT
+	sc.decOut = move it.decOut
+	sc.decStrip = move it.decStrip
+	sc.decNum = move it.decNum
+	sc.scopes = move it.scopes
+	sc.moments = move it.moments
+	sc.vals = move it.vals
+	sc.groups = move it.groups
+	sc.gitems = move it.gitems
+	sc.gheads = move it.gheads
+	sc.text = move it.text
+	sc.bound = move it.bound
+	s.sc = move sc
+	return res, err
+}
+
+func (it *Interp) run(prog *const parser.Program, opts Options) (value.Val, error) {
+	maxDepth := opts.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultMaxDepth
+	}
+	if maxDepth > HardMaxDepth {
+		maxDepth = HardMaxDepth
+	}
+	it.maxDepth = maxDepth
+	it.timeLimit = opts.TimeLimitMs
+	it.profile = opts.Profile
+	it.startMs = time.Now().UnixMilli()
+	if opts.NowSet || opts.NowMillis != 0 {
+		it.nowMillis = opts.NowMillis
+	} else {
+		it.nowMillis = it.startMs
+	}
+	it.store.ResetCheck()
+	it.rng = uint64(it.nowMillis) ^ 0x9E3779B97F4A7C15
+	if it.rng == 0 {
+		it.rng = 0x2545F4914F6CDD1D
+	}
+	var stackAnchor byte
+	it.stackBase = unsafe.Of(&stackAnchor).Addr()
+	it.stackBudget = opts.StackBudgetBytes
+	if it.stackBudget <= 0 {
+		it.stackBudget = DefaultStackBudget
+	}
+
+	// Main program symbols get global ids 0..n-1, so local == global.
+	it.symCount = uint32(len(it.prep.symText))
+	it.bound.Truncate(0)
+	for i := uint32(0); i < it.symCount; i++ {
+		it.bound = append(it.bound, false)
+	}
+	it.initRegexScratch()
+
+	at, aerr := it.store.PutBytes([]const byte("@"))
+	if aerr != nil {
+		return value.Val.Undef, it.wrapStoreError(aerr)
+	}
+	it.atKey = at
+	if err := it.shareLiterals(prog); err != nil {
+		return value.Val.Undef, err
+	}
+
+	// Root frame chain: static (index 0) -> environment -> exec frame.
+	staticEnv := it.newFrame(NoFrame)
+	env := it.newFrame(staticEnv)
+	execEnv := it.newFrame(env)
+	it.execEnv = execEnv
+
+	for i := 0; i < len(it.bindings); i++ {
+		var sym uint32
+		if it.bindings[i].HasSym {
+			sym = it.bindings[i].Sym
+		} else {
+			sym = it.internSymText(it.bindings[i].Name)
+		}
+		it.bindSym(execEnv, sym, it.bindings[i].Value)
+	}
+	symDollar := it.internSymText("$")
+	it.bindSym(execEnv, symDollar, it.input)
+
+	// Wrap a top-level array input in a singleton outer wrapper sequence.
+	rootInput := it.input
+	if it.isArr(it.input) {
+		wv, err := it.store.PutArr([]const value.Val{it.input}, value.FlagSequence|value.FlagOuterWrapper)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		rootInput = wv
+	}
+
+	res, err := it.evaluate(prog, 0, prog.Root, rootInput, execEnv)
+	if err != nil {
+		err = it.wrapStoreError(err)
+		err = it.materializeError(err)
+		err = it.withMessage(err)
+		return value.Val.Undef, err
+	}
+	res, merr := it.materializeResult(res)
+	if merr != nil {
+		merr = it.wrapStoreError(merr)
+		merr = it.materializeError(merr)
+		merr = it.withMessage(merr)
+		return value.Val.Undef, merr
+	}
+	return res, nil
+}
+
+// Evaluate runs prog against input in store with bindings and options.
+func Evaluate(prog *const parser.Program, store *value.Store, input value.Val, bindings []const Binding, opts Options) (value.Val, error) {
+	var prep Prepared = Prepare(prog)
+	return EvaluatePrepared(prog, &prep, store, input, bindings, opts)
+}
+
+// EvaluatePrepared is Evaluate with compile-time metadata from Prepare.
+func EvaluatePrepared(prog *const parser.Program, prep *const Prepared, store *value.Store, input value.Val, bindings []const Binding, opts Options) (value.Val, error) {
+	var sess Session
+	return sess.Evaluate(prog, prep, store, input, bindings, opts)
+}
+
+func (it *const Interp) isArr(v value.Val) bool {
+	switch v_tv := v.(type) {
+	case value.Arr:
+		return true
+	default:
+		return false
+	}
+}
+
+// recentEvals is how many programs compileEval looks back for a source.
+const recentEvals = 16
+
+// compileEval parses a dynamic expression, registers its symbol map and
+// returns its 1-based program id. A source among the last few ones is not
+// compiled again: $eval in a loop mostly sees the same expressions.
+func (it *Interp) compileEval(src []const byte) (uint32, error) {
+	if err := it.checkTime(); err != nil {
+		return 0, err
+	}
+	hash := value.HashBytes(src)
+	count := len(it.evalProgs)
+	for i := count - 1; i >= 0 && i >= count-recentEvals; i-- {
+		h := it.evalProgs[i]
+		if ep := &*h; ep.Hash == hash && value.BytesEqual(ep.Src[:], src) {
+			it.escapes++
+			it.escapeRollback()
+			return uint32(i + 1), nil
+		}
+	}
+	p, err := parser.Parse(src)
+	if err != nil {
+		return 0, err
+	}
+	// Charge the compiled program's retained memory to the evaluation store.
+	cost := p.Text.UsedBytes() + int64(len(src))
+	cost += int64(len(p.Nodes)) * 256
+	cost += int64(len(p.IdData))*4 + int64(len(p.IdLists))*8
+	cost += int64(len(p.PairData))*8 + int64(len(p.PairLists))*8
+	cost += int64(len(p.PartData))*24 + int64(len(p.PartLists))*8
+	cost += int64(len(p.FilterData))*32 + int64(len(p.FilterLists))*8
+	cost += int64(len(p.TermData))*8 + int64(len(p.TermLists))*8
+	cost += int64(len(p.SlotData))*4 + int64(len(p.SlotLists))*8
+	cost += int64(len(p.Slots)) * 16
+	cost += int64(len(p.Syms)) * 12
+	if err := it.store.Charge(cost); err != nil {
+		return 0, it.wrapStoreError(err)
+	}
+	it.escapes++
+	it.escapeRollback()
+	var syms Vec[uint32]
+	for i := 0; i < len(p.Syms); i++ {
+		name := p.Text.Bytes(p.Syms[i].Name)
+		id := it.internSymBytes(name)
+		syms = append(syms, id)
+	}
+	var prep Prepared = prepareBody(&p)
+	var text Vec[byte]
+	text = append(text, src...)
+	ep := EvalProg{Prog: move p, Syms: move syms, Prep: move prep, Src: move text, Hash: hash}
+	h := rc.New[EvalProg](move ep)
+	it.evalProgs = append(it.evalProgs, h)
+	return uint32(len(it.evalProgs)), nil
+}

@@ -1,0 +1,194 @@
+// Package value implements the JSONata value store, JSON codec and number
+// semantics. Values are small copyable handles into an owning Store.
+package value
+
+import "strconv"
+
+// DefaultLimit is the default byte limit of a Store (1 GiB).
+const DefaultLimit = 1 << 30
+
+// MaxLimit is the largest byte limit a Store can have. The top bit of a
+// string offset and of an array/object handle marks read-only base storage,
+// leaving 31 bits for dynamic Store offsets and handles.
+const MaxLimit = (1 << 31) - 1
+
+// Error codes.
+const (
+	CodeLimit = "U1002"
+	CodeDepth = "U1003"
+	CodeJSON  = "D2001"
+)
+
+// Error is a value-layer error. Offset is the byte offset for JSON syntax
+// errors, or -1 when not applicable.
+type Error struct {
+	Code    string
+	Message string
+	Offset  int
+	Limit   int
+}
+
+func (e *const Error) Error() string {
+	s := e.Code
+	if e.Message != "" {
+		s += ": " + e.Message
+	}
+	if e.Offset >= 0 {
+		s += " at offset " + strconv.Itoa(e.Offset)
+	}
+	return s
+}
+
+// Str references a slice of bytes in a Store.
+type Str struct {
+	Off uint32
+	Len uint32
+}
+
+// ArrFlags are the JSONata array property flags.
+type ArrFlags uint32
+
+const (
+	FlagSequence ArrFlags = 1 << iota
+	FlagKeepSingleton
+	FlagCons
+	FlagOuterWrapper
+	FlagTupleStream
+)
+
+// Val is one JSONata value. All payloads are copyable, so Val is copyable.
+type Val enum {
+	default Undef
+	Null
+	Bool bool
+	Int  int64
+	Num  float64
+	Big  Str
+	Str  Str
+	Arr  uint32
+	Obj  uint32
+	Func uint32
+}
+
+// Entry is one object member stored in a Store.
+type Entry struct {
+	Key  Str
+	Hash uint32
+	Val  Val
+}
+
+// ArrRec is an array record stored in a Store.
+type ArrRec struct {
+	Off   uint32
+	Len   uint32
+	Flags ArrFlags
+	Depth uint32
+}
+
+// ObjRec is an object record stored in a Store. IdxLen is 0 for objects with
+// at most 16 members (linear lookup); otherwise it is the power-of-two size
+// of the open-addressing table at Store.index[IdxOff:IdxOff+IdxLen].
+type ObjRec struct {
+	Off    uint32
+	Len    uint32
+	Depth  uint32
+	IdxOff uint32
+	IdxLen uint32
+}
+
+func isNaNVal(v Val) bool {
+	switch x := v.(type) {
+	case Num:
+		return x != x
+	default:
+		return false
+	}
+}
+
+// Equal reports deep equality as JSONata needs it: objects ignore key order,
+// arrays are ordered, and numbers compare by exact numeric value. A Num NaN
+// is not equal to anything, including itself (as in JavaScript ===).
+func Equal(s *const Store, a, b Val) bool {
+	switch x := a.(type) {
+	case Undef:
+		switch b {
+		case Undef:
+			return true
+		default:
+			return false
+		}
+	case Null:
+		switch b {
+		case Null:
+			return true
+		default:
+			return false
+		}
+	case Bool:
+		switch y := b.(type) {
+		case Bool:
+			return x == y
+		default:
+			return false
+		}
+	case Int, Num, Big:
+		switch b {
+		case Int, Num, Big:
+			if isNaNVal(a) || isNaNVal(b) {
+				return false
+			}
+			return CompareNumbers(s, a, b) == 0
+		default:
+			return false
+		}
+	case Str:
+		switch y := b.(type) {
+		case Str:
+			return s.StrEqual(x, y)
+		default:
+			return false
+		}
+	case Arr:
+		switch y := b.(type) {
+		case Arr:
+			n := s.ArrLenAt(x)
+			if n != s.ArrLenAt(y) {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				if !Equal(s, s.ArrAt(x, i), s.ArrAt(y, i)) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	case Obj:
+		switch y := b.(type) {
+		case Obj:
+			n := s.ObjLenAt(x)
+			if n != s.ObjLenAt(y) {
+				return false
+			}
+			for i := 0; i < n; i++ {
+				e := s.ObjEntryAt(x, i)
+				bv, ok := s.ObjGetStrAt(y, e.Key)
+				if !ok || !Equal(s, e.Val, bv) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	case Func:
+		switch y := b.(type) {
+		case Func:
+			return x == y
+		default:
+			return false
+		}
+	}
+	return false
+}

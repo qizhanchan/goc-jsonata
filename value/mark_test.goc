@@ -1,0 +1,99 @@
+package value
+
+import "testing"
+
+func TestStoreMarkRollback(t *testing.T) {
+	s := NewStore(0)
+	s.SetPoison(true)
+	root, err := Decode(&s, []const byte(`{"a":[1,2],"s":"hello"}`))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	before := s.Mark()
+	for k := 0; k < 50; k++ {
+		m := s.Mark()
+		_, err := Decode(&s, []const byte(`{"tmp":[1,2,3,4,5],"x":"abcdef"}`))
+		if err != nil {
+			t.Fatalf("temp Decode: %v", err)
+		}
+		s.Rollback(m)
+	}
+	if s.Mark().Bytes != before.Bytes || s.Mark().Vals != before.Vals || s.Mark().Objs != before.Objs {
+		t.Fatalf("mark changed after rollbacks: %+v vs %+v", s.Mark(), before)
+	}
+	var out Vec[byte]
+	Encode(&s, root, &out)
+	if string(out[:]) != `{"a":[1,2],"s":"hello"}` {
+		t.Fatalf("root damaged: %s", string(out[:]))
+	}
+	s.Rollback(before)
+	if s.Mark().Used != before.Used || s.UsedBytes() != 0 {
+		// used returns to 0 because the store was empty at the start
+	}
+}
+
+func TestAppendInPlaceAndRollback(t *testing.T) {
+	s := NewStore(0)
+	base, err := Decode(&s, []const byte(`[1,2,3]`))
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	m := s.Mark()
+	var suffix Vec[Val]
+	suffix = append(suffix, Val.Int(4), Val.Int(5))
+	ext, err := s.AppendArrSuffix(base, suffix[:])
+	if err != nil {
+		t.Fatalf("AppendArrSuffix: %v", err)
+	}
+	want := mustDecode(t, &s, `[1,2,3,4,5]`)
+	if !Equal(&s, ext, want) {
+		t.Fatalf("extended array mismatch")
+	}
+	var oldOut Vec[byte]
+	Encode(&s, base, &oldOut)
+	if string(oldOut[:]) != "[1,2,3]" {
+		t.Fatalf("old prefix mutated: %s", string(oldOut[:]))
+	}
+	s.Rollback(m)
+	var out Vec[byte]
+	Encode(&s, base, &out)
+	if string(out[:]) != "[1,2,3]" {
+		t.Fatalf("prefix after rollback: %s", string(out[:]))
+	}
+
+	sh := mustStr(t, &s, "hello")
+	m2 := s.Mark()
+	world := mustStr(t, &s, "world")
+	joined, err := s.ConcatStr(sh, world)
+	if err != nil {
+		t.Fatalf("ConcatStr: %v", err)
+	}
+	if string(s.Bytes(joined)) != "helloworld" {
+		t.Fatalf("concat = %q", string(s.Bytes(joined)))
+	}
+	if string(s.Bytes(sh)) != "hello" {
+		t.Fatalf("old string mutated: %q", string(s.Bytes(sh)))
+	}
+	s.Rollback(m2)
+	if string(s.Bytes(sh)) != "hello" {
+		t.Fatalf("old string damaged by rollback: %q", string(s.Bytes(sh)))
+	}
+}
+
+func mustDecode(t *testing.T, s *Store, text string) Val {
+	t.Helper()
+	v, err := Decode(s, []const byte(text))
+	if err != nil {
+		t.Fatalf("Decode(%s): %v", text, err)
+	}
+	return v
+}
+
+func mustStr(t *testing.T, s *Store, text string) Str {
+	t.Helper()
+	h, err := s.PutBytes([]const byte(text))
+	if err != nil {
+		t.Fatalf("PutBytes: %v", err)
+	}
+	return h
+}

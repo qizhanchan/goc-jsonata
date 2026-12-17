@@ -1,0 +1,991 @@
+package eval
+
+import (
+	"math"
+	"math/big"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func argAt(args []const value.Val, i int) value.Val {
+	if i >= 0 && i < len(args) {
+		return args[i]
+	}
+	return value.Val.Undef
+}
+
+func hasArg(args []const value.Val, i int) bool {
+	if i >= 0 && i < len(args) && !isUndef(args[i]) {
+		return true
+	}
+	return false
+}
+
+func (it *Interp) fnSum(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	if !it.isArr(v) {
+		return value.Val.Undef, new(Error{Code: "T0410"})
+	}
+	total := value.Val.Int(0)
+	cnt := it.store.ArrLen(v)
+	for i := 0; i < cnt; i++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		total = value.Add(it.store, total, it.store.ArrGet(v, i))
+	}
+	return total, nil
+}
+
+func (it *Interp) fnCount(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Int(0), nil
+	}
+	return value.Val.Int(int64(it.store.ArrLen(v))), nil
+}
+
+func (it *Interp) fnMax(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) || it.store.ArrLen(v) == 0 {
+		return value.Val.Undef, nil
+	}
+	best := it.store.ArrGet(v, 0)
+	cnt := it.store.ArrLen(v)
+	for i := 1; i < cnt; i++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		e := it.store.ArrGet(v, i)
+		if it.isNaNVal(e) || it.isNaNVal(best) {
+			return value.Val.Num(math.NaN()), nil
+		}
+		if value.CompareNumbers(it.store, e, best) > 0 {
+			best = e
+		}
+	}
+	return best, nil
+}
+
+func (it *Interp) fnMin(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) || it.store.ArrLen(v) == 0 {
+		return value.Val.Undef, nil
+	}
+	best := it.store.ArrGet(v, 0)
+	cnt := it.store.ArrLen(v)
+	for i := 1; i < cnt; i++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		e := it.store.ArrGet(v, i)
+		if it.isNaNVal(e) || it.isNaNVal(best) {
+			return value.Val.Num(math.NaN()), nil
+		}
+		if value.CompareNumbers(it.store, e, best) < 0 {
+			best = e
+		}
+	}
+	return best, nil
+}
+
+func (it *Interp) fnAverage(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) || it.store.ArrLen(v) == 0 {
+		return value.Val.Undef, nil
+	}
+	total := value.Val.Int(0)
+	cnt := it.store.ArrLen(v)
+	for i := 0; i < cnt; i++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		total = value.Add(it.store, total, it.store.ArrGet(v, i))
+	}
+	return value.Div(it.store, total, value.Val.Int(int64(cnt))), nil
+}
+
+func decimalNumberSyntax(b []const byte) bool {
+	n := len(b)
+	if n == 0 {
+		return false
+	}
+	i := 0
+	if b[i] == '-' {
+		i++
+		if i >= n {
+			return false
+		}
+	}
+	digits := 0
+	for i < n && b[i] >= '0' && b[i] <= '9' {
+		i++
+		digits++
+	}
+	if digits == 0 {
+		return false
+	}
+	if i < n && b[i] == '.' {
+		i++
+		frac := 0
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+			frac++
+		}
+		if frac == 0 {
+			return false
+		}
+	}
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		exp := 0
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+			exp++
+		}
+		if exp == 0 {
+			return false
+		}
+	}
+	return i == n
+}
+
+func normalizeDecimal(b []const byte, out *Vec[byte]) {
+	out.Truncate(0)
+	n := len(b)
+	i := 0
+	if b[i] == '-' {
+		*out = append(*out, '-')
+		i++
+	}
+	// integer part
+	j := i
+	for j < n && b[j] != '.' && b[j] != 'e' && b[j] != 'E' {
+		j++
+	}
+	k := i
+	for k < j-1 && b[k] == '0' {
+		k++
+	}
+	*out = append(*out, b[k:j]...)
+	// remainder
+	*out = append(*out, b[j:]...)
+}
+
+func (it *Interp) fnNumber(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	switch x := v.(type) {
+	case value.Int, value.Num, value.Big:
+		return v, nil
+	case value.Bool:
+		if bool(x) {
+			return value.Val.Int(1), nil
+		}
+		return value.Val.Int(0), nil
+	case value.Str:
+		b := it.store.Bytes(x)
+		if decimalNumberSyntax(b) {
+			nv, perr, ok := value.ParseNumberWithError(it.store, b)
+			if perr != nil {
+				return value.Val.Undef, it.wrapStoreError(perr)
+			}
+			if ok {
+				if f := value.ToFloat(it.store, nv); math.IsNaN(f) || math.IsInf(f, 0) {
+					return value.Val.Undef, new(Error{Code: "D3030", Value: v, HasValue: true, Index: 1, HasIndex: true})
+				}
+				return nv, nil
+			}
+		}
+		// Fallback: normalise leading zeros and retry, preserving exact error
+		// semantics for forms such as "0123".
+		var raw Vec[byte]
+		raw = append(raw, b...)
+		if decimalNumberSyntax(raw[:]) {
+			var norm Vec[byte]
+			normalizeDecimal(raw[:], &norm)
+			nv, perr, ok := value.ParseNumberWithError(it.store, norm[:])
+			if perr != nil {
+				return value.Val.Undef, it.wrapStoreError(perr)
+			}
+			if !ok {
+				return value.Val.Undef, new(Error{Code: "D3030", Value: v, HasValue: true, Index: 1, HasIndex: true})
+			}
+			if f := value.ToFloat(it.store, nv); math.IsNaN(f) || math.IsInf(f, 0) {
+				return value.Val.Undef, new(Error{Code: "D3030", Value: v, HasValue: true, Index: 1, HasIndex: true})
+			}
+			return nv, nil
+		}
+		// Radix prefixes 0x, 0o, 0b (case-insensitive prefix).
+		if len(raw) > 2 && raw[0] == '0' {
+			c := raw[1]
+			base := 0
+			if c == 'x' || c == 'X' {
+				base = 16
+			} else if c == 'o' || c == 'O' {
+				base = 8
+			} else if c == 'b' || c == 'B' {
+				base = 2
+			}
+			if base != 0 {
+				valid := true
+				for i := 2; i < len(raw); i++ {
+					d := raw[i]
+					okd := false
+					if base == 16 && ((d >= '0' && d <= '9') || (d >= 'a' && d <= 'f') || (d >= 'A' && d <= 'F')) {
+						okd = true
+					} else if base == 8 && d >= '0' && d <= '7' {
+						okd = true
+					} else if base == 2 && (d == '0' || d == '1') {
+						okd = true
+					}
+					if !okd {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					var bi big.Int
+					ok := bi.SetString(string(raw[2:]), base) != nil
+					if ok {
+						if bi.IsInt64() {
+							return value.Val.Int(bi.Int64()), nil
+						}
+						dec := bi.String()
+						h, err := it.store.PutBytes([]const byte(dec))
+						if err != nil {
+							return value.Val.Undef, it.wrapStoreError(err)
+						}
+						return value.Val.Big(h), nil
+					}
+				}
+			}
+		}
+		return value.Val.Undef, new(Error{Code: "D3030", Value: v, HasValue: true, Index: 1, HasIndex: true})
+	default:
+		return value.Val.Undef, new(Error{Code: "D3030", Value: v, HasValue: true, Index: 1, HasIndex: true})
+	}
+}
+
+func (it *Interp) fnFloor(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	switch x := v.(type) {
+	case value.Int:
+		return v, nil
+	case value.Big:
+		if decimalTextIsInteger(it.store.Bytes(x)) {
+			return v, nil
+		}
+		return value.FromFloat(math.Floor(value.ToFloat(it.store, v))), nil
+	case value.Num:
+		return value.FromFloat(math.Floor(float64(x))), nil
+	default:
+		return value.FromFloat(math.Floor(value.ToFloat(it.store, v))), nil
+	}
+}
+
+func (it *Interp) fnCeil(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	switch x := v.(type) {
+	case value.Int:
+		return v, nil
+	case value.Big:
+		if decimalTextIsInteger(it.store.Bytes(x)) {
+			return v, nil
+		}
+		return value.FromFloat(math.Ceil(value.ToFloat(it.store, v))), nil
+	case value.Num:
+		return value.FromFloat(math.Ceil(float64(x))), nil
+	default:
+		return value.FromFloat(math.Ceil(value.ToFloat(it.store, v))), nil
+	}
+}
+
+func (it *Interp) fnAbs(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	switch x := v.(type) {
+	case value.Int:
+		if int64(x) == math.MinInt64 {
+			return value.FromFloat(-float64(x)), nil
+		}
+		if int64(x) < 0 {
+			return value.Val.Int(-int64(x)), nil
+		}
+		return v, nil
+	case value.Big:
+		b := it.store.Bytes(x)
+		if len(b) > 0 && b[0] == '-' {
+			var buf Vec[byte]
+			buf = append(buf, b[1:]...)
+			h, err := it.store.PutBytes(buf[:])
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Big(h), nil
+		}
+		return v, nil
+	case value.Num:
+		if math.IsNaN(float64(x)) {
+			return v, nil
+		}
+		if float64(x) < 0 {
+			return value.FromFloat(-float64(x)), nil
+		}
+		return v, nil
+	default:
+		return v, nil
+	}
+}
+
+func (it *Interp) fnSqrt(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	if value.CompareNumbers(it.store, v, value.Val.Int(0)) < 0 {
+		return value.Val.Undef, new(Error{Code: "D3060", Value: v, HasValue: true, Index: 1, HasIndex: true})
+	}
+	return value.FromFloat(math.Sqrt(value.ToFloat(it.store, v))), nil
+}
+
+func (it *Interp) fnPower(args []const value.Val) (value.Val, error) {
+	a := argAt(args, 0)
+	if isUndef(a) {
+		return value.Val.Undef, nil
+	}
+	e := argAt(args, 1)
+	res := math.Pow(value.ToFloat(it.store, a), value.ToFloat(it.store, e))
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return value.Val.Undef, new(Error{Code: "D3061", Value: a, HasValue: true, Exp: e, HasExp: true, Index: 1, HasIndex: true})
+	}
+	return value.FromFloat(res), nil
+}
+
+func (it *Interp) fnRandom(args []const value.Val) (value.Val, error) {
+	return value.FromFloat(it.nextRandom()), nil
+}
+
+// jsNumberString appends the JS Number.prototype.toString of v to out.
+func (it *Interp) jsNumberString(v value.Val, out *Vec[byte]) {
+	value.AppendNumber(it.store, v, out)
+}
+
+func (it *Interp) shiftExponent(v value.Val, delta int64) float64 {
+	mantp := unsafe.Of(&it.bytesBuf)
+	mant := unsafe(mantp.Raw())
+	mant.Truncate(0)
+	it.jsNumberString(v, mant)
+	s := (*mant)[:]
+	epos := -1
+	for i := 0; i < len(s); i++ {
+		if s[i] == 'e' || s[i] == 'E' {
+			epos = i
+			break
+		}
+	}
+	mantEnd := len(s)
+	var exp int64 = 0
+	if epos >= 0 {
+		mantEnd = epos
+		neg := false
+		i := epos + 1
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			neg = s[i] == '-'
+			i++
+		}
+		for ; i < len(s); i++ {
+			exp = exp*10 + int64(s[i]-'0')
+		}
+		if neg {
+			exp = -exp
+		}
+	}
+	newExp := exp + delta
+	combp := unsafe.Of(&it.bytesBuf2)
+	combined := unsafe(combp.Raw())
+	combined.Truncate(0)
+	*combined = append(*combined, (*mant)[:mantEnd]...)
+	*combined = append(*combined, 'e')
+	if newExp < 0 {
+		*combined = append(*combined, '-')
+		newExp = -newExp
+	}
+	var digits [24]byte
+	pos := len(digits)
+	if newExp == 0 {
+		pos--
+		digits[pos] = '0'
+	} else {
+		for newExp > 0 {
+			pos--
+			digits[pos] = byte('0' + newExp%10)
+			newExp /= 10
+		}
+	}
+	*combined = append(*combined, digits[pos:]...)
+	return value.ParseFloatBytes((*combined)[:])
+}
+
+// exactRoundInt rounds an exact integer value to 10^-p (p<0) using
+// round-half-to-even, preserving all digits.
+func (it *Interp) exactRoundInt(v value.Val, p int64) (value.Val, error) {
+	if p >= 0 {
+		return v, nil
+	}
+	var bi big.Int
+	switch x := v.(type) {
+	case value.Int:
+		bi.SetInt64(int64(x))
+	case value.Big:
+		b := it.store.Bytes(x)
+		if bi.SetString(string(b), 10) == nil {
+			return v, nil
+		}
+	default:
+		return v, nil
+	}
+	neg := bi.Sign() < 0
+	var abs big.Int
+	abs.Abs(bi)
+	digits := len(abs.String())
+	div := -p
+	if div > int64(digits)+2 {
+		return value.Val.Int(0), nil
+	}
+	if div > 10000 {
+		return value.Val.Int(0), nil
+	}
+	var ten big.Int
+	ten.SetInt64(10)
+	var divBig big.Int
+	divBig.SetInt64(div)
+	var factor big.Int
+	factor.Exp(ten, divBig, nil)
+	var q, r big.Int
+	q.QuoRem(abs, factor, &r)
+	var r2, f2 big.Int
+	r2.Lsh(r, 1)
+	f2.Lsh(factor, 1)
+	rc := r2.Cmp(factor)
+	if rc > 0 || (rc == 0 && q.Bit(0) == 1) {
+		var one big.Int
+		one.SetInt64(1)
+		var tmp big.Int
+		tmp.Add(q, one)
+		q.Set(tmp)
+	}
+	if q.Sign() == 0 {
+		return value.Val.Int(0), nil
+	}
+	var tmp2 big.Int
+	tmp2.Mul(q, factor)
+	q.Set(tmp2)
+	if neg {
+		var tmp3 big.Int
+		tmp3.Neg(q)
+		q.Set(tmp3)
+	}
+	if q.IsInt64() {
+		return value.Val.Int(q.Int64()), nil
+	}
+	txt := q.String()
+	h, err := it.store.PutBytes([]const byte(txt))
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Big(h), nil
+}
+
+func valIntOf(v value.Val) (int64, bool) {
+	switch x := v.(type) {
+	case value.Int:
+		return int64(x), true
+	default:
+		return 0, false
+	}
+}
+
+func isBigInteger(it *Interp, v value.Val) bool {
+	switch x := v.(type) {
+	case value.Big:
+		return decimalTextIsInteger(it.store.Bytes(x))
+	default:
+		return false
+	}
+}
+
+func (it *Interp) fnRound(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	hasPrec := len(args) > 1 && !isUndef(args[1])
+	var precF float64 = 0
+	if hasPrec {
+		precF = value.ToFloat(it.store, args[1])
+		if math.IsNaN(precF) {
+			precF = 0
+		} else if precF < 0 {
+			precF = math.Ceil(precF)
+		} else {
+			precF = math.Floor(precF)
+		}
+	}
+	precTruthy := hasPrec && !math.IsNaN(precF) && precF != 0
+	if !precTruthy {
+		switch x := v.(type) {
+		case value.Int:
+			_ = x
+			return v, nil
+		case value.Big:
+			b := it.store.Bytes(x)
+			if decimalTextIsInteger(b) {
+				return v, nil
+			}
+		default:
+		}
+		// Round to nearest integer, ties to even.
+		f := value.ToFloat(it.store, v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return value.FromFloat(f), nil
+		}
+		r := math.Floor(f + 0.5)
+		diff := r - f
+		if math.Abs(diff) == 0.5 && math.Abs(math.Mod(r, 2)) == 1 {
+			r = r - 1
+		}
+		if r == 0 {
+			return value.Val.Int(0), nil
+		}
+		return value.FromFloat(r), nil
+	}
+	// Exact integer arithmetic for integer values with an integer precision.
+	if !math.IsNaN(precF) && !math.IsInf(precF, 0) {
+		_, isInt := valIntOf(v)
+		if isInt || isBigInteger(it, v) {
+			if precF > 10000 {
+				return v, nil
+			}
+			if precF < -10000 {
+				return value.Val.Int(0), nil
+			}
+			return it.exactRoundInt(v, int64(precF))
+		}
+	}
+	// Upstream fixed semantics: precision truncates toward zero; if the
+	// shifted value is non-finite, the original value is returned.
+	if math.IsInf(precF, 0) {
+		if precF > 0 {
+			f := value.ToFloat(it.store, v)
+			if f == 0 {
+				return value.Val.Int(0), nil
+			}
+			return v, nil
+		}
+		return value.Val.Int(0), nil
+	}
+	if precF > 100000 {
+		f := value.ToFloat(it.store, v)
+		if f == 0 {
+			return value.Val.Int(0), nil
+		}
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return value.FromFloat(f), nil
+		}
+		return v, nil
+	}
+	if precF < -100000 {
+		return value.Val.Int(0), nil
+	}
+	arg := value.ToFloat(it.store, v)
+	if math.IsNaN(arg) || math.IsInf(arg, 0) {
+		return value.FromFloat(arg), nil
+	}
+	precI := int64(precF)
+	shifted := it.shiftExponent(value.FromFloat(arg), precI)
+	if math.IsNaN(shifted) || math.IsInf(shifted, 0) {
+		return v, nil
+	}
+	r := math.Floor(shifted + 0.5)
+	diff := r - shifted
+	if math.Abs(diff) == 0.5 && math.Abs(math.Mod(r, 2)) == 1 {
+		r = r - 1
+	}
+	res := it.shiftExponent(value.FromFloat(r), -precI)
+	if res == 0 {
+		return value.Val.Int(0), nil
+	}
+	return value.FromFloat(res), nil
+}
+
+func decimalToBigInt(b []const byte) (big.Int, bool) {
+	var zero big.Int
+	if len(b) == 0 {
+		return zero, false
+	}
+	i := 0
+	neg := false
+	if b[i] == '-' || b[i] == '+' {
+		neg = b[i] == '-'
+		i++
+	}
+	var digits Vec[byte]
+	frac := int64(0)
+	seenDot := false
+	for i < len(b) && b[i] != 'e' && b[i] != 'E' {
+		c := b[i]
+		if c == '.' {
+			if seenDot {
+				return zero, false
+			}
+			seenDot = true
+			i++
+			continue
+		}
+		if c < '0' || c > '9' {
+			return zero, false
+		}
+		if seenDot {
+			frac++
+		}
+		digits = append(digits, c)
+		i++
+	}
+	var exp int64 = 0
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		eneg := false
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			eneg = b[i] == '-'
+			i++
+		}
+		if i >= len(b) {
+			return zero, false
+		}
+		var mag int64 = 0
+		for i < len(b) {
+			if b[i] < '0' || b[i] > '9' {
+				return zero, false
+			}
+			d := int64(b[i] - '0')
+			if mag > (4000000000-d)/10 {
+				mag = 4000000000
+			} else {
+				mag = mag*10 + d
+			}
+			i++
+		}
+		if eneg {
+			exp = -mag
+		} else {
+			exp = mag
+		}
+	}
+	// Strip leading zeros.
+	first := 0
+	for first < len(digits) && digits[first] == '0' {
+		first++
+	}
+	if first == len(digits) {
+		return zero, true
+	}
+	sig := digits[first:]
+	net := exp - frac
+	if net < 0 {
+		cut := -net
+		if cut > int64(len(sig)) {
+			return zero, true
+		}
+		// Verify discarded fractional digits are zero.
+		for k := len(sig) - int(cut); k < len(sig); k++ {
+			if sig[k] != '0' {
+				return zero, false
+			}
+		}
+		sig = sig[:len(sig)-int(cut)]
+		net = 0
+		if len(sig) == 0 {
+			return zero, true
+		}
+	}
+	var bi big.Int
+	if bi.SetString(string(sig), 10) == nil {
+		return zero, false
+	}
+	if net > 0 {
+		if net > 4000000000 {
+			return zero, false
+		}
+		var ten, pw big.Int
+		ten.SetInt64(10)
+		pw.SetInt64(net)
+		var f big.Int
+		f.Exp(ten, pw, nil)
+		var prod big.Int
+		prod.Mul(bi, f)
+		bi.Set(prod)
+	}
+	if neg {
+		var negbi big.Int
+		negbi.Neg(bi)
+		bi.Set(negbi)
+	}
+	return bi, true
+}
+
+func (it *Interp) bigIntToBaseString(bi *big.Int, base int) (string, error) {
+	// Estimate work/memory from bit length.
+	bits := bi.BitLen()
+	est := int64(bits) + 2
+	if base == 10 {
+		est = int64(bits)*3/10 + 2
+	} else if base == 16 {
+		est = int64(bits)/4 + 2
+	}
+	if err := it.checkBudget(est); err != nil {
+		return "", err
+	}
+	if err := it.checkTime(); err != nil {
+		return "", err
+	}
+	return bi.Text(base), nil
+}
+
+func (it *Interp) decimalToBigIntChecked(b []const byte, base int) (big.Int, bool, error) {
+	var zero big.Int
+	if len(b) == 0 {
+		return zero, false, nil
+	}
+	// Estimate decimal exponent for memory budgeting before expansion.
+	i := 0
+	neg := false
+	if b[i] == '-' || b[i] == '+' {
+		neg = b[i] == '-'
+		i++
+	}
+	var digits Vec[byte]
+	frac := int64(0)
+	seenDot := false
+	for i < len(b) && b[i] != 'e' && b[i] != 'E' {
+		c := b[i]
+		if c == '.' {
+			if seenDot {
+				return zero, false, nil
+			}
+			seenDot = true
+			i++
+			continue
+		}
+		if c < '0' || c > '9' {
+			return zero, false, nil
+		}
+		if seenDot {
+			frac++
+		}
+		digits = append(digits, c)
+		i++
+	}
+	var exp int64 = 0
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		eneg := false
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			eneg = b[i] == '-'
+			i++
+		}
+		if i >= len(b) {
+			return zero, false, nil
+		}
+		var mag int64 = 0
+		for i < len(b) {
+			if b[i] < '0' || b[i] > '9' {
+				return zero, false, nil
+			}
+			d := int64(b[i] - '0')
+			if mag > (4000000000-d)/10 {
+				mag = 4000000000
+			} else {
+				mag = mag*10 + d
+			}
+			i++
+		}
+		if eneg {
+			exp = -mag
+		} else {
+			exp = mag
+		}
+	}
+	first := 0
+	for first < len(digits) && digits[first] == '0' {
+		first++
+	}
+	if first == len(digits) {
+		return zero, true, nil
+	}
+	sig := digits[first:]
+	net := exp - frac
+	if net < 0 {
+		cut := -net
+		if cut > int64(len(sig)) {
+			return zero, true, nil
+		}
+		for k := len(sig) - int(cut); k < len(sig); k++ {
+			if sig[k] != '0' {
+				return zero, false, nil
+			}
+		}
+		sig = sig[:len(sig)-int(cut)]
+		net = 0
+		if len(sig) == 0 {
+			return zero, true, nil
+		}
+	}
+	if net > 0 {
+		estDigits := int64(len(sig)) + net
+		var perDigit int64 = 4
+		if base == 10 {
+			perDigit = 1
+		} else if base == 16 {
+			perDigit = 1
+		}
+		if estDigits > 4000000000 || estDigits*perDigit > it.store.Limit() {
+			return zero, false, it.memError()
+		}
+		if err := it.checkTime(); err != nil {
+			return zero, false, err
+		}
+	}
+	if net > 0 && net > 4000000000 {
+		return zero, false, it.memError()
+	}
+	var bi big.Int
+	if bi.SetString(string(sig), 10) == nil {
+		return zero, false, nil
+	}
+	if net > 0 {
+		var ten, pw big.Int
+		ten.SetInt64(10)
+		pw.SetInt64(net)
+		var f big.Int
+		f.Exp(ten, pw, nil)
+		var prod big.Int
+		prod.Mul(bi, f)
+		bi.Set(prod)
+	}
+	if neg {
+		var negbi big.Int
+		negbi.Neg(bi)
+		bi.Set(negbi)
+	}
+	return bi, true, nil
+}
+
+func (it *Interp) formatBaseValue(v, radixVal value.Val, hasRadix bool) (value.Val, error) {
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	rounded, err := it.fnRound([]const value.Val{v})
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	radix := value.Val.Int(10)
+	if hasRadix {
+		r2, err := it.fnRound([]const value.Val{radixVal})
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		radix = r2
+	}
+	rF := value.ToFloat(it.store, radix)
+	if math.IsNaN(rF) || rF < 2 || rF > 36 {
+		return value.Val.Undef, new(Error{Code: "D3100", Value: radix, HasValue: true})
+	}
+	base := int(rF)
+	var bi big.Int
+	switch x := rounded.(type) {
+	case value.Int:
+		bi.SetInt64(int64(x))
+	case value.Big:
+		var raw Vec[byte]
+		{
+			bb := it.store.Bytes(x)
+			raw = append(raw, bb...)
+		}
+		conv, ok, cerr := it.decimalToBigIntChecked(raw[:], base)
+		if cerr != nil {
+			return value.Val.Undef, cerr
+		}
+		if !ok {
+			return value.Val.Undef, new(Error{Code: "D3100", Value: radix, HasValue: true})
+		}
+		var tmp big.Int
+		tmp.Set(conv)
+		bi = move tmp
+	case value.Num:
+		f := float64(x)
+		if math.IsNaN(f) {
+			h, err := it.store.PutBytes([]const byte("NaN"))
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		if math.IsInf(f, 0) {
+			s := "Infinity"
+			if f < 0 {
+				s = "-Infinity"
+			}
+			h, err := it.store.PutBytes([]const byte(s))
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		if f == 0 {
+			h, err := it.store.PutBytes([]const byte("0"))
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		if math.Trunc(f) != f {
+			// Should not occur after round; truncate for safety.
+			f = math.Trunc(f)
+		}
+		var bf big.Float
+		bf.SetFloat64(f)
+		ri, _ := bf.Int(&bi)
+		if ri == nil {
+			return value.Val.Undef, new(Error{Code: "D3100", Value: radix, HasValue: true})
+		}
+	default:
+		return value.Val.Undef, new(Error{Code: "D3100", Value: radix, HasValue: true})
+	}
+	s, err := it.bigIntToBaseString(&bi, base)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	h, err := it.store.PutBytes([]const byte(s))
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}

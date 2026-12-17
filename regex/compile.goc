@@ -1,0 +1,380 @@
+package regex
+
+// Bytecode instructions.
+const (
+	opChar uint8 = 1
+	opAny uint8 = 2
+	opClass uint8 = 3
+	opSplit uint8 = 4
+	opJmp uint8 = 5
+	opSaveStart uint8 = 6
+	opSaveEnd uint8 = 7
+	opClear uint8 = 8
+	opAssert uint8 = 9
+	opBackref uint8 = 10
+	opLoopSave uint8 = 11
+	opLoopCheck uint8 = 12
+	opLook uint8 = 13
+	opAccept uint8 = 14
+)
+
+type Inst struct {
+	op    uint8
+	flags uint8
+	x     int
+	y     int
+	r     rune
+	cls   int
+	g     int
+}
+
+const maxProgram = 100000
+
+type Compiler struct {
+	ngroups  int
+	icase    bool
+	capsSlots int
+	numLoops int
+	code     Vec[Inst]
+	err      error
+	hasBackref bool
+	hasLook  bool
+}
+
+func (c *Compiler) emit(in Inst) int {
+	if c.err != nil {
+		return 0
+	}
+	if len(c.code) >= maxProgram {
+		c.err = syntaxErr("regular expression program is too large")
+		return 0
+	}
+	c.code = append(c.code, in)
+	return len(c.code) - 1
+}
+
+func (c *Compiler) collectGroups(p *const Parser, id int, out *Vec[int]) {
+	if c.err != nil || id < 0 || id >= len(p.nodes) {
+		return
+	}
+	nd := p.nodes[id]
+	switch nd.kind {
+	case nkGroup:
+		// Avoid duplicates: a group can only appear in one place, but
+		// collectGroups may be called for nested quantifiers.
+		dup := false
+		for i := 0; i < len(*out); i++ {
+			if (*out)[i] == nd.g {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			*out = append(*out, nd.g)
+		}
+		c.collectGroups(p, nd.child, out)
+	case nkConcat, nkAlt:
+		for i := 0; i < nd.n; i++ {
+			c.collectGroups(p, p.kids[nd.off+i], out)
+		}
+	case nkLook:
+		c.collectGroups(p, nd.child, out)
+	case nkQuant:
+		c.collectGroups(p, nd.child, out)
+	case nkEmpty, nkChar, nkAny, nkClass, nkAssert, nkBackref:
+	default:
+	}
+}
+
+func (c *Compiler) emitClear(gs []const int) {
+	for i := 0; i < len(gs); i++ {
+		c.emit(Inst{op: opClear, g: gs[i]})
+		if c.err != nil {
+			return
+		}
+	}
+}
+
+func (c *Compiler) newLoopSlot() int {
+	slot := c.capsSlots + c.numLoops
+	c.numLoops++
+	return slot
+}
+
+func (c *Compiler) compileStar(p *const Parser, child int, greedy bool, backward bool, gs []const int, slot int) {
+	loopPc := len(c.code)
+	splitPc := c.emit(Inst{op: opSplit})
+	bodyPc := len(c.code)
+	c.emitClear(gs)
+	c.emit(Inst{op: opLoopSave, x: slot})
+	c.compileNode(p, child, backward)
+	c.emit(Inst{op: opLoopCheck, x: slot, y: loopPc})
+	after := len(c.code)
+	if c.err != nil {
+		return
+	}
+	if greedy {
+		c.code[splitPc].x = bodyPc
+		c.code[splitPc].y = after
+	} else {
+		c.code[splitPc].x = after
+		c.code[splitPc].y = bodyPc
+	}
+}
+
+func (c *Compiler) compileQuant(p *const Parser, nd Node, backward bool) {
+	if nd.qmax == 0 {
+		return
+	}
+	if nd.qmin > maxProgram || nd.qmax > maxProgram {
+		c.err = syntaxErr("quantifier is too large")
+		return
+	}
+	var gs Vec[int]
+	c.collectGroups(p, nd.child, &gs)
+	if c.err != nil {
+		return
+	}
+	needLoop := nd.qmax == -1 || nd.qmax > nd.qmin
+	var slot int
+	if needLoop {
+		slot = c.newLoopSlot()
+	}
+	// Mandatory copies.
+	for k := 0; k < nd.qmin; k++ {
+		if c.err != nil {
+			return
+		}
+		c.emitClear(gs[:])
+		c.compileNode(p, nd.child, backward)
+	}
+	if nd.qmax == -1 {
+		if c.err != nil {
+			return
+		}
+		c.compileStar(p, nd.child, nd.greedy, backward, gs[:], slot)
+		return
+	}
+	// Optional copies.
+	for k := nd.qmin; k < nd.qmax; k++ {
+		if c.err != nil {
+			return
+		}
+		splitPc := c.emit(Inst{op: opSplit})
+		bodyPc := len(c.code)
+		c.emitClear(gs[:])
+		c.emit(Inst{op: opLoopSave, x: slot})
+		c.compileNode(p, nd.child, backward)
+		progressPc := c.emit(Inst{op: opLoopCheck, x: slot, y: 0})
+		after := len(c.code)
+		if c.err != nil {
+			return
+		}
+		c.code[progressPc].y = after
+		if nd.greedy {
+			c.code[splitPc].x = bodyPc
+			c.code[splitPc].y = after
+		} else {
+			c.code[splitPc].x = after
+			c.code[splitPc].y = bodyPc
+		}
+	}
+}
+
+func (c *Compiler) compileNode(p *const Parser, id int, backward bool) {
+	if c.err != nil {
+		return
+	}
+	if id < 0 || id >= len(p.nodes) {
+		c.err = syntaxErr("internal: bad node")
+		return
+	}
+	nd := p.nodes[id]
+	switch nd.kind {
+	case nkEmpty:
+		return
+	case nkChar:
+		flags := uint8(0)
+		if c.icase {
+			flags = 1
+		}
+		c.emit(Inst{op: opChar, r: nd.r, flags: flags})
+	case nkAny:
+		c.emit(Inst{op: opAny})
+	case nkClass:
+		c.emit(Inst{op: opClass, cls: nd.cls})
+	case nkAssert:
+		c.emit(Inst{op: opAssert, flags: nd.akind})
+	case nkBackref:
+		c.hasBackref = true
+		flags := uint8(0)
+		if c.icase {
+			flags = 1
+		}
+		if nd.g < 1 || nd.g > c.ngroups {
+			// Out-of-range references match empty.
+			return
+		}
+		c.emit(Inst{op: opBackref, g: nd.g, flags: flags})
+	case nkConcat:
+		if !backward {
+			for i := 0; i < nd.n; i++ {
+				if c.err != nil {
+					return
+				}
+				c.compileNode(p, p.kids[nd.off+i], backward)
+			}
+		} else {
+			for i := nd.n - 1; i >= 0; i-- {
+				if c.err != nil {
+					return
+				}
+				c.compileNode(p, p.kids[nd.off+i], backward)
+			}
+		}
+	case nkAlt:
+		// Disjunction alternatives keep source order in both directions.
+		if nd.n == 0 {
+			return
+		}
+		ends := make(Vec[int], nd.n)
+		for i := 0; i < nd.n; i++ {
+			if c.err != nil {
+				break
+			}
+			var splitPc int = -1
+			if i+1 < nd.n {
+				splitPc = c.emit(Inst{op: opSplit})
+				c.code[splitPc].x = len(c.code)
+			}
+			c.compileNode(p, p.kids[nd.off+i], backward)
+			if i+1 < nd.n {
+				if c.err != nil {
+					break
+				}
+				jmpPc := c.emit(Inst{op: opJmp})
+				c.code[splitPc].y = len(c.code)
+				if c.err != nil {
+					break
+				}
+				ends[i] = jmpPc
+			}
+		}
+		if c.err != nil {
+			return
+		}
+		end := len(c.code)
+		for i := 0; i < nd.n; i++ {
+			if i+1 < nd.n && ends[i] >= 0 && ends[i] < len(c.code) {
+				c.code[ends[i]].x = end
+			}
+		}
+	case nkGroup:
+		if !backward {
+			c.emit(Inst{op: opSaveStart, g: nd.g})
+			c.compileNode(p, nd.child, backward)
+			c.emit(Inst{op: opSaveEnd, g: nd.g})
+		} else {
+			c.emit(Inst{op: opSaveEnd, g: nd.g})
+			c.compileNode(p, nd.child, backward)
+			c.emit(Inst{op: opSaveStart, g: nd.g})
+		}
+	case nkLook:
+		c.hasLook = true
+		flags := uint8(0)
+		if nd.neg {
+			flags |= 1
+		}
+		if nd.behind {
+			flags |= 2
+		}
+		lookPc := c.emit(Inst{op: opLook, flags: flags})
+		if c.err != nil {
+			return
+		}
+		subStart := len(c.code)
+		c.compileNode(p, nd.child, nd.behind)
+		if c.err != nil {
+			return
+		}
+		c.emit(Inst{op: opAccept})
+		if c.err != nil {
+			return
+		}
+		after := len(c.code)
+		c.code[lookPc].x = subStart
+		c.code[lookPc].y = after
+	case nkQuant:
+		c.compileQuant(p, nd, backward)
+	default:
+		c.err = syntaxErr("internal: unknown node kind")
+	}
+}
+
+// Compile compiles a JavaScript regular expression. flags may include i, m,
+// s, u, g and y; g is accepted and ignored.
+func Compile(pattern []const byte, flags []const byte) (Regex, error) {
+	p, perr := parsePattern(pattern, flags)
+	if perr != nil {
+		var zero Regex
+		return move zero, perr
+	}
+	var c Compiler
+	c.ngroups = p.ngroups
+	c.icase = p.flags.icase
+	c.capsSlots = 2 * p.ngroups
+	c.compileNode(&p, p.root, false)
+	if c.err != nil {
+		var zero Regex
+		err := c.err
+		return move zero, err
+	}
+	c.emit(Inst{op: opAccept})
+	if c.err != nil {
+		var zero Regex
+		err := c.err
+		return move zero, err
+	}
+	var re Regex
+	re.code = move c.code
+	re.ngroups = p.ngroups
+	re.numLoops = c.numLoops
+	re.numRegs = c.capsSlots + c.numLoops
+	re.flags = p.flags
+	re.hasBackref = c.hasBackref
+	re.hasLook = c.hasLook
+	re.useMemo = !c.hasBackref && !c.hasLook
+	// Build the split index map and count.
+	var splitIdx Vec[int]
+	for i := 0; i < len(re.code); i++ {
+		if re.code[i].op == opSplit {
+			splitIdx = append(splitIdx, re.numSplits)
+			re.numSplits++
+		} else {
+			splitIdx = append(splitIdx, -1)
+		}
+	}
+	re.splitIndex = move splitIdx
+	// Metadata for the search loop.
+	computeMeta(&p, &re)
+	if re.hasPrefix {
+		m := len(re.prefix)
+		var fail Vec[int]
+		for i := 0; i < m; i++ {
+			fail = append(fail, 0)
+		}
+		k := 0
+		for i := 1; i < m; i++ {
+			for k > 0 && re.prefix[i] != re.prefix[k] {
+				k = fail[k-1]
+			}
+			if re.prefix[i] == re.prefix[k] {
+				k++
+			}
+			fail[i] = k
+		}
+		re.prefixFail = move fail
+	}
+	re.classes = move p.classes
+	return move re, nil
+}

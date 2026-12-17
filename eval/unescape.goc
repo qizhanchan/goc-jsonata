@@ -1,0 +1,116 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/htmlentity"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+type namedEntity struct {
+	name string
+	rep  string
+}
+
+var simpleNamedEntities = []const namedEntity{
+	{"amp", "&"}, {"lt", "<"}, {"gt", ">"}, {"quot", "\""}, {"nbsp", "\u00a0"},
+	{"eacute", "\u00e9"}, {"egrave", "\u00e8"}, {"agrave", "\u00e0"}, {"ccedil", "\u00e7"},
+	{"uuml", "\u00fc"}, {"ouml", "\u00f6"}, {"auml", "\u00e4"}, {"iacute", "\u00ed"},
+	{"oacute", "\u00f3"}, {"uacute", "\u00fa"}, {"ntilde", "\u00f1"}, {"times", "\u00d7"},
+	{"divide", "\u00f7"}, {"euro", "\u20ac"}, {"pound", "\u00a3"}, {"hellip", "\u2026"},
+	{"mdash", "\u2014"}, {"ndash", "\u2013"}, {"lsquo", "\u2018"}, {"rsquo", "\u2019"},
+	{"ldquo", "\u201c"}, {"rdquo", "\u201d"}, {"copy", "\u00a9"}, {"reg", "\u00ae"},
+	{"trade", "\u2122"}, {"deg", "\u00b0"}, {"sect", "\u00a7"}, {"para", "\u00b6"},
+	{"middot", "\u00b7"}, {"laquo", "\u00ab"}, {"raquo", "\u00bb"}, {"cent", "\u00a2"},
+	{"yen", "\u00a5"}, {"bull", "\u2022"}, {"permil", "\u2030"}, {"plusmn", "\u00b1"},
+}
+
+func lookupNamedEntity(name []const byte) (string, bool) {
+	for i := 0; i < len(simpleNamedEntities); i++ {
+		e := simpleNamedEntities[i]
+		if len(name) == len(e.name) {
+			same := true
+			for k := 0; k < len(name); k++ {
+				if name[k] != e.name[k] {
+					same = false
+					break
+				}
+			}
+			if same {
+				return e.rep, true
+			}
+		}
+	}
+	return "", false
+}
+
+// decodeSimpleHtml decodes plain text and common named references. It returns
+// false when numeric or unknown references require the full decoder.
+func decodeSimpleHtml(raw []const byte, out *Vec[byte]) bool {
+	n := len(raw)
+	i := 0
+	for i < n {
+		if raw[i] != '&' {
+			start := i
+			i++
+			for i < n && raw[i] != '&' {
+				i++
+			}
+			*out = append(*out, raw[start:i]...)
+			continue
+		}
+		if i+1 >= n || raw[i+1] == '#' {
+			return false
+		}
+		j := i + 1
+		for j < n && ((raw[j] >= 'a' && raw[j] <= 'z') || (raw[j] >= 'A' && raw[j] <= 'Z') || (raw[j] >= '0' && raw[j] <= '9')) {
+			j++
+		}
+		if j == i+1 || j >= n || raw[j] != ';' {
+			return false
+		}
+		rep, ok := lookupNamedEntity(raw[i+1 : j])
+		if !ok {
+			return false
+		}
+		*out = append(*out, []const byte(rep)...)
+		i = j + 1
+	}
+	return true
+}
+
+func (it *Interp) fnUnescapeHtml(args []const value.Val) (value.Val, error) {
+	if err := it.checkTime(); err != nil {
+		return value.Val.Undef, err
+	}
+	v := argAt(args, 0)
+	s, ok := valStrOf(v)
+	if !ok {
+		return value.Val.Undef, new(Error{Code: "T0410", Value: v, HasValue: true, Index: 1, HasIndex: true})
+	}
+	raw := it.store.Bytes(s)
+	hasAmp := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '&' {
+			hasAmp = true
+			break
+		}
+	}
+	if !hasAmp {
+		return value.Val.Str(s), nil
+	}
+	outp := unsafe.Of(&it.bytesBuf)
+	out := unsafe(outp.Raw())
+	out.Truncate(0)
+	if !decodeSimpleHtml(raw, out) {
+		out.Truncate(0)
+		htmlentity.Decode(raw, out)
+	}
+	if err := it.checkTime(); err != nil {
+		return value.Val.Undef, err
+	}
+	h, err := it.store.PutBytes((*out)[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}

@@ -1,0 +1,336 @@
+// Package format implements XPath F&O formatting and parsing of numbers,
+// integers and date/times, as used by JSONata's $formatNumber,
+// $formatInteger, $parseInteger, $formatDateTime and $parseDateTime.
+//
+// Date/time parsing and formatting use int64 arithmetic and the proleptic
+// Gregorian calendar. A timestamp without a timezone offset is read as UTC
+// (the reference implementation without an explicit timezone used to use the
+// host timezone; reading as UTC is a deliberate difference).
+package format
+
+// Error is a formatting or parsing error. Code is the JSONata error code
+// (D3080..D3142, D3110, D3130..D3136, ...). Value is the text of the
+// offending value when the reference includes one, otherwise empty.
+type Error struct {
+	Code  string
+	Value string
+}
+
+func (e *const Error) Error() string {
+	if e.Value == "" {
+		return e.Code
+	}
+	return e.Code + ": " + e.Value
+}
+
+func errCode(code string) error {
+	return new(Error{Code: code})
+}
+
+func errVal(code string, val []const rune) error {
+	return new(Error{Code: code, Value: runeString(val)})
+}
+
+// NumberOptions overrides the locale-dependent signs of $formatNumber. A
+// zero/empty field uses the default value. The fields correspond to the
+// option object properties decimal-separator, grouping-separator,
+// exponent-separator, infinity, minus-sign, NaN, percent, per-mille,
+// zero-digit, digit and pattern-separator.
+type NumberOptions struct {
+	DecimalSeparator  string
+	GroupingSeparator string
+	ExponentSeparator string
+	Infinity          string
+	MinusSign         string
+	NaN               string
+	Percent           string
+	PerMille          string
+	ZeroDigit         string
+	Digit             string
+	PatternSeparator  string
+}
+
+// DefaultNumberOptions returns the default options.
+func DefaultNumberOptions() NumberOptions {
+	return NumberOptions{
+		DecimalSeparator: ".",
+		GroupingSeparator: ",",
+		ExponentSeparator: "e",
+		Infinity: "Infinity",
+		MinusSign: "-",
+		NaN: "NaN",
+		Percent: "%",
+		PerMille: "\u2030",
+		ZeroDigit: "0",
+		Digit: "#",
+		PatternSeparator: ";",
+	}
+}
+
+func appendRuneWTF8(out *Vec[byte], r rune) {
+	u := int(r)
+	if u < 0 {
+		u = 0xFFFD
+	}
+	if u < 0x80 {
+		*out = append(*out, byte(u))
+		return
+	}
+	if u < 0x800 {
+		*out = append(*out, byte(0xC0|(u>>6)), byte(0x80|(u&0x3F)))
+		return
+	}
+	if u < 0x10000 {
+		*out = append(*out, byte(0xE0|(u>>12)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+		return
+	}
+	*out = append(*out, byte(0xF0|(u>>18)), byte(0x80|((u>>12)&0x3F)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+}
+
+func runesToBytes(rs []const rune) Vec[byte] {
+	var out Vec[byte]
+	for i := 0; i < len(rs); i++ {
+		appendRuneWTF8(&out, rs[i])
+	}
+	return out
+}
+
+func runeString(rs []const rune) string {
+	b := runesToBytes(rs)
+	return string(b[:])
+}
+
+func bytesToRunes(b []const byte) Vec[rune] {
+	var out Vec[rune]
+	i := 0
+	for i < len(b) {
+		r, sz := decodeWTF8(b, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		out = append(out, r)
+		i += sz
+	}
+	return out
+}
+
+func decodeWTF8(b []const byte, i int) (rune, int) {
+	if i >= len(b) {
+		return 0xFFFD, 0
+	}
+	c := b[i]
+	if c < 0x80 {
+		return rune(c), 1
+	}
+	if c == 0xED && i+2 < len(b) && b[i+1] >= 0xA0 && b[i+1] <= 0xBF && b[i+2]&0xC0 == 0x80 {
+		r := (int(c)&0x0F)<<12 | (int(b[i+1])&0x3F)<<6 | int(b[i+2]&0x3F)
+		return rune(r), 3
+	}
+	if c >= 0xC2 && c <= 0xDF && i+1 < len(b) && b[i+1]&0xC0 == 0x80 {
+		r := (int(c)&0x1F)<<6 | int(b[i+1]&0x3F)
+		return rune(r), 2
+	}
+	if c >= 0xE0 && c <= 0xEF && i+2 < len(b) && b[i+1]&0xC0 == 0x80 && b[i+2]&0xC0 == 0x80 {
+		r := (int(c)&0x0F)<<12 | (int(b[i+1])&0x3F)<<6 | int(b[i+2]&0x3F)
+		if r >= 0xD800 && r <= 0xDFFF {
+			return 0xFFFD, 1
+		}
+		return rune(r), 3
+	}
+	if c >= 0xF0 && c <= 0xF4 && i+3 < len(b) && b[i+1]&0xC0 == 0x80 && b[i+2]&0xC0 == 0x80 && b[i+3]&0xC0 == 0x80 {
+		r := (int(c)&0x07)<<18 | (int(b[i+1])&0x3F)<<12 | (int(b[i+2])&0x3F)<<6 | int(b[i+3]&0x3F)
+		if r >= 0x10000 && r <= 0x10FFFF {
+			return rune(r), 4
+		}
+	}
+	return 0xFFFD, 1
+}
+
+func indexRune(s []const rune, r rune) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == r {
+			return i
+		}
+	}
+	return -1
+}
+
+func indexRuneFrom(s []const rune, r rune, from int) int {
+	if from < 0 {
+		from = 0
+	}
+	for i := from; i < len(s); i++ {
+		if s[i] == r {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastIndexRune(s []const rune, r rune) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == r {
+			return i
+		}
+	}
+	return -1
+}
+
+func containsRune(s []const rune, r rune) bool {
+	return indexRune(s, r) != -1
+}
+
+func containsSeq(s []const rune, pat []const rune) bool {
+	if len(pat) == 0 {
+		return true
+	}
+	if len(pat) > len(s) {
+		return false
+	}
+	for i := 0; i+len(pat) <= len(s); i++ {
+		ok := true
+		for k := 0; k < len(pat); k++ {
+			if s[i+k] != pat[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+func indexSeq(s []const rune, pat []const rune) int {
+	if len(pat) == 0 {
+		return 0
+	}
+	if len(pat) > len(s) {
+		return -1
+	}
+	for i := 0; i+len(pat) <= len(s); i++ {
+		ok := true
+		for k := 0; k < len(pat); k++ {
+			if s[i+k] != pat[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i
+		}
+	}
+	return -1
+}
+
+func lastIndexSeq(s []const rune, pat []const rune) int {
+	if len(pat) == 0 {
+		return len(s)
+	}
+	if len(pat) > len(s) {
+		return -1
+	}
+	for i := len(s) - len(pat); i >= 0; i-- {
+		ok := true
+		for k := 0; k < len(pat); k++ {
+			if s[i+k] != pat[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i
+		}
+	}
+	return -1
+}
+
+func copyRunes(s []const rune) Vec[rune] {
+	var out Vec[rune]
+	out = append(out, s...)
+	return out
+}
+
+// subClamped returns s[a:b] with JavaScript substring's clamping of negative
+// and out-of-range indices.
+func subClamped(s []const rune, a, b int) []const rune {
+	if a < 0 {
+		a = 0
+	}
+	if b < 0 {
+		b = 0
+	}
+	if a > len(s) {
+		a = len(s)
+	}
+	if b > len(s) {
+		b = len(s)
+	}
+	if a > b {
+		a = b
+	}
+	return s[a:b]
+}
+
+func insertRunes(dst *Vec[rune], pos int, ins []const rune) {
+	if len(ins) == 0 {
+		return
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	if pos > len(*dst) {
+		pos = len(*dst)
+	}
+	n := len(*dst)
+	for i := 0; i < len(ins); i++ {
+		*dst = append(*dst, 0)
+	}
+	// Shift right.
+	for i := n - 1; i >= pos; i-- {
+		(*dst)[i+len(ins)] = (*dst)[i]
+	}
+	for i := 0; i < len(ins); i++ {
+		(*dst)[pos+i] = ins[i]
+	}
+}
+
+// insertSubstrRune implements the reference's
+// formattedInteger = substr(0, pos) + sep + substr(pos), where JavaScript
+// substr treats a negative start as an offset from the end and a negative
+// length as empty.
+func insertSubstrRune(dst *Vec[rune], pos int, ins rune) {
+	n := len(*dst)
+	var out Vec[rune]
+	if pos >= 0 {
+		cut := pos
+		if cut > n {
+			cut = n
+		}
+		out = append(out, (*dst)[0:cut]...)
+		out = append(out, ins)
+		out = append(out, (*dst)[cut:]...)
+	} else {
+		// substr(0, negative) is empty; substr(negative) starts at len+pos.
+		start := n + pos
+		if start < 0 {
+			start = 0
+		}
+		out = append(out, ins)
+		out = append(out, (*dst)[start:]...)
+	}
+	*dst = move out
+}
+
+func runeSliceEq(a []const rune, b []const rune) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

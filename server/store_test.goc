@@ -1,0 +1,422 @@
+package server
+
+import (
+	"errors"
+	"os"
+	"queue"
+	"strconv"
+	"strings"
+	"testing"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsonata"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "jsonatad-store-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+		panic("unreachable")
+	}
+	return dir
+}
+
+func openTestStore(t *testing.T, dir string, keep, maxExpr int) Store {
+	t.Helper()
+	s, err := OpenStore(dir, keep, maxExpr, 64, NewLogger())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+		panic("unreachable")
+	}
+	return s
+}
+
+func evalCompiled(t *testing.T, comp *const Compiled, input string) string {
+	t.Helper()
+	var sess jsonata.Session
+	var in value.Val = value.Val.Undef
+	if len(input) > 0 {
+		v, err := value.Decode(sess.Store(), []const byte(input))
+		if err != nil {
+			t.Fatalf("Decode input: %v", err)
+		}
+		in = v
+	}
+	res, err := comp.Evaluate(&sess, in, []const jsonata.Binding{}, jsonata.Options{})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	var out Vec[byte]
+	value.Encode(sess.Store(), res, &out)
+	return string(out[:])
+}
+
+func TestValidNameAndEncoding(t *testing.T) {
+	for _, ok := range []string{"a", "Order", "order", "a.b_c-9", strings.Repeat("x", 128)} {
+		if !ValidName(ok) {
+			t.Errorf("ValidName(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", ".", "..", "a/b", "a b", "a\nb", "a%2Fb", "é", strings.Repeat("x", 129), "a-b!"} {
+		if ValidName(bad) {
+			t.Errorf("ValidName(%q) = true", bad)
+		}
+	}
+	a := encodeRuleName("Order")
+	b := encodeRuleName("order")
+	if a == b {
+		t.Fatalf("case variants collide: %q", a)
+	}
+	if strings.ToLower(a) == strings.ToLower(b) {
+		t.Fatalf("case variants collide case-insensitively: %q vs %q", a, b)
+	}
+	for _, name := range []string{"Order", "order", "a.b_c-9", strings.Repeat("Z", 128)} {
+		enc := encodeRuleName(name)
+		if len(enc) > 128 {
+			t.Errorf("encoded name too long: %d", len(enc))
+		}
+		dec, ok := decodeRuleName(enc)
+		if !ok || dec != name {
+			t.Errorf("decodeRuleName(%q) = %q,%v; want %q", enc, dec, ok, name)
+		}
+	}
+}
+
+func mustPut(t *testing.T, st *const Store, name, expr string) int64 {
+	t.Helper()
+	v, err := st.Put(name, []const byte(expr))
+	if err != nil {
+		t.Fatalf("Put(%q,%q): %v", name, expr, err)
+		return 0
+	}
+	return v
+}
+
+func expectPutError(t *testing.T, st *const Store, name, expr string, want error, wantCode string) {
+	t.Helper()
+	_, err := st.Put(name, []const byte(expr))
+	if err == nil {
+		t.Fatalf("Put(%q,%q) succeeded, want error", name, expr)
+	}
+	if want != nil && !errors.Is(err, want) {
+		t.Fatalf("Put(%q,%q) error = %v, want %v", name, expr, err, want)
+	}
+	if wantCode != "" && jsonata.ErrorCode(err) != wantCode {
+		t.Fatalf("Put(%q,%q) code = %q, want %q", name, expr, jsonata.ErrorCode(err), wantCode)
+	}
+}
+
+func TestStoreVersionsAndIdempotent(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	st := openTestStore(t, dir, 20, 1<<20)
+	expectPutError(t, &st, "..", "1", ErrInvalidName, "")
+	expectPutError(t, &st, "a/b", "1", ErrInvalidName, "")
+	expectPutError(t, &st, "", "1", ErrInvalidName, "")
+	expectPutError(t, &st, strings.Repeat("a", 129), "1", ErrInvalidName, "")
+	if v1 := mustPut(t, &st, "r1", "a + 1"); v1 != 1 {
+		t.Fatalf("first version = %d", v1)
+	}
+	if v1b := mustPut(t, &st, "r1", "a + 1"); v1b != 1 {
+		t.Fatalf("idempotent version = %d", v1b)
+	}
+	if v2 := mustPut(t, &st, "r1", "a + 2"); v2 != 2 {
+		t.Fatalf("second version = %d", v2)
+	}
+	got, ok := st.Get("r1", 0)
+	if !ok || got.Version != 2 || got.Expression != "a + 2" {
+		t.Fatalf("Get latest = %+v,%v", got, ok)
+	}
+	got1, ok := st.Get("r1", 1)
+	if !ok || got1.Version != 1 || got1.Expression != "a + 1" {
+		t.Fatalf("Get v1 = %+v,%v", got1, ok)
+	}
+	if _, ok := st.Get("r1", 99); ok {
+		t.Fatalf("Get missing version succeeded")
+	}
+	// Compile failure does not change latest.
+	_, cerr := st.Put("r1", []const byte("1 +"))
+	if cerr == nil {
+		t.Fatalf("bad compile succeeded")
+	}
+	if jsonata.ErrorCode(cerr) == "" {
+		t.Fatalf("bad compile has no JSONata error code: %v", cerr)
+	}
+	got, ok = st.Get("r1", 0)
+	if !ok || got.Version != 2 || got.Expression != "a + 2" {
+		t.Fatalf("failed compile changed rule: %+v,%v", got, ok)
+	}
+	// Case variants are distinct rules.
+	if v := mustPut(t, &st, "Order", "1"); v != 1 {
+		t.Fatalf("Order version = %d", v)
+	}
+	if v := mustPut(t, &st, "order", "2"); v != 1 {
+		t.Fatalf("order version = %d", v)
+	}
+	infos := st.List()
+	if len(infos) != 3 {
+		t.Fatalf("List len = %d (%+v)", len(infos), infos)
+	}
+	if _, err := os.Stat(st.versionPath("Order", 1)); err != nil {
+		t.Fatalf("Order file: %v", err)
+	}
+	if _, err := os.Stat(st.versionPath("order", 1)); err != nil {
+		t.Fatalf("order file: %v", err)
+	}
+}
+
+func TestStorePruningReloadAndCorrupt(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	st := openTestStore(t, dir, 2, 1<<20)
+	for i := 1; i <= 3; i++ {
+		if v := mustPut(t, &st, "r", "a + "+strconv.Itoa(i)); v != int64(i) {
+			t.Fatalf("Put %d = %d", i, v)
+		}
+	}
+	// keep=2: versions 2 and 3 kept, version 1 pruned.
+	if _, ok := st.Get("r", 1); ok {
+		t.Fatalf("version 1 not pruned in memory")
+	}
+	if _, err := os.Stat(st.versionPath("r", 1)); !os.IsNotExist(err) {
+		t.Fatalf("version 1 file still exists: %v", err)
+	}
+	if got, ok := st.Get("r", 0); !ok || got.Version != 3 {
+		t.Fatalf("latest after prune = %+v,%v", got, ok)
+	}
+	// Add a corrupt version file and a leftover temporary file.
+	ruleDir := st.ruleDir("r")
+	if err := os.WriteFile(ruleDir+"/4.json", "{bad", 0644); err != nil {
+		t.Fatalf("write corrupt: %v", err)
+	}
+	if err := os.WriteFile(ruleDir+"/.tmp-leftover", "junk", 0644); err != nil {
+		t.Fatalf("write temp: %v", err)
+	}
+	// Reload: broken 4.json skipped, temp ignored, latest remains 3.
+	st2 := openTestStore(t, dir, 2, 1<<20)
+	got, ok := st2.Get("r", 0)
+	if !ok || got.Version != 3 || got.Expression != "a + 3" {
+		t.Fatalf("reload latest = %+v,%v", got, ok)
+	}
+	if _, ok := st2.Get("r", 4); ok {
+		t.Fatalf("corrupt version 4 loaded")
+	}
+	if _, ok := st2.Get("r", 2); !ok {
+		t.Fatalf("version 2 missing after reload")
+	}
+	// The skipped version number is not reused.
+	if vnext := mustPut(t, &st2, "r", "a + 5"); vnext != 5 {
+		t.Fatalf("next version = %d", vnext)
+	}
+}
+
+func TestStoreSnapshotAcrossReplaceAndDelete(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	st := openTestStore(t, dir, 20, 1<<20)
+	mustPut(t, &st, "snap", "a + 1")
+	comp, ok := st.Acquire("snap", 0)
+	if !ok {
+		t.Fatalf("Acquire failed")
+	}
+	mustPut(t, &st, "snap", "a + 100")
+	if got := evalCompiled(t, &comp, `{"a":1}`); got != "2" {
+		t.Fatalf("snapshot after replace = %s", got)
+	}
+	deleted, err := st.Delete("snap")
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if !deleted {
+		t.Fatalf("Delete returned false")
+	}
+	if got := evalCompiled(t, &comp, `{"a":1}`); got != "2" {
+		t.Fatalf("snapshot after delete = %s", got)
+	}
+	if st.Exists("snap") {
+		t.Fatalf("deleted rule still exists")
+	}
+	if _, ok := st.Acquire("snap", 0); ok {
+		t.Fatalf("Acquire deleted succeeded")
+	}
+	if deleted2, _ := st.Delete("snap"); deleted2 {
+		t.Fatalf("second Delete true")
+	}
+	// Delete removed version files but kept the last marker.
+	entries, rerr := os.ReadDir(st.ruleDir("snap"))
+	if rerr != nil {
+		t.Fatalf("ReadDir: %v", rerr)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			t.Fatalf("version file left after delete: %s", e.Name())
+		}
+	}
+	// Re-create does not repeat cached version numbers.
+	if v3 := mustPut(t, &st, "snap", "a + 3"); v3 != 3 {
+		t.Fatalf("re-create version = %d", v3)
+	}
+	// Restart keeps the last marker too.
+	st2 := openTestStore(t, dir, 20, 1<<20)
+	if got, ok := st2.Get("snap", 0); !ok || got.Version != 3 {
+		t.Fatalf("reload re-created = %+v,%v", got, ok)
+	}
+	if deleted, _ := st2.Delete("snap"); !deleted {
+		t.Fatalf("delete reloaded failed")
+	}
+	st3 := openTestStore(t, dir, 20, 1<<20)
+	if v4 := mustPut(t, &st3, "snap", "a + 4"); v4 != 4 {
+		t.Fatalf("version after delete+reload = %d", v4)
+	}
+}
+
+func TestStoreConcurrentPuts(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	st := openTestStore(t, dir, 20, 1<<20)
+	mustPut(t, &st, "conc", "1")
+	q := queue.New[string](4)
+	s := st
+	thread.Parallel(2, func(i int) {
+		expr := "a + 1"
+		if i == 1 {
+			expr = "a + 2"
+		}
+		v, err := s.Put("conc", []const byte(expr))
+		if err != nil {
+			q.Send("err:" + err.Error())
+			return
+		}
+		q.Send(strconv.FormatInt(v, 10))
+	})
+	r1 := q.Recv()
+	r2 := q.Recv()
+	a := r1 ?? ""
+	b := r2 ?? ""
+	if strings.HasPrefix(a, "err") || strings.HasPrefix(b, "err") {
+		t.Fatalf("concurrent Put errors: %q %q", a, b)
+	}
+	if a == b {
+		t.Fatalf("concurrent PUTs returned same version %q", a)
+	}
+	if !((a == "2" && b == "3") || (a == "3" && b == "2")) {
+		t.Fatalf("concurrent versions = %q,%q; want 2 and 3", a, b)
+	}
+	if _, err := os.Stat(st.versionPath("conc", 2)); err != nil {
+		t.Fatalf("version 2 file: %v", err)
+	}
+	if _, err := os.Stat(st.versionPath("conc", 3)); err != nil {
+		t.Fatalf("version 3 file: %v", err)
+	}
+}
+
+func TestStoreOldVersionCacheAndErrors(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	// Cache capacity 1 so eviction is observable.
+	st := openTestStoreCache(t, dir, 20, 1<<20, 1)
+	mustPut(t, &st, "r", "a + 1")
+	mustPut(t, &st, "r", "a + 2")
+	mustPut(t, &st, "r", "a + 3")
+	// Version 1 is old and compiled on demand.
+	c1, err := st.AcquireVersion("r", 1)
+	if err != nil {
+		t.Fatalf("Acquire old 1: %v", err)
+	}
+	if got := evalCompiled(t, &c1, `{"a":1}`); got != "2" {
+		t.Fatalf("old v1 result = %s", got)
+	}
+	// The compiled old version is cached: removing its file does not break a cache hit.
+	if rm := os.Remove(st.versionPath("r", 1)); rm != nil {
+		t.Fatalf("remove v1 file: %v", rm)
+	}
+	c1b, err := st.AcquireVersion("r", 1)
+	if err != nil {
+		t.Fatalf("cached old 1 after file removal: %v", err)
+	}
+	if got := evalCompiled(t, &c1b, `{"a":1}`); got != "2" {
+		t.Fatalf("cached v1 result = %s", got)
+	}
+	// Compiling old v2 evicts v1 (capacity 1); v1's file is gone -> unavailable.
+	if _, err := st.AcquireVersion("r", 2); err != nil {
+		t.Fatalf("Acquire old 2: %v", err)
+	}
+	if _, err := st.AcquireVersion("r", 1); !errors.Is(err, ErrVersionUnavailable) {
+		t.Fatalf("missing old file after eviction err = %v", err)
+	}
+	// GET old text reads from disk directly.
+	rv, gerr := st.GetVersion("r", 2)
+	if gerr != nil || rv.Expression != "a + 2" {
+		t.Fatalf("GetVersion old 2 = %+v,%v", rv, gerr)
+	}
+	// Broken old file: clean error, not a crash.
+	mustPut(t, &st, "b", "1")
+	mustPut(t, &st, "b", "2")
+	if werr := os.WriteFile(st.versionPath("b", 1), "{broken", 0644); werr != nil {
+		t.Fatalf("corrupt old file: %v", werr)
+	}
+	if _, err := st.AcquireVersion("b", 1); !errors.Is(err, ErrVersionUnavailable) {
+		t.Fatalf("broken old compile err = %v", err)
+	}
+	if _, err := st.GetVersion("b", 1); !errors.Is(err, ErrVersionUnavailable) {
+		t.Fatalf("broken old get err = %v", err)
+	}
+	if _, err := st.AcquireVersion("b", 99); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing version err = %v", err)
+	}
+	if !st.VersionExists("b", 0) || !st.VersionExists("b", 2) || !st.VersionExists("b", 1) {
+		t.Fatalf("VersionExists mismatch")
+	}
+	if st.VersionExists("b", 99) || st.VersionExists("nope", 0) {
+		t.Fatalf("VersionExists unexpectedly true")
+	}
+}
+
+func openTestStoreCache(t *testing.T, dir string, keep, maxExpr, cache int) Store {
+	t.Helper()
+	s, err := OpenStore(dir, keep, maxExpr, cache, NewLogger())
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+		panic("unreachable")
+	}
+	return s
+}
+
+func TestStoreOldVersionSingleFlight(t *testing.T) {
+	dir := tempDir(t)
+	defer os.RemoveAll(dir)
+	st := openTestStore(t, dir, 20, 1<<20)
+	mustPut(t, &st, "c", "a + 1")
+	mustPut(t, &st, "c", "a + 2")
+	q := queue.New[string](8)
+	s := st
+	thread.Parallel(4, func(i int) {
+		c, err := s.AcquireVersion("c", 1)
+		if err != nil {
+			q.Send("err:" + err.Error())
+			return
+		}
+		var sess jsonata.Session
+		v, derr := value.Decode(sess.Store(), []const byte(`{"a":1}`))
+		if derr != nil {
+			q.Send("decode")
+			return
+		}
+		res, eerr := c.Evaluate(&sess, v, []const jsonata.Binding{}, jsonata.Options{})
+		if eerr != nil {
+			q.Send("eval:" + eerr.Error())
+			return
+		}
+		var out Vec[byte]
+		value.Encode(sess.Store(), res, &out)
+		q.Send(string(out[:]))
+	})
+	for i := 0; i < 4; i++ {
+		got := q.Recv() ?? ""
+		if got != "2" {
+			t.Fatalf("concurrent old version result = %q", got)
+		}
+	}
+}

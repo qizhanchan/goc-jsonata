@@ -1,0 +1,703 @@
+package eval
+
+import (
+	"errors"
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// ---- keys / lookup -----------------------------------------------------------
+
+func (it *Interp) collectKeys(v value.Val, seen *map[string]bool, order *Vec[string], handles *Vec[value.Str]) {
+	switch x := v.(type) {
+	case value.Obj:
+		cnt := it.store.ObjLenAt(x)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			key := string(it.store.Bytes(e.Key))
+			if !(*seen)[key] {
+				(*seen)[key] = true
+				*order = append(*order, key)
+				*handles = append(*handles, e.Key)
+			}
+		}
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			it.collectKeys(it.store.ArrAt(x, i), seen, order, handles)
+		}
+	default:
+	}
+}
+
+func (it *Interp) fnKeys(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	seen := make(map[string]bool)
+	var order Vec[string]
+	var handles Vec[value.Str]
+	it.collectKeys(v, &seen, &order, &handles)
+	var out Vec[value.Val]
+	if it.isArr(v) {
+		// Keys of arrays are merged; use the object key order from the
+		// collected handles (same as keys of the merge object in reference).
+		for i := 0; i < len(handles); i++ {
+			out = append(out, value.Val.Str(handles[i]))
+		}
+	} else if isObjVal(v) {
+		for i := 0; i < len(handles); i++ {
+			out = append(out, value.Val.Str(handles[i]))
+		}
+	}
+	return it.putSeq(out[:])
+}
+
+// putVals stores the values pushed since base as an array and pops them.
+func (it *Interp) putVals(base int, flags value.ArrFlags) (value.Val, error) {
+	rv, err := it.store.PutArr(it.vals[base:], flags)
+	it.vals.Truncate(base)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) pushVal(v value.Val) {
+	it.vals = append(it.vals, v)
+}
+
+// pushFlat pushes v, or its elements when v is an array.
+func (it *Interp) pushFlat(v value.Val) {
+	switch x := v.(type) {
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			it.vals = append(it.vals, it.store.ArrAt(x, i))
+		}
+	default:
+		it.vals = append(it.vals, v)
+	}
+}
+
+func (it *Interp) putSeq(vals []const value.Val) (value.Val, error) {
+	rv, err := it.store.PutArr(vals, value.FlagSequence)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) fnLookup(args []const value.Val) (value.Val, error) {
+	input := argAt(args, 0)
+	keyVal := argAt(args, 1)
+	if isUndef(input) {
+		return value.Val.Undef, nil
+	}
+	key, ok := valStrOf(keyVal)
+	if !ok {
+		return value.Val.Undef, nil
+	}
+	op := unsafe.Of(&it.bytesBuf)
+	buf := unsafe(op.Raw())
+	buf.Truncate(0)
+	kb := it.store.Bytes(key)
+	*buf = append(*buf, kb...)
+	return it.lookupValue(input, (*buf)[:])
+}
+
+// ---- append / exists / merge / reverse / spread ------------------------------
+
+func (it *Interp) fnAppend(args []const value.Val) (value.Val, error) {
+	a := argAt(args, 0)
+	b := argAt(args, 1)
+	return it.appendVal(a, b)
+}
+
+func (it *Interp) fnExists(args []const value.Val) (value.Val, error) {
+	return value.Val.Bool(!isUndef(argAt(args, 0))), nil
+}
+
+func (it *Interp) fnMerge(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	b := it.store.NewObj()
+	var lastMoment value.Val = value.Val.Undef
+	if it.isArr(v) {
+		cnt := it.store.ArrLen(v)
+		for i := 0; i < cnt; i++ {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			ev := it.store.ArrGet(v, i)
+			if it.isMomentValue(ev) {
+				lastMoment = ev
+				continue
+			}
+			oi, ok := valObjIdxOf(ev)
+			if !ok {
+				continue
+			}
+			ocnt := it.store.ObjLenAt(oi)
+			for j := 0; j < ocnt; j++ {
+				if j&0xFFF == 0 {
+					if err := it.checkTime(); err != nil {
+						return value.Val.Undef, err
+					}
+				}
+				e := it.store.ObjEntryAt(oi, j)
+				if err := b.AddStr(it.store, e.Key, e.Val); err != nil {
+					return value.Val.Undef, it.wrapStoreError(err)
+				}
+			}
+		}
+	} else if oi, ok := valObjIdxOf(v); ok {
+		ocnt := it.store.ObjLenAt(oi)
+		for j := 0; j < ocnt; j++ {
+			if j&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			e := it.store.ObjEntryAt(oi, j)
+			if err := b.AddStr(it.store, e.Key, e.Val); err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+		}
+	}
+	if !isUndef(lastMoment) {
+		return lastMoment, nil
+	}
+	rv, err := it.store.PutObj(&b)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) fnReverse(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	if !it.isArr(v) {
+		return v, nil
+	}
+	cnt := it.store.ArrLen(v)
+	if cnt <= 1 {
+		return v, nil
+	}
+	var out Vec[value.Val]
+	for i := cnt - 1; i >= 0; i-- {
+		if (cnt-1-i)&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		out = append(out, it.store.ArrGet(v, i))
+	}
+	rv, err := it.store.PutArr(out[:], 0)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) spreadInto(v value.Val, out *Vec[value.Val]) error {
+	if err := it.checkTime(); err != nil {
+		return err
+	}
+	switch x := v.(type) {
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			if err := it.spreadInto(it.store.ArrAt(x, i), out); err != nil {
+				return err
+			}
+		}
+	case value.Obj:
+		cnt := it.store.ObjLenAt(x)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			b := it.store.NewObj()
+			if err := b.AddStr(it.store, e.Key, e.Val); err != nil {
+				return it.wrapStoreError(err)
+			}
+			ov, err := it.store.PutObj(&b)
+			if err != nil {
+				return it.wrapStoreError(err)
+			}
+			*out = append(*out, ov)
+		}
+	default:
+		*out = append(*out, v)
+	}
+	return nil
+}
+
+func (it *Interp) fnSpread(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if it.isArr(v) {
+		cnt := it.store.ArrLen(v)
+		var out Vec[value.Val]
+		if err := it.spreadInto(v, &out); err != nil {
+			return value.Val.Undef, err
+		}
+		if len(out) == 0 && cnt == 0 {
+			return it.putSeq(out[:])
+		}
+		rv, err := it.store.PutArr(out[:], 0)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return rv, nil
+	}
+	if _, ok := valObjIdxOf(v); ok {
+		var out Vec[value.Val]
+		if err := it.spreadInto(v, &out); err != nil {
+			return value.Val.Undef, err
+		}
+		return it.putSeq(out[:])
+	}
+	return v, nil
+}
+
+// ---- type / boolean / not / error / assert / clone ---------------------------
+
+func (it *Interp) fnType(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	switch x := v.(type) {
+	case value.Null:
+		return it.putString("null")
+	case value.Str:
+		_ = x
+		return it.putString("string")
+	case value.Bool:
+		_ = x
+		return it.putString("boolean")
+	case value.Arr:
+		_ = x
+		return it.putString("array")
+	case value.Func:
+		if it.isMomentValue(v) {
+			return it.putString("object")
+		}
+		_ = x
+		return it.putString("function")
+	case value.Obj:
+		_ = x
+		return it.putString("object")
+	default:
+	}
+	isnum, err := it.isNumeric(v)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if isnum {
+		return it.putString("number")
+	}
+	return it.putString("object")
+}
+
+func (it *Interp) putString(s string) (value.Val, error) {
+	h, err := it.store.PutBytes([]const byte(s))
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnBoolean(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	b, err := it.booleanValue(v)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return value.Val.Bool(b), nil
+}
+
+func (it *Interp) fnNot(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	b, err := it.booleanValue(v)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return value.Val.Bool(!b), nil
+}
+
+func (it *Interp) fnError(args []const value.Val) (value.Val, error) {
+	msg := "$error() function evaluated"
+	v := argAt(args, 0)
+	if s, ok := valStrOf(v); ok {
+		b := it.store.Bytes(s)
+		if len(b) > 0 {
+			msg = string(b)
+		}
+	}
+	return value.Val.Undef, new(Error{Code: "D3137", RawMessage: msg, HasRawMessage: true})
+}
+
+func (it *Interp) fnAssert(args []const value.Val) (value.Val, error) {
+	cond, _ := valBoolOf(argAt(args, 0))
+	if !cond {
+		msg := "$assert() statement failed"
+		v := argAt(args, 1)
+		if s, ok := valStrOf(v); ok {
+			b := it.store.Bytes(s)
+			if len(b) > 0 {
+				msg = string(b)
+			}
+		}
+		return value.Val.Undef, new(Error{Code: "D3141", RawMessage: msg, HasRawMessage: true})
+	}
+	return value.Val.Undef, nil
+}
+
+func (it *Interp) fnClone(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	return it.cloneVal(v)
+}
+
+// ---- eval --------------------------------------------------------------------
+
+func (it *Interp) fnEval(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	exprVal := argAt(args, 0)
+	if isUndef(exprVal) {
+		return value.Val.Undef, nil
+	}
+	es, _ := valStrOf(exprVal)
+	var src Vec[byte]
+	if it.isArr(input) && !it.carr(input) {
+		// handled below via focus
+	}
+	inputFor := input
+	focus := argAt(args, 1)
+	if !isUndef(focus) {
+		inputFor = focus
+		if it.isArr(inputFor) && !it.carr(inputFor) {
+			wv, err := it.store.PutArr([]const value.Val{inputFor}, value.FlagSequence|value.FlagOuterWrapper)
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			inputFor = wv
+		}
+	}
+	src = append(src, it.store.Bytes(es)...)
+	progId, cerr := it.compileEval(src[:])
+	if cerr != nil {
+		if ee := asEvalErr(cerr); ee != nil && (ee.Code == "D1011" || ee.Code == "D1012" || ee.Code == "U1002" || ee.Code == "U1003") {
+			return value.Val.Undef, cerr
+		}
+		msg := cerr.Error()
+		if pe := errors.As[parser.Error](cerr); pe != nil {
+			msg = parserErrMessage(pe)
+		}
+		mh, err := it.store.PutBytes([]const byte(msg))
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return value.Val.Undef, new(Error{Code: "D3120", Value: value.Val.Str(mh), HasValue: true})
+	}
+	h := it.evalProgs[int(progId-1)]
+	ep := &*h
+	res, err := it.evaluate(&ep.Prog, progId, ep.Prog.Root, inputFor, env)
+	if err != nil {
+		if ee := asEvalErr(err); ee != nil && (ee.Code == "D1011" || ee.Code == "D1012" || ee.Code == "U1002" || ee.Code == "U1003") {
+			return value.Val.Undef, err
+		}
+		err = it.withMessage(err)
+		msg := err.Error()
+		if ee := asEvalErr(err); ee != nil {
+			msg = ee.Message
+		}
+		mh, perr := it.store.PutBytes([]const byte(msg))
+		if perr != nil {
+			return value.Val.Undef, it.wrapStoreError(perr)
+		}
+		return value.Val.Undef, new(Error{Code: "D3121", Value: value.Val.Str(mh), HasValue: true})
+	}
+	return res, nil
+}
+
+// ---- distinct / sort / shuffle -----------------------------------------------
+
+func hashMix(h uint64, v uint64) uint64 {
+	h ^= v + 0x9E3779B97F4A7C15 + (h << 6) + (h >> 2)
+	return h
+}
+
+func hashBytes64(b []const byte) uint64 {
+	var h uint64 = 1469598103934665603
+	for i := 0; i < len(b); i++ {
+		h ^= uint64(b[i])
+		h *= 1099511628211
+	}
+	return h
+}
+
+func (it *Interp) hashVal(v value.Val) uint64 {
+	switch x := v.(type) {
+	case value.Undef:
+		return 1
+	case value.Null:
+		return 2
+	case value.Bool:
+		if bool(x) {
+			return 4
+		}
+		return 3
+	case value.Int:
+		return hashMix(5, uint64(int64(x)))
+	case value.Num:
+		f := float64(x)
+		if math.Trunc(f) == f && math.Abs(f) <= 9007199254740992.0 {
+			return hashMix(5, uint64(int64(f)))
+		}
+		return hashMix(6, math.Float64bits(f))
+	case value.Big:
+		b := it.store.Bytes(x)
+		return hashMix(7, hashBytes64(b))
+	case value.Str:
+		b := it.store.Bytes(x)
+		return hashMix(8, hashBytes64(b))
+	case value.Arr:
+		h := uint64(9)
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			h = hashMix(h, it.hashVal(it.store.ArrAt(x, i)))
+		}
+		return h
+	case value.Obj:
+		h := uint64(10)
+		cnt := it.store.ObjLenAt(x)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			kh := hashBytes64(it.store.Bytes(e.Key))
+			vh := it.hashVal(e.Val)
+			h ^= hashMix(kh, vh)
+		}
+		return h
+	case value.Func:
+		rec, ok := it.funcRec(v)
+		if ok && rec.Kind == FnMoment {
+			return it.momentHash(it.moments[int(rec.Off)])
+		}
+		if ok && rec.Kind == FnMomentMethod {
+			return hashMix(13, uint64(rec.Method))
+		}
+		return hashMix(11, uint64(uint32(x)))
+	}
+	return 0
+}
+
+type distinctNode struct {
+	val  value.Val
+	next int
+}
+
+func (it *Interp) fnDistinct(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	if !it.isArr(v) {
+		return v, nil
+	}
+	cnt := it.store.ArrLen(v)
+	if cnt <= 1 {
+		return v, nil
+	}
+	if cnt <= 64 {
+		var table [128]int32
+		for i := 0; i < len(table); i++ {
+			table[i] = -1
+		}
+		base := len(it.vals)
+		nodeCount := 0
+		for i := 0; i < cnt; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			item := it.store.ArrGet(v, i)
+			h := it.hashVal(item)
+			slot := int(h) & 127
+			found := false
+			for table[slot] >= 0 {
+				idx := int(table[slot])
+				if it.valEqual(it.vals[base+idx], item) {
+					found = true
+					break
+				}
+				slot = (slot + 1) & 127
+			}
+			if found {
+				continue
+			}
+			table[slot] = int32(nodeCount)
+			nodeCount++
+			it.pushVal(item)
+		}
+		flags := value.ArrFlags(0)
+		if it.carr(v) {
+			flags |= value.FlagSequence
+		}
+		return it.putVals(base, flags)
+	}
+	heads := make(map[uint64]int)
+	var nodes Vec[distinctNode]
+	var out Vec[value.Val]
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		item := it.store.ArrGet(v, i)
+		h := it.hashVal(item)
+		found := false
+		idx := -1
+		if head, ok := heads[h]; ok {
+			idx = head
+		}
+		for idx >= 0 {
+			if it.valEqual(nodes[idx].val, item) {
+				found = true
+				break
+			}
+			idx = nodes[idx].next
+		}
+		if found {
+			continue
+		}
+		ni := len(nodes)
+		nodes = append(nodes, distinctNode{val: item, next: -1})
+		if head, ok := heads[h]; ok {
+			nodes[ni].next = head
+		}
+		heads[h] = ni
+		out = append(out, item)
+	}
+	flags := value.ArrFlags(0)
+	if it.carr(v) {
+		flags |= value.FlagSequence
+	}
+	rv, err := it.store.PutArr(out[:], flags)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+// compareSortApply invokes a comparator function and returns its JS truthiness.
+func (it *Interp) comparatorResult(comp value.Val, a, b value.Val, env uint32) (bool, error) {
+	var args [2]value.Val
+	args[0] = a
+	args[1] = b
+	rb := it.beginRollback()
+	res, err := it.apply(comp, args[:], value.Val.Undef, env, "", false, 0, false)
+	if err != nil {
+		it.endRollback(rb, false)
+		return false, err
+	}
+	truth, terr := it.jsTruthy(res)
+	if terr != nil {
+		it.endRollback(rb, false)
+		return false, terr
+	}
+	it.endRollback(rb, true)
+	return truth, nil
+}
+
+func (it *Interp) fnSort(args []const value.Val, env uint32) (value.Val, error) {
+	arr := argAt(args, 0)
+	if isUndef(arr) {
+		return value.Val.Undef, nil
+	}
+	if !it.isArr(arr) {
+		return arr, nil
+	}
+	cnt := it.store.ArrLen(arr)
+	if cnt <= 1 {
+		return arr, nil
+	}
+	s := sorter{comp: argAt(args, 1), env: env}
+	if isUndef(s.comp) {
+		numbers, err := it.isArrayOfNumbers(arr)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		s.strings = !numbers
+		if !numbers && !it.isArrayOfStrings(arr) {
+			return value.Val.Undef, new(Error{Code: "D3070", Index: 1, HasIndex: true})
+		}
+	}
+	base := len(it.vals)
+	it.pushFlat(arr)
+	if err := it.sortVals(&s, base, cnt); err != nil {
+		return value.Val.Undef, err
+	}
+	return it.putVals(base, 0)
+}
+
+func (it *Interp) fnShuffle(args []const value.Val) (value.Val, error) {
+	arr := argAt(args, 0)
+	if isUndef(arr) {
+		return value.Val.Undef, nil
+	}
+	if !it.isArr(arr) {
+		return arr, nil
+	}
+	cnt := it.store.ArrLen(arr)
+	if cnt <= 1 {
+		return arr, nil
+	}
+	result := make(Vec[value.Val], cnt)
+	for i := 0; i < cnt; i++ {
+		result[i] = value.Val.Undef
+	}
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		j := int(math.Floor(it.nextRandom() * float64(i+1)))
+		if j < 0 {
+			j = 0
+		}
+		if j > i {
+			j = i
+		}
+		if i != j {
+			result[i] = result[j]
+		}
+		result[j] = it.store.ArrGet(arr, i)
+	}
+	rv, err := it.store.PutArr(result[:], 0)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+// helpers for parser errors used by $eval
+func intStr(n int) string {
+	return strconv.Itoa(n)
+}

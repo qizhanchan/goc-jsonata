@@ -1,0 +1,271 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// groupEntry collects the items of one key while an object is constructed.
+type groupEntry struct {
+	key       value.Str
+	hash      uint32
+	exprIndex int32
+	data      value.Val // the first defined item
+	head      int32     // further items in Interp.gitems, -1 when none
+	tail      int32
+	next      int32 // next entry of the same bucket, relative to the table
+}
+
+type groupItem struct {
+	val  value.Val
+	next int32
+}
+
+// groupTable maps keys to entries on the Interp's group stack. Tables nest
+// like calls do.
+type groupTable struct {
+	base    int // first entry in Interp.groups
+	items   int
+	heads   int // start of the bucket array in Interp.gheads
+	headsAt int // first bucket array, where the stack goes back to
+	buckets int // 0 while a linear search is enough
+}
+
+const groupLinearMax = 12
+
+func (it *Interp) groupOpen() groupTable {
+	return groupTable{base: len(it.groups), items: len(it.gitems), headsAt: len(it.gheads)}
+}
+
+func (it *Interp) groupClose(g *const groupTable) {
+	it.groups.Truncate(g.base)
+	it.gitems.Truncate(g.items)
+	it.gheads.Truncate(g.headsAt)
+}
+
+func (it *Interp) groupLen(g *const groupTable) int {
+	return len(it.groups) - g.base
+}
+
+// groupFind returns the index of key's entry in Interp.groups, or -1.
+func (it *Interp) groupFind(g *const groupTable, hash uint32, key value.Str) int {
+	if g.buckets == 0 {
+		for i := g.base; i < len(it.groups); i++ {
+			if it.groups[i].hash == hash && it.store.StrEqual(it.groups[i].key, key) {
+				return i
+			}
+		}
+		return -1
+	}
+	i := it.gheads[g.heads+int(hash)&(g.buckets-1)]
+	for i >= 0 {
+		e := &it.groups[g.base+int(i)]
+		if e.hash == hash && it.store.StrEqual(e.key, key) {
+			return g.base + int(i)
+		}
+		i = e.next
+	}
+	return -1
+}
+
+func (it *Interp) groupAdd(g *groupTable, hash uint32, key value.Str, exprIndex int, item value.Val) {
+	n := it.groupLen(g)
+	it.groups = append(it.groups, groupEntry{key: key, hash: hash, exprIndex: int32(exprIndex), data: item, head: -1, tail: -1, next: -1})
+	n++
+	if n <= groupLinearMax {
+		return
+	}
+	if n > g.buckets*2 {
+		// A larger bucket array goes on top; the old one stays until the end.
+		g.buckets = n * 8
+		for g.buckets&(g.buckets-1) != 0 {
+			g.buckets &= g.buckets - 1
+		}
+		g.heads = len(it.gheads)
+		for i := 0; i < g.buckets; i++ {
+			it.gheads = append(it.gheads, -1)
+		}
+		for i := 0; i < n; i++ {
+			it.groupLink(g, i)
+		}
+		return
+	}
+	it.groupLink(g, n-1)
+}
+
+func (it *Interp) groupLink(g *const groupTable, rel int) {
+	slot := g.heads + int(it.groups[g.base+rel].hash)&(g.buckets-1)
+	it.groups[g.base+rel].next = it.gheads[slot]
+	it.gheads[slot] = int32(rel)
+}
+
+func (it *Interp) groupAppend(at int, item value.Val) {
+	if isUndef(item) {
+		return
+	}
+	if isUndef(it.groups[at].data) {
+		it.groups[at].data = item
+		return
+	}
+	idx := int32(len(it.gitems))
+	it.gitems = append(it.gitems, groupItem{val: item, next: -1})
+	if tail := it.groups[at].tail; tail >= 0 {
+		it.gitems[int(tail)].next = idx
+	} else {
+		it.groups[at].head = idx
+	}
+	it.groups[at].tail = idx
+}
+
+// groupData returns the single item of an entry, or an array of all its items
+// with array items flattened.
+func (it *Interp) groupData(at int) (value.Val, error) {
+	data := it.groups[at].data
+	i := it.groups[at].head
+	if i < 0 {
+		return data, nil
+	}
+	base := len(it.vals)
+	it.pushFlat(data)
+	for i >= 0 {
+		it.pushFlat(it.gitems[int(i)].val)
+		i = it.gitems[int(i)].next
+	}
+	return it.putVals(base, 0)
+}
+
+// reduceTupleStream mirrors the reference's reduceTupleStream and returns
+// the merged '@' context plus the frame built from the other properties.
+func (it *Interp) reduceTupleStream(data value.Val, env uint32) (value.Val, uint32, error) {
+	g := it.groupOpen()
+	switch x := data.(type) {
+	case value.Arr:
+		cnt := it.store.ArrLenAt(x)
+		for i := 0; i < cnt; i++ {
+			it.groupTuple(&g, it.store.ArrAt(x, i))
+		}
+	default:
+		it.groupTuple(&g, data)
+	}
+	context := value.Val.Undef
+	frame := it.newFrame(env)
+	n := it.groupLen(&g)
+	for i := 0; i < n; i++ {
+		dv, err := it.groupData(g.base + i)
+		if err != nil {
+			return value.Val.Undef, 0, err
+		}
+		key := it.groups[g.base+i].key
+		if it.store.StrEqual(key, it.atKey) {
+			context = dv
+			continue
+		}
+		sym := it.internSymStr(key)
+		it.bindSym(frame, sym, dv)
+	}
+	it.groupClose(&g)
+	return context, frame, nil
+}
+
+func (it *Interp) groupTuple(g *groupTable, tuple value.Val) {
+	switch x := tuple.(type) {
+	case value.Obj:
+		n := it.store.ObjLenAt(x)
+		for k := 0; k < n; k++ {
+			e := it.store.ObjEntryAt(x, k)
+			if at := it.groupFind(g, e.Hash, e.Key); at >= 0 {
+				it.groupAppend(at, e.Val)
+			} else {
+				it.groupAdd(g, e.Hash, e.Key, 0, e.Val)
+			}
+		}
+	default:
+	}
+}
+
+// evalGroup builds an object from key/value expression pairs, evaluated for
+// every item of input and grouped by key.
+func (it *Interp) evalGroup(prog *const parser.Program, progId uint32, pairsId parser.ListId, pos int, input value.Val, env uint32) (value.Val, error) {
+	pairs := it.pairList(prog, pairsId)
+	isArr := it.isArr(input)
+	reduce := isArr && it.flag(input, value.FlagTupleStream)
+	items := 1
+	if isArr {
+		items = it.store.ArrLen(input)
+		if items == 0 && !reduce {
+			items = 1
+		}
+	}
+	hasPos := pos != int(parser.NoPos) && pos >= 0
+	g := it.groupOpen()
+	for i := 0; i < items; i++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		item := input
+		if isArr {
+			item = it.store.ArrGet(input, i) // undefined when empty
+		}
+		ctx := item
+		itemEnv := env
+		if reduce {
+			ctx, _ = it.tupleGet(item, "@")
+			itemEnv = it.frameFromTuple(env, item)
+		}
+		for p := 0; p < len(pairs); p++ {
+			kv, err := it.evaluate(prog, progId, pairs[p].Key, ctx, itemEnv)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if isUndef(kv) {
+				continue
+			}
+			key, isStr := valStrOf(kv)
+			if !isStr {
+				return value.Val.Undef, new(Error{Code: "T1003", Position: pos, HasPosition: hasPos, Value: kv, HasValue: true})
+			}
+			kb := it.store.Bytes(key)
+			if bytesEqLiteral(kb, "_jsonata_lambda") || bytesEqLiteral(kb, "_jsonata_function") {
+				return value.Val.Undef, new(Error{Code: "D1013", Position: pos, HasPosition: hasPos, Value: kv, HasValue: true})
+			}
+			hash := value.HashBytes(kb)
+			at := it.groupFind(&g, hash, key)
+			if at < 0 {
+				it.groupAdd(&g, hash, key, p, item)
+				continue
+			}
+			if int(it.groups[at].exprIndex) != p {
+				return value.Val.Undef, new(Error{Code: "D1009", Position: pos, HasPosition: hasPos, Value: kv, HasValue: true})
+			}
+			it.groupAppend(at, item)
+		}
+	}
+	result := it.store.NewObj()
+	n := it.groupLen(&g)
+	for i := 0; i < n; i++ {
+		ctx, err := it.groupData(g.base + i)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		itemEnv := env
+		if reduce {
+			ctx, itemEnv, err = it.reduceTupleStream(ctx, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		val, err := it.evaluate(prog, progId, pairs[int(it.groups[g.base+i].exprIndex)].Val, ctx, itemEnv)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !isUndef(val) {
+			result.AddNew(it.store, it.groups[g.base+i].key, it.groups[g.base+i].hash, val)
+		}
+	}
+	it.groupClose(&g)
+	out, err := it.store.PutObj(&result)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return out, nil
+}

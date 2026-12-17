@@ -1,0 +1,1823 @@
+package moment
+
+import "strconv"
+
+const (
+	fYear = 0
+	fMonth = 1
+	fDate = 2
+	fHour = 3
+	fMinute = 4
+	fSecond = 5
+	fMs = 6
+)
+
+type parseState struct {
+	a       [7]int64
+	set     [7]bool
+	anySet  bool
+	empty   bool
+	overflow bool
+	overflowDayOfYear bool
+	overflowWeeks bool
+	overflowWeekday bool
+	weekdayMismatch bool
+	invalidMonth bool
+	invalidWeekday bool
+	meridiem string
+	hasMeridiem bool
+	bigHour bool
+	useUTC bool
+	tzm int64
+	hasTzm bool
+	hasD bool
+	dMs int64
+	// week info
+	hasWeek bool
+	hasWW bool
+	wW int64
+	hasw bool
+	ww int64
+	hasGG bool
+	wGG int64
+	hasgg bool
+	wgg int64
+	hasE bool
+	wE int64
+	hase bool
+	we int64
+	hasd bool
+	wd int64
+	dayOfYear int64
+	hasDayOfYear bool
+	arraySet bool
+	era string
+	hasEra bool
+}
+
+type matchSpan struct {
+	ok     bool
+	start  int
+	length int
+}
+
+func noMatch() matchSpan { return matchSpan{ok: false} }
+
+func isDigitAt(b []const byte, i int) bool {
+	return i >= 0 && i < len(b) && b[i] >= '0' && b[i] <= '9'
+}
+
+func findDigits(rest []const byte, minD, maxD int, allowSign bool) matchSpan {
+	n := len(rest)
+	i := 0
+	for i < n {
+		if allowSign && (rest[i] == '+' || rest[i] == '-') {
+			if i+1 < n && rest[i+1] >= '0' && rest[i+1] <= '9' {
+				start := i
+				j := i + 1
+				count := 0
+				for j < n && rest[j] >= '0' && rest[j] <= '9' && (maxD == 0 || count < maxD) {
+					j++
+					count++
+				}
+				if count >= minD {
+					return matchSpan{ok: true, start: start, length: j - start}
+				}
+			}
+			i++
+			continue
+		}
+		if rest[i] >= '0' && rest[i] <= '9' {
+			start := i
+			j := i
+			count := 0
+			for j < n && rest[j] >= '0' && rest[j] <= '9' && (maxD == 0 || count < maxD) {
+				j++
+				count++
+			}
+			if count >= minD {
+				return matchSpan{ok: true, start: start, length: j - start}
+			}
+			i++
+			continue
+		}
+		i++
+	}
+	return noMatch()
+}
+
+func findTimestamp(rest []const byte) matchSpan {
+	n := len(rest)
+	i := 0
+	for i < n {
+		start := i
+		j := i
+		if allowSignHere(rest, i) {
+			if rest[i] == '+' || rest[i] == '-' {
+				j = i + 1
+			}
+		}
+		digStart := j
+		for j < n && rest[j] >= '0' && rest[j] <= '9' {
+			j++
+		}
+		if j > digStart {
+			// optional . followed by 1..3 digits
+			if j+1 < n && rest[j] == '.' && rest[j+1] >= '0' && rest[j+1] <= '9' {
+				j++
+				c := 0
+				for j < n && rest[j] >= '0' && rest[j] <= '9' && c < 3 {
+					j++
+					c++
+				}
+			}
+			return matchSpan{ok: true, start: start, length: j - start}
+		}
+		i++
+	}
+	return noMatch()
+}
+
+func allowSignHere(rest []const byte, i int) bool {
+	if i >= len(rest) {
+		return false
+	}
+	if rest[i] != '+' && rest[i] != '-' {
+		return false
+	}
+	return i+1 < len(rest) && rest[i+1] >= '0' && rest[i+1] <= '9'
+}
+
+func findShortOffset(rest []const byte) matchSpan {
+	n := len(rest)
+	i := 0
+	for i < n {
+		if rest[i] == 'Z' {
+			return matchSpan{ok: true, start: i, length: 1}
+		}
+		if (rest[i] == '+' || rest[i] == '-') && i+2 < n && rest[i+1] >= '0' && rest[i+1] <= '9' && rest[i+2] >= '0' && rest[i+2] <= '9' {
+			j := i + 3
+			if j+1 < n && rest[j] == ':' && rest[j+1] >= '0' && rest[j+1] <= '9' && j+2 >= 0 && j+2 < n && rest[j+2] >= '0' && rest[j+2] <= '9' {
+				j += 3
+			} else if j+1 < n && rest[j] >= '0' && rest[j] <= '9' && rest[j+1] >= '0' && rest[j+1] <= '9' {
+				j += 2
+			}
+			return matchSpan{ok: true, start: i, length: j - i}
+		}
+		i++
+	}
+	return noMatch()
+}
+
+func isWordLetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'' || c >= 0x80
+}
+
+func findWord(rest []const byte) matchSpan {
+	n := len(rest)
+	i := 0
+	for i < n {
+		if isWordLetter(rest[i]) {
+			j := i
+			cnt := 0
+			for j < n && isWordLetter(rest[j]) && cnt < 256 {
+				j++
+				cnt++
+			}
+			return matchSpan{ok: true, start: i, length: j - i}
+		}
+		if rest[i] >= '0' && rest[i] <= '9' {
+			j := i
+			cnt := 0
+			for j < n && rest[j] >= '0' && rest[j] <= '9' && cnt < 256 {
+				j++
+				cnt++
+			}
+			if j < n && isWordLetter(rest[j]) {
+				start := i
+				// if the digit run is longer than 256, the earliest start
+				// whose remaining digits fit in {0,256} is j-256.
+				digCount := j - i
+				if digCount >= 256 && j < n {
+					// We limited to 256; find true digit run end.
+					k := j
+					for k < n && rest[k] >= '0' && rest[k] <= '9' {
+						k++
+					}
+					if k > i+256 {
+						start = k - 256
+					}
+					if k < n && isWordLetter(rest[k]) {
+						end := k
+						cnt2 := 0
+						for end < n && isWordLetter(rest[end]) && cnt2 < 256 {
+							end++
+							cnt2++
+						}
+						return matchSpan{ok: true, start: start, length: end - start}
+					}
+					i = k
+					continue
+				}
+				end := j
+				cnt2 := 0
+				for end < n && isWordLetter(rest[end]) && cnt2 < 256 {
+					end++
+					cnt2++
+				}
+				return matchSpan{ok: true, start: start, length: end - start}
+			}
+			i = j
+			if i == j && j < n {
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	return noMatch()
+}
+
+func findMeridiem(rest []const byte) matchSpan {
+	n := len(rest)
+	i := 0
+	for i < n {
+		c := rest[i]
+		if c == 'a' || c == 'A' || c == 'p' || c == 'P' {
+			j := i + 1
+			if j < n && rest[j] == '.' {
+				j++
+			}
+			if j < n && (rest[j] == 'm' || rest[j] == 'M') {
+				j++
+			}
+			if j < n && rest[j] == '.' {
+				j++
+			}
+			return matchSpan{ok: true, start: i, length: j - i}
+		}
+		i++
+	}
+	return noMatch()
+}
+
+func findLiteral(rest []const byte, lit []const byte) matchSpan {
+	if len(lit) == 0 {
+		return matchSpan{ok: true, start: 0, length: 0}
+	}
+	n := len(rest)
+	m := len(lit)
+	if m > n {
+		return noMatch()
+	}
+	for i := 0; i+m <= n; i++ {
+		ok := true
+		for k := 0; k < m; k++ {
+			if rest[i+k] != lit[k] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return matchSpan{ok: true, start: i, length: m}
+		}
+	}
+	return noMatch()
+}
+
+func startsWithCI(s []const byte, name string) bool {
+	b := []const byte(name)
+	if len(s) < len(b) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		d := b[i]
+		if d >= 'A' && d <= 'Z' {
+			d += 'a' - 'A'
+		}
+		if c != d {
+			return false
+		}
+	}
+	return true
+}
+
+func parseMonthName(s []const byte) int {
+	for i := 0; i < 12; i++ {
+		if startsWithCI(s, monthNames[i]) || startsWithCI(s, monthShort[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+func parseWeekdayName(s []const byte) int {
+	for i := 0; i < 7; i++ {
+		if startsWithCI(s, weekdayNames[i]) || startsWithCI(s, weekdayShort[i]) || startsWithCI(s, weekdayMin[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+func digitVal(c byte) int { return int(c - '0') }
+
+// parseIntDigits parses up to a sign and digits, saturating huge values so
+// arithmetic later stays inside int64.
+func parseIntDigits(b []const byte) (int64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	i := 0
+	if b[0] == '-' || b[0] == '+' {
+		neg = b[0] == '-'
+		i++
+	}
+	if i >= len(b) {
+		return 0, false
+	}
+	var v int64 = 0
+	over := false
+	for ; i < len(b); i++ {
+		c := b[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		d := int64(c - '0')
+		if v > 100000000000000000 {
+			over = true
+		} else {
+			v = v*10 + d
+		}
+	}
+	if over {
+		v = 100000000000000000
+	}
+	if neg {
+		v = -v
+	}
+	return v, true
+}
+
+func parseTwoDigitYear(b []const byte) int64 {
+	v, _ := parseIntDigits(b)
+	if v > 68 {
+		return v + 1900
+	}
+	return v + 2000
+}
+
+func parseFractionMs(b []const byte) int64 {
+	var v int64 = 0
+	count := 0
+	for i := 0; i < len(b) && count < 3; i++ {
+		if b[i] >= '0' && b[i] <= '9' {
+			v = v*10 + int64(b[i]-'0')
+			count++
+		}
+	}
+	for count < 3 {
+		v *= 10
+		count++
+	}
+	return v
+}
+
+func timezoneMinutesFromString(input []const byte) int64 {
+	// Last match of ([+-]|\d\d) inside input, matching moment's chunkOffset.
+	// input is already a match of matchShortOffset (e.g. +08:00, -0500, Z).
+	if len(input) == 0 {
+		return 0
+	}
+	if len(input) == 1 && input[0] == 'Z' {
+		return 0
+	}
+	sign := int64(-1)
+	idx := 0
+	if input[0] == '+' {
+		sign = 1
+		idx = 1
+	} else if input[0] == '-' {
+		sign = -1
+		idx = 1
+	}
+	var h int64 = 0
+	var m int64 = 0
+	if idx+1 < len(input) && isDigitAt(input, idx) && isDigitAt(input, idx+1) {
+		h = int64(input[idx]-'0')*10 + int64(input[idx+1]-'0')
+		idx += 2
+	}
+	if idx < len(input) && input[idx] == ':' {
+		idx++
+	}
+	if idx+1 < len(input) && isDigitAt(input, idx) && isDigitAt(input, idx+1) {
+		m = int64(input[idx]-'0')*10 + int64(input[idx+1]-'0')
+	}
+	minutes := h*60 + m
+	if minutes == 0 {
+		return 0
+	}
+	return sign * minutes
+}
+
+// knownParseToken reports the parse category for a format token. Returns 0
+// for literal/unknown tokens.
+func tokenParseKind(tok string) int {
+	switch tok {
+	case "Y":
+		return 1
+	case "YY":
+		return 2
+	case "YYYY":
+		return 3
+	case "YYYYY", "YYYYYY":
+		return 4
+	case "y", "yy", "yyy", "yyyy", "yo":
+		return 5
+	case "M", "MM":
+		return 10
+	case "MMM", "MMMM":
+		return 11
+	case "Q":
+		return 12
+	case "D", "DD":
+		return 14
+	case "Do":
+		return 15
+	case "DDD", "DDDD":
+		return 16
+	case "d":
+		return 18
+	case "dd", "ddd", "dddd":
+		return 20
+	case "e":
+		return 21
+	case "E":
+		return 22
+	case "w", "ww":
+		return 23
+	case "W", "WW":
+		return 25
+	case "gg", "GG":
+		return 27
+	case "gggg", "ggggg", "GGGG", "GGGGG":
+		return 28
+	case "N", "NN", "NNN", "NNNN", "NNNNN":
+		return 29
+	case "A", "a":
+		return 30
+	case "H", "HH", "k", "kk", "h", "hh", "m", "mm", "s", "ss":
+		return 31
+	case "S", "SS", "SSS", "SSSS", "SSSSS", "SSSSSS", "SSSSSSS", "SSSSSSSS", "SSSSSSSSS":
+		return 32
+	case "Z", "ZZ":
+		return 33
+	case "X":
+		return 34
+	case "x":
+		return 35
+	case "G", "g":
+		return 38
+	case "hmm", "Hmm":
+		return 36
+	case "hmmss", "Hmmss":
+		return 37
+	}
+	return 0
+}
+
+func isKnownFormatToken(tok string) bool {
+	switch tok {
+	case "Y", "YY", "YYYY", "YYYYY", "YYYYYY", "y", "yy", "yyy", "yyyy", "yo",
+		"M", "Mo", "MM", "MMM", "MMMM", "Q", "Qo", "D", "Do", "DD", "DDD",
+		"DDDo", "DDDD", "d", "do", "dd", "ddd", "dddd", "e", "E", "w", "wo",
+		"ww", "W", "Wo", "WW", "gg", "GG", "gggg", "ggggg", "GGGG", "GGGGG",
+		"A", "a", "H", "HH", "h", "hh", "k", "kk", "hmm", "hmmss", "Hmm",
+		"Hmmss", "m", "mm", "s", "ss", "S", "SS", "SSS", "SSSS", "SSSSS",
+		"SSSSSS", "SSSSSSS", "SSSSSSSS", "SSSSSSSSS", "z", "zz", "Z", "ZZ",
+		"X", "x", "N", "NN", "NNN", "NNNN", "NNNNN":
+		return true
+	}
+	return false
+}
+
+func suffixOrdinalAt(b []const byte, i int) bool {
+	if i+1 >= len(b) {
+		return false
+	}
+	c0 := b[i]
+	c1 := b[i+1]
+	return (c0 == 't' && c1 == 'h') || (c0 == 's' && c1 == 't') || (c0 == 'n' && c1 == 'd') || (c0 == 'r' && c1 == 'd')
+}
+
+func findOrdinalDigits(rest []const byte) matchSpan {
+	n := len(rest)
+	i := 0
+	for i < n {
+		if rest[i] >= '0' && rest[i] <= '9' {
+			j := i + 1
+			if j < n && rest[j] >= '0' && rest[j] <= '9' {
+				j++
+			}
+			if suffixOrdinalAt(rest, j) {
+				j += 2
+			}
+			return matchSpan{ok: true, start: i, length: j - i}
+		}
+		i++
+	}
+	return noMatch()
+}
+
+func findEra(rest []const byte) matchSpan {
+	// computeErasParse regex is anchored ^(Anno Domini|Before Christ|AD|BC|...)
+	// case-insensitive; longest alternatives listed first.
+	names := []const string{"Anno Domini", "Before Christ", "AD", "BC"}
+	for ni := 0; ni < len(names); ni++ {
+		name := names[ni]
+		if startsWithCI(rest, name) {
+			return matchSpan{ok: true, start: 0, length: len(name)}
+		}
+	}
+	return noMatch()
+}
+
+func matchParseToken(tok string, kind int, rest []const byte) matchSpan {
+	switch kind {
+	case 1:
+		return findDigits(rest, 1, 0, true)
+	case 2:
+		return findDigits(rest, 1, 2, false)
+	case 3:
+		return findDigits(rest, 1, 4, false)
+	case 4:
+		return findDigits(rest, 1, 6, true)
+	case 5:
+		return findDigits(rest, 1, 0, false)
+	case 10, 14, 18, 21, 22, 23, 25, 27:
+		return findDigits(rest, 1, 2, false)
+	case 11, 20:
+		return findWord(rest)
+	case 12:
+		return findDigits(rest, 1, 1, false)
+	case 15:
+		return findOrdinalDigits(rest)
+	case 16:
+		if tok == "DDDD" {
+			return findDigits(rest, 3, 3, false)
+		}
+		return findDigits(rest, 1, 3, false)
+	case 28:
+		if tok == "gggg" || tok == "GGGG" {
+			return findDigits(rest, 1, 4, false)
+		}
+		return findDigits(rest, 1, 6, false)
+	case 29:
+		return findEra(rest)
+	case 30:
+		return findMeridiem(rest)
+	case 31:
+		return findDigits(rest, 1, 2, false)
+	case 32:
+		if len(tok) <= 3 {
+			return findDigits(rest, 1, 3, false)
+		}
+		return findDigits(rest, 1, 0, false)
+	case 33:
+		return findShortOffset(rest)
+	case 34:
+		return findTimestamp(rest)
+	case 35:
+		return findDigits(rest, 1, 0, true)
+	case 38:
+		return findDigits(rest, 1, 0, true)
+	case 36:
+		return findDigits(rest, 3, 4, false)
+	case 37:
+		return findDigits(rest, 5, 6, false)
+	}
+	return noMatch()
+}
+
+func setArray(ps *parseState, idx int, v int64) {
+	ps.a[idx] = v
+	ps.set[idx] = true
+	ps.arraySet = true
+}
+
+func applyParseToken(tok string, kind int, input []const byte, ps *parseState) {
+	switch kind {
+	case 1, 4, 5:
+		v, _ := parseIntDigits(input)
+		setArray(ps, fYear, v)
+	case 2:
+		setArray(ps, fYear, parseTwoDigitYear(input))
+	case 3:
+		var v int64
+		if len(input) == 2 {
+			v = parseTwoDigitYear(input)
+		} else {
+			v, _ = parseIntDigits(input)
+		}
+		setArray(ps, fYear, v)
+	case 10:
+		v, _ := parseIntDigits(input)
+		setArray(ps, fMonth, v-1)
+	case 11:
+		mon := parseMonthName(input)
+		if mon < 0 {
+			ps.invalidMonth = true
+		} else {
+			setArray(ps, fMonth, int64(mon))
+		}
+	case 12:
+		v, _ := parseIntDigits(input)
+		setArray(ps, fMonth, (v-1)*3)
+	case 14, 15:
+		v, _ := parseIntDigits(input)
+		setArray(ps, fDate, v)
+	case 16:
+		v, _ := parseIntDigits(input)
+		ps.dayOfYear = v
+		ps.hasDayOfYear = true
+	case 18:
+		v, _ := parseIntDigits(input)
+		ps.hasWeek = true
+		ps.hasd = true
+		ps.wd = v
+	case 20:
+		ps.hasWeek = true
+		wd := parseWeekdayName(input)
+		if wd < 0 {
+			ps.invalidWeekday = true
+		} else {
+			ps.hasd = true
+			ps.wd = int64(wd)
+		}
+	case 21:
+		v, _ := parseIntDigits(input)
+		ps.hasWeek = true
+		ps.hase = true
+		ps.we = v
+	case 22:
+		v, _ := parseIntDigits(input)
+		ps.hasWeek = true
+		ps.hasE = true
+		ps.wE = v
+	case 23:
+		v, _ := parseIntDigits(input)
+		ps.hasWeek = true
+		ps.hasw = true
+		ps.ww = v
+	case 25:
+		v, _ := parseIntDigits(input)
+		ps.hasWeek = true
+		ps.hasWW = true
+		ps.wW = v
+	case 27:
+		ps.hasWeek = true
+		if tok == "gg" {
+			ps.hasgg = true
+			ps.wgg = parseTwoDigitYear(input)
+		} else {
+			ps.hasGG = true
+			ps.wGG = parseTwoDigitYear(input)
+		}
+	case 28:
+		v, _ := parseIntDigits(input)
+		ps.hasWeek = true
+		if tok == "gggg" || tok == "ggggg" {
+			ps.hasgg = true
+			ps.wgg = v
+		} else {
+			ps.hasGG = true
+			ps.wGG = v
+		}
+	case 29:
+		// era
+		s := string(input)
+		var up Vec[byte]
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			up = append(up, c)
+		}
+		us := string(up[:])
+		if us == "AD" || us == "ANNO DOMINI" {
+			ps.era = "AD"
+			ps.hasEra = true
+		} else if us == "BC" || us == "BEFORE CHRIST" {
+			ps.era = "BC"
+			ps.hasEra = true
+		}
+	case 30:
+		ps.meridiem = string(input)
+		ps.hasMeridiem = true
+	case 31:
+		v, _ := parseIntDigits(input)
+		switch tok {
+		case "H", "HH":
+			setArray(ps, fHour, v)
+		case "k", "kk":
+			if v == 24 {
+				v = 0
+			}
+			setArray(ps, fHour, v)
+		case "h", "hh":
+			setArray(ps, fHour, v)
+			ps.bigHour = true
+		case "m", "mm":
+			setArray(ps, fMinute, v)
+		case "s", "ss":
+			setArray(ps, fSecond, v)
+		}
+	case 32:
+		setArray(ps, fMs, parseFractionMs(input))
+	case 33:
+		ps.useUTC = true
+		ps.tzm = timezoneMinutesFromString(input)
+		ps.hasTzm = true
+	case 34:
+		ps.dMs = parseUnixFloat(input)
+		ps.hasD = true
+	case 35:
+		v, _ := parseIntDigits(input)
+		ps.dMs = v
+		ps.hasD = true
+	case 36:
+		// hmm / Hmm: regex matched 3 or 4 digits (regex match3to4)
+		// callback splits at input.length-2
+		pos := len(input) - 2
+		h, _ := parseIntDigits(input[:pos])
+		m, _ := parseIntDigits(input[pos:])
+		setArray(ps, fHour, h)
+		setArray(ps, fMinute, m)
+		if tok == "hmm" {
+			ps.bigHour = true
+		}
+	case 37:
+		pos1 := len(input) - 4
+		pos2 := len(input) - 2
+		h, _ := parseIntDigits(input[:pos1])
+		m, _ := parseIntDigits(input[pos1:pos2])
+		s, _ := parseIntDigits(input[pos2:])
+		setArray(ps, fHour, h)
+		setArray(ps, fMinute, m)
+		setArray(ps, fSecond, s)
+		if tok == "hmmss" {
+			ps.bigHour = true
+		}
+	}
+}
+
+func parseUnixFloat(input []const byte) int64 {
+	// new Date(parseFloat(input) * 1000): TimeClip truncates toward zero and
+	// rejects values outside +-8.64e15.
+	var neg bool
+	i := 0
+	if i < len(input) && (input[i] == '+' || input[i] == '-') {
+		neg = input[i] == '-'
+		i++
+	}
+	var whole int64 = 0
+	over := false
+	for i < len(input) && input[i] >= '0' && input[i] <= '9' {
+		d := int64(input[i] - '0')
+		if whole > 1000000000000000 {
+			over = true
+		} else {
+			whole = whole*10 + d
+		}
+		i++
+	}
+	if over {
+		if neg {
+			return -maxDateAbs - 1
+		}
+		return maxDateAbs + 1
+	}
+	// Use strconv.ParseFloat for exact JS float multiply semantics.
+	str := string(input)
+	f, err := strconv.ParseFloat(str, 64)
+	_ = err
+	if f != f || f > 8640000000000.0 || f < -8640000000000.0 {
+		if neg {
+			return -maxDateAbs - 1
+		}
+		return maxDateAbs + 1
+	}
+	prod := f * 1000.0
+	if prod != prod || prod > float64(maxDateAbs) || prod < -float64(maxDateAbs) {
+		if neg {
+			return -maxDateAbs - 1
+		}
+		return maxDateAbs + 1
+	}
+	return int64(prod)
+}
+
+func parseTimestampInt(b []const byte) int64 {
+	i := 0
+	neg := false
+	if i < len(b) && (b[i] == '+' || b[i] == '-') {
+		neg = b[i] == '-'
+		i++
+	}
+	var v int64 = 0
+	over := false
+	for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+		d := int64(b[i] - '0')
+		if v > 100000000000000000 {
+			over = true
+		} else {
+			v = v*10 + d
+		}
+		i++
+	}
+	if over {
+		v = 100000000000000000
+	}
+	if neg {
+		v = -v
+	}
+	return v
+}
+
+func safeMul1000(v int64) int64 {
+	if v > 8640000000000 {
+		return maxDateAbs + 1
+	}
+	if v < -8640000000000 {
+		return -maxDateAbs - 1
+	}
+	return v * 1000
+}
+
+func unescapeLiteralToken(tok string) string {
+	// bracket literal: strip outer [ ]
+	if len(tok) > 0 && tok[0] == '[' {
+		var out Vec[byte]
+		for i := 1; i+1 < len(tok); i++ {
+			if tok[i] != '\\' {
+				out = append(out, tok[i])
+			}
+		}
+		return string(out[:])
+	}
+	hasSlash := false
+	for i := 0; i < len(tok); i++ {
+		if tok[i] == '\\' {
+			hasSlash = true
+			break
+		}
+	}
+	if hasSlash {
+		var out Vec[byte]
+		for i := 0; i < len(tok); i++ {
+			if tok[i] != '\\' {
+				out = append(out, tok[i])
+			}
+		}
+		return string(out[:])
+	}
+	return tok
+}
+
+func parseFormatEngine(text []const byte, picture []const byte, nowMs int64) Moment {
+	var invalid Moment
+	expanded := expandFormat(picture)
+	rawTokens := tokenizeFormat(expanded[:])
+	var ps parseState
+	ps.empty = true
+	rem := text
+	for ti := 0; ti < len(rawTokens); ti++ {
+		rt := rawTokens[ti]
+		// Bracket literals and backslash-escaped tokens become literal regexes.
+		if len(rt) >= 2 && rt[0] == '[' {
+			lit := unescapeLiteralToken(rt)
+			ms := findLiteral(rem, []const byte(lit))
+			if ms.ok && ms.length > 0 {
+				rem = rem[ms.start+ms.length:]
+			}
+			continue
+		}
+		hasSlash := false
+		for k := 0; k < len(rt); k++ {
+			if rt[k] == '\\' {
+				hasSlash = true
+				break
+			}
+		}
+		if hasSlash {
+			lit := unescapeLiteralToken(rt)
+			ms := findLiteral(rem, []const byte(lit))
+			if ms.ok && ms.length > 0 {
+				rem = rem[ms.start+ms.length:]
+			}
+			continue
+		}
+		kind := tokenParseKind(rt)
+		if kind == 0 {
+			// Literal token; note that some format tokens have no parse
+			// callback (Mo, Qo, DDDo, wo, Wo, do, z, zz, ...) and therefore
+			// match their own letters literally, still clearing `empty`.
+			ms := findLiteral(rem, []const byte(rt))
+			if ms.ok && ms.length > 0 {
+				rem = rem[ms.start+ms.length:]
+				if isKnownFormatToken(rt) {
+					ps.empty = false
+				}
+			}
+			continue
+		}
+		ms := matchParseToken(rt, kind, rem)
+		if !ms.ok {
+			continue
+		}
+		input := rem[ms.start : ms.start+ms.length]
+		if kind == 38 {
+			// G/g have regexes (matchSigned) but no formatTokenFunctions entry
+			// and no parse callback: the match is consumed without clearing empty.
+			rem = rem[ms.start+ms.length:]
+			continue
+		}
+		if len(input) > 0 {
+			ps.empty = false
+		}
+		rem = rem[ms.start+ms.length:]
+		applyParseToken(rt, kind, input, &ps)
+	}
+	if ps.empty || ps.invalidMonth || ps.invalidWeekday {
+		return invalid
+	}
+	if ps.hasMeridiem {
+		if ps.set[fHour] && ps.a[fHour] <= 12 && ps.bigHour && ps.a[fHour] > 0 {
+			ps.bigHour = false
+		}
+		if ps.set[fHour] {
+			isPm := len(ps.meridiem) > 0 && (ps.meridiem[0] == 'p' || ps.meridiem[0] == 'P')
+			h := ps.a[fHour]
+			if isPm && h < 12 {
+				h += 12
+			}
+			if !isPm && h == 12 {
+				h = 0
+			}
+			ps.a[fHour] = h
+		}
+		if !ps.arraySet {
+			return invalid
+		}
+	}
+	if ps.hasEra {
+		if !ps.set[fYear] {
+			if ps.era == "BC" {
+				ps.a[fYear] = 0
+			} else {
+				ps.a[fYear] = 1
+			}
+		} else if ps.era == "BC" {
+			ps.a[fYear] = 1 - ps.a[fYear]
+		}
+		ps.set[fYear] = true
+	}
+	return finishConfig(&ps, nowMs)
+}
+
+func finishConfig(ps *parseState, nowMs int64) Moment {
+	var invalid Moment
+	if ps.hasD {
+		// configFromArray returns early when X/x set config._d, but
+		// checkOverflow(config) still runs on the parsed _a slots. Missing
+		// slots are undefined in JS; comparisons below mirror that.
+		overflow := false
+		if ps.set[fMonth] && (ps.a[fMonth] < 0 || ps.a[fMonth] > 11) {
+			overflow = true
+		}
+		if !overflow && ps.set[fDate] {
+			if ps.a[fDate] < 1 {
+				overflow = true
+			} else if ps.set[fYear] && ps.set[fMonth] && ps.a[fDate] > int64(daysInMonth(ps.a[fYear], int(ps.a[fMonth])+1)) {
+				overflow = true
+			}
+		}
+		if !overflow && ps.set[fHour] {
+			if ps.a[fHour] < 0 || ps.a[fHour] > 24 {
+				overflow = true
+			} else if ps.a[fHour] == 24 && (!ps.set[fMinute] || ps.a[fMinute] != 0 || !ps.set[fSecond] || ps.a[fSecond] != 0 || !ps.set[fMs] || ps.a[fMs] != 0) {
+				overflow = true
+			}
+		}
+		if !overflow && ps.set[fMinute] && (ps.a[fMinute] < 0 || ps.a[fMinute] > 59) {
+			overflow = true
+		}
+		if !overflow && ps.set[fSecond] && (ps.a[fSecond] < 0 || ps.a[fSecond] > 59) {
+			overflow = true
+		}
+		if !overflow && ps.set[fMs] && (ps.a[fMs] < 0 || ps.a[fMs] > 999) {
+			overflow = true
+		}
+		if overflow || ps.dMs < -maxDateAbs || ps.dMs > maxDateAbs {
+			return invalid
+		}
+		return Moment{ms: ps.dMs, off: 0, utc: false, valid: true}
+	}
+	nowF := fieldsFromWall(nowMs)
+	curYear := nowF.year
+	curMonth := int64(nowF.month - 1)
+	curDate := int64(nowF.day)
+	// Week dates.
+	if ps.hasWeek && !ps.set[fDate] && !ps.set[fMonth] {
+		iso := ps.hasGG || ps.hasWW || ps.hasE
+		var dow int64 = 0
+		var doy int64 = 6
+		var weekYear int64
+		var week int64
+		var weekday int64
+		weekdayOverflow := false
+		nowDoy := dayOfYearOf(&nowF)
+		if iso {
+			dow = 1
+			doy = 4
+			curWeek := weekOfYearOf(nowF.year, nowDoy, 1, 4)
+			if ps.hasGG {
+				weekYear = ps.wGG
+			} else if ps.set[fYear] {
+				weekYear = ps.a[fYear]
+			} else {
+				weekYear = curWeek.year
+			}
+			if ps.hasWW {
+				week = ps.wW
+			} else {
+				week = 1
+			}
+			if ps.hasE {
+				weekday = ps.wE
+			} else {
+				weekday = 1
+			}
+			if weekday < 1 || weekday > 7 {
+				weekdayOverflow = true
+			}
+		} else {
+			dow = 0
+			doy = 6
+			curWeek := weekOfYearOf(nowF.year, nowDoy, 0, 6)
+			if ps.hasgg {
+				weekYear = ps.wgg
+			} else if ps.set[fYear] {
+				weekYear = ps.a[fYear]
+			} else {
+				weekYear = curWeek.year
+			}
+			if ps.hasw {
+				week = ps.ww
+			} else {
+				week = curWeek.week
+			}
+			if ps.hasd {
+				weekday = ps.wd
+				if weekday < 0 || weekday > 6 {
+					weekdayOverflow = true
+				}
+			} else if ps.hase {
+				weekday = ps.we + dow
+				if ps.we < 0 || ps.we > 6 {
+					weekdayOverflow = true
+				}
+			} else {
+				weekday = dow
+			}
+		}
+		if weekYear > 100000000 || weekYear < -100000000 {
+			return invalid
+		}
+		if week < 1 || week > weeksInYear(weekYear, dow, doy) {
+			ps.overflowWeeks = true
+		} else if weekdayOverflow {
+			ps.overflowWeekday = true
+		} else {
+			ty, td := dayOfYearFromWeeksCalc(weekYear, week, weekday, dow, doy)
+			ps.a[fYear] = ty
+			ps.set[fYear] = true
+			ps.dayOfYear = td
+			ps.hasDayOfYear = true
+		}
+	}
+	if ps.hasDayOfYear {
+		yearToUse := curYear
+		if ps.set[fYear] {
+			yearToUse = ps.a[fYear]
+		}
+		if ps.dayOfYear > int64(daysInYear(yearToUse)) || ps.dayOfYear == 0 {
+			ps.overflowDayOfYear = true
+		}
+		base, ok := utcMillis(yearToUse, 0, ps.dayOfYear, 0, 0, 0, 0)
+		if ok {
+			lf := fieldsFromWall(base)
+			ps.a[fMonth] = int64(lf.month - 1)
+			ps.set[fMonth] = true
+			ps.a[fDate] = int64(lf.day)
+			ps.set[fDate] = true
+		}
+	}
+	// Default to current date, exactly as configFromArray.
+	i := 0
+	for i < 3 && !ps.set[i] {
+		if i == 0 {
+			ps.a[0] = curYear
+		} else if i == 1 {
+			ps.a[1] = curMonth
+		} else {
+			ps.a[2] = curDate
+		}
+		ps.set[i] = true
+		i++
+	}
+	for ; i < 7; i++ {
+		if !ps.set[i] {
+			if i == 2 {
+				ps.a[i] = 1
+			} else {
+				ps.a[i] = 0
+			}
+			ps.set[i] = true
+		}
+	}
+	if ps.a[fMonth] < 0 || ps.a[fMonth] > 11 {
+		return invalid
+	}
+	if ps.a[fDate] < 1 || ps.a[fDate] > int64(daysInMonth(ps.a[fYear], int(ps.a[fMonth])+1)) {
+		return invalid
+	}
+	if ps.a[fHour] < 0 || ps.a[fHour] > 24 || (ps.a[fHour] == 24 && (ps.a[fMinute] != 0 || ps.a[fSecond] != 0 || ps.a[fMs] != 0)) {
+		return invalid
+	}
+	if ps.a[fMinute] < 0 || ps.a[fMinute] > 59 {
+		return invalid
+	}
+	if ps.a[fSecond] < 0 || ps.a[fSecond] > 59 {
+		return invalid
+	}
+	if ps.a[fMs] < 0 || ps.a[fMs] > 999 {
+		return invalid
+	}
+	if ps.overflowDayOfYear || ps.overflowWeeks || ps.overflowWeekday || ps.weekdayMismatch {
+		return invalid
+	}
+	base, ok := utcMillis(ps.a[fYear], ps.a[fMonth], ps.a[fDate], ps.a[fHour], ps.a[fMinute], ps.a[fSecond], ps.a[fMs])
+	if !ok {
+		return invalid
+	}
+	// expected weekday is computed from the created date before timezone
+	// shift. In moment, createDate still sees the original input array, so
+	// 24:00 rolls into the next day here.
+	expectedWeekday := int(floorMod64(floorDiv64(base, dayMillis)+4, 7))
+	if ps.hasWeek && ps.hasd && ps.wd != int64(expectedWeekday) {
+		return invalid
+	}
+	final := base
+	if ps.hasTzm {
+		final = base - ps.tzm*minMillis
+	}
+	if final < -maxDateAbs || final > maxDateAbs {
+		return invalid
+	}
+	return Moment{ms: final, off: 0, utc: false, valid: true}
+}
+
+func dayOfYearFromFields(f *const dateFields) int64 {
+	return dayOfYearOf(f)
+}
+
+func dayOfYearFromWeeksCalc(year, week, weekday, dow, doy int64) (int64, int64) {
+	localWeekday := floorMod64(7+weekday-dow, 7)
+	weekOffset := firstWeekOffset(year, dow, doy)
+	dayOfYear := 1 + 7*(week-1) + localWeekday + weekOffset
+	if dayOfYear <= 0 {
+		return year - 1, int64(daysInYear(year-1)) + dayOfYear
+	}
+	if dayOfYear > int64(daysInYear(year)) {
+		return year + 1, dayOfYear - int64(daysInYear(year))
+	}
+	return year, dayOfYear
+}
+
+// ParseFormat implements moment(string, picture) in non-strict mode.
+func ParseFormat(text []const byte, pic []const byte, nowMs int64) Moment {
+	return parseFormatEngine(text, pic, nowMs)
+}
+
+func parse2Digits(b []const byte, i int) (int, bool) {
+	if i+2 > len(b) || b[i] < '0' || b[i] > '9' || b[i+1] < '0' || b[i+1] > '9' {
+		return 0, false
+	}
+	return int(b[i]-'0')*10 + int(b[i+1]-'0'), true
+}
+
+func parse4Digits(b []const byte, i int) (int64, bool) {
+	if i+4 > len(b) {
+		return 0, false
+	}
+	var v int64 = 0
+	for k := 0; k < 4; k++ {
+		c := b[i+k]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int64(c-'0')
+	}
+	return v, true
+}
+
+// parseISOFast parses the usual ISO form, YYYY-MM-DD[(T| )HH:mm[:ss[.fff]][Z|+hh[[:]mm]]].
+// handled=false means the input does not have this shape and the general ISO
+// parser should run. handled=true returns the result (possibly invalid).
+func parseISOFast(text []const byte, nowMs int64) (Moment, bool) {
+	n := len(text)
+	if n < 10 {
+		return Moment{}, false
+	}
+	year, ok := parse4Digits(text, 0)
+	if !ok || text[4] != '-' {
+		return Moment{}, false
+	}
+	month, ok := parse2Digits(text, 5)
+	if !ok || text[7] != '-' {
+		return Moment{}, false
+	}
+	day, ok := parse2Digits(text, 8)
+	if !ok {
+		return Moment{}, false
+	}
+	i := 10
+	hour := 0
+	minute := 0
+	second := 0
+	ms := 0
+	hasTime := false
+	off := 0
+	hasTz := false
+	if i < n && (text[i] == 'T' || text[i] == ' ') {
+		hasTime = true
+		i++
+		hour, ok = parse2Digits(text, i)
+		if !ok || i+2 >= n || text[i+2] != ':' {
+			return Moment{}, false
+		}
+		minute, ok = parse2Digits(text, i+3)
+		if !ok {
+			return Moment{}, false
+		}
+		i += 5
+		if i < n && text[i] == ':' {
+			second, ok = parse2Digits(text, i+1)
+			if !ok {
+				return Moment{}, false
+			}
+			i += 3
+			if i < n && (text[i] == '.' || text[i] == ',') {
+				i++
+				if i >= n || text[i] < '0' || text[i] > '9' {
+					return Moment{}, false
+				}
+				digits := 0
+				for i < n && text[i] >= '0' && text[i] <= '9' {
+					if digits < 3 {
+						ms = ms*10 + int(text[i]-'0')
+					}
+					digits++
+					i++
+				}
+				for k := digits; k < 3; k++ {
+					ms *= 10
+				}
+			}
+		}
+	}
+	if i < n && !hasTime {
+		return Moment{}, false // an offset needs a time before it
+	}
+	if i < n {
+		c := text[i]
+		if c == 'Z' {
+			i++
+			hasTz = true
+		} else if c == '+' || c == '-' {
+			sign := 1
+			if c == '-' {
+				sign = -1
+			}
+			i++
+			hh, hok := parse2Digits(text, i)
+			if !hok {
+				return Moment{}, false
+			}
+			i += 2
+			mm := 0
+			if i < n && text[i] == ':' {
+				i++
+				mm, ok = parse2Digits(text, i)
+				if !ok {
+					return Moment{}, false
+				}
+				i += 2
+			} else if i+2 <= n && text[i] >= '0' && text[i] <= '9' {
+				mm, ok = parse2Digits(text, i)
+				if !ok {
+					return Moment{}, false
+				}
+				i += 2
+			}
+			off = sign * (hh*60 + mm)
+			hasTz = true
+		}
+	}
+	if i != n {
+		return Moment{}, false
+	}
+	if !hasTime {
+		hour = 0
+		minute = 0
+		second = 0
+		ms = 0
+	}
+	// Validate by overflowing fields the way moment's checkOverflow does.
+	if month < 1 || month > 12 || day < 1 || day > int(daysInMonth(year, month)) ||
+		hour < 0 || hour > 24 || minute < 0 || minute > 59 || second < 0 || second > 59 ||
+		(hour == 24 && (minute != 0 || second != 0 || ms != 0)) || ms < 0 || ms > 999 {
+		return Moment{}, true
+	}
+	wall, wok := utcMillis(year, int64(month-1), int64(day), int64(hour), int64(minute), int64(second), int64(ms))
+	if !wok {
+		return Moment{}, true
+	}
+	if hasTz {
+		wall -= int64(off) * minMillis
+		if wall < -maxDateAbs || wall > maxDateAbs {
+			return Moment{}, true
+		}
+	}
+	return Moment{ms: wall, off: 0, utc: false, valid: true}, true
+}
+
+// Parse implements moment(string): ASP.NET JSON, ISO 8601, RFC 2822, and
+// finally V8's legacy Date parser (in the UTC host time zone).
+func Parse(text []const byte, nowMs int64) Moment {
+	// ASP.NET form /Date(ms)/ or Date(ms), regex /^\/?Date\((-?\d+)/i
+	if len(text) >= 6 {
+		i := 0
+		if text[i] == '/' {
+			i++
+		}
+		if i+5 <= len(text) && (text[i] == 'D' || text[i] == 'd') && (text[i+1] == 'a' || text[i+1] == 'A') && (text[i+2] == 't' || text[i+2] == 'T') && (text[i+3] == 'e' || text[i+3] == 'E') && text[i+4] == '(' {
+			j := i + 5
+			neg := false
+			if j < len(text) && text[j] == '-' {
+				neg = true
+				j++
+			}
+			start := j
+			for j < len(text) && text[j] >= '0' && text[j] <= '9' {
+				j++
+			}
+			if j > start {
+				v, _ := parseIntDigits(text[start:j])
+				if neg {
+					v = -v
+				}
+				if v >= -maxDateAbs && v <= maxDateAbs {
+					return Moment{ms: v, off: 0, utc: false, valid: true}
+				}
+				return Moment{}
+			}
+		}
+	}
+	if m, handled := parseISOFast(text, nowMs); handled {
+		return m
+	}
+	if m, stop := parseISODate(text, nowMs); stop {
+		return m
+	}
+	if m, matched, failed := parseRFC2822(text); matched {
+		if failed {
+			return Moment{}
+		}
+		return m
+	}
+	return legacyDateParse(text, nowMs)
+}
+
+// parseISODate ports moment's configFromISO: outer extended/basic regex,
+// unanchored isoDates/isoTimes regex selection, then configFromStringAndFormat.
+// It returns (moment, stop): stop=true means the ISO attempt succeeded or
+// produced an overflow invalid that stops fallback; stop=false means the
+// regex prechecks failed and moment falls back to RFC 2822 / V8 Date.
+type isoCaps struct {
+	dateStart int
+	dateEnd   int
+	hasTime   bool
+	sep       byte
+	timeStart int
+	timeEnd   int
+	hasTz     bool
+}
+
+func isWsByte(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C
+}
+
+func allDigits(b []const byte, start, end int) bool {
+	if start < 0 || end > len(b) || start > end {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isoMatchTime(text []const byte, pos int, extended bool) (int, bool) {
+	n := len(text)
+	if pos+2 > n || !allDigits(text, pos, pos+2) {
+		return 0, false
+	}
+	p := pos + 2
+	if extended {
+		if p < n && text[p] == ':' {
+			if p+3 > n || !allDigits(text, p+1, p+3) {
+				return 0, false
+			}
+			p += 3
+			if p < n && text[p] == ':' {
+				if p+3 > n || !allDigits(text, p+1, p+3) {
+					return 0, false
+				}
+				p += 3
+				if p < n && (text[p] == '.' || text[p] == ',') {
+					j := p + 1
+					if j >= n || text[j] < '0' || text[j] > '9' {
+						return 0, false
+					}
+					for j < n && text[j] >= '0' && text[j] <= '9' {
+						j++
+					}
+					p = j
+				}
+			}
+		}
+		return p, true
+	}
+	// basic time: HH[mm[ss[.sss]]]
+	if p+2 <= n && allDigits(text, p, p+2) {
+		p += 2
+		if p+2 <= n && allDigits(text, p, p+2) {
+			p += 2
+			if p < n && (text[p] == '.' || text[p] == ',') {
+				j := p + 1
+				if j >= n || text[j] < '0' || text[j] > '9' {
+					return 0, false
+				}
+				for j < n && text[j] >= '0' && text[j] <= '9' {
+					j++
+				}
+				p = j
+			}
+		}
+	}
+	return p, true
+}
+
+func isoMatchTZFull(text []const byte, pos int) bool {
+	n := len(text)
+	if pos >= n {
+		return true
+	}
+	if text[pos] == '+' || text[pos] == '-' {
+		rem := n - pos
+		if rem == 3 && allDigits(text, pos+1, pos+3) {
+			return true
+		}
+		if rem == 5 && allDigits(text, pos+1, pos+5) {
+			return true
+		}
+		if rem == 6 && allDigits(text, pos+1, pos+3) && text[pos+3] == ':' && allDigits(text, pos+4, pos+6) {
+			return true
+		}
+		return false
+	}
+	j := pos
+	for j < n-1 {
+		wl := v8WhiteLen(text, j)
+		if wl == 0 {
+			break
+		}
+		j += wl
+	}
+	return j == n-1 && text[j] == 'Z'
+}
+
+func isoRestMatches(text []const byte, tailEnd int, extended bool) (isoCaps, bool) {
+	n := len(text)
+	var caps isoCaps
+	if tailEnd == n {
+		return caps, true
+	}
+	if tailEnd < n && (text[tailEnd] == 'T' || text[tailEnd] == ' ') {
+		sep := text[tailEnd]
+		tStart := tailEnd + 1
+		tEnd, ok := isoMatchTime(text, tStart, extended)
+		if !ok {
+			return caps, false
+		}
+		if tEnd == n {
+			caps.hasTime = true
+			caps.sep = sep
+			caps.timeStart = tStart
+			caps.timeEnd = tEnd
+			return caps, true
+		}
+		if isoMatchTZFull(text, tEnd) {
+			caps.hasTime = true
+			caps.sep = sep
+			caps.timeStart = tStart
+			caps.timeEnd = tEnd
+			caps.hasTz = true
+			return caps, true
+		}
+	}
+	return caps, false
+}
+
+func isoMatchOuter(text []const byte, extended bool) (isoCaps, bool) {
+	n := len(text)
+	var none isoCaps
+	i := 0
+	for i < n {
+		wl := v8WhiteLen(text, i)
+		if wl == 0 {
+			break
+		}
+		i += wl
+	}
+	dateStart := i
+	// year: [+-]\d{6} or \d{4}
+	if i < n && (text[i] == '+' || text[i] == '-') {
+		if i+7 > n || !allDigits(text, i+1, i+7) {
+			return none, false
+		}
+		i += 7
+	} else {
+		if i+4 > n || !allDigits(text, i, i+4) {
+			return none, false
+		}
+		i += 4
+	}
+	var tailStart int
+	if extended {
+		if i >= n || text[i] != '-' {
+			return none, false
+		}
+		i++
+		tailStart = i
+		// alternatives in order
+		// \d\d-\d\d
+		if tailStart+5 <= n && allDigits(text, tailStart, tailStart+2) && text[tailStart+2] == '-' && allDigits(text, tailStart+3, tailStart+5) {
+			if c, ok := isoRestMatches(text, tailStart+5, true); ok {
+				c.dateStart = dateStart
+				c.dateEnd = tailStart + 5
+				return c, true
+			}
+		}
+		// W\d\d-\d
+		if tailStart+5 <= n && text[tailStart] == 'W' && allDigits(text, tailStart+1, tailStart+3) && text[tailStart+3] == '-' && text[tailStart+4] >= '0' && text[tailStart+4] <= '9' {
+			if c, ok := isoRestMatches(text, tailStart+5, true); ok {
+				c.dateStart = dateStart
+				c.dateEnd = tailStart + 5
+				return c, true
+			}
+		}
+		// W\d\d
+		if tailStart+3 <= n && text[tailStart] == 'W' && allDigits(text, tailStart+1, tailStart+3) {
+			if c, ok := isoRestMatches(text, tailStart+3, true); ok {
+				c.dateStart = dateStart
+				c.dateEnd = tailStart + 3
+				return c, true
+			}
+		}
+		// \d\d\d
+		if tailStart+3 <= n && allDigits(text, tailStart, tailStart+3) {
+			if c, ok := isoRestMatches(text, tailStart+3, true); ok {
+				c.dateStart = dateStart
+				c.dateEnd = tailStart + 3
+				return c, true
+			}
+		}
+		// \d\d
+		if tailStart+2 <= n && allDigits(text, tailStart, tailStart+2) {
+			if c, ok := isoRestMatches(text, tailStart+2, true); ok {
+				c.dateStart = dateStart
+				c.dateEnd = tailStart + 2
+				return c, true
+			}
+		}
+		return none, false
+	}
+	// basic form
+	tailStart = i
+	// \d\d\d\d
+	if tailStart+4 <= n && allDigits(text, tailStart, tailStart+4) {
+		if c, ok := isoRestMatches(text, tailStart+4, false); ok {
+			c.dateStart = dateStart
+			c.dateEnd = tailStart + 4
+			return c, true
+		}
+	}
+	// W\d\d\d
+	if tailStart+4 <= n && text[tailStart] == 'W' && allDigits(text, tailStart+1, tailStart+4) {
+		if c, ok := isoRestMatches(text, tailStart+4, false); ok {
+			c.dateStart = dateStart
+			c.dateEnd = tailStart + 4
+			return c, true
+		}
+	}
+	// W\d\d
+	if tailStart+3 <= n && text[tailStart] == 'W' && allDigits(text, tailStart+1, tailStart+3) {
+		if c, ok := isoRestMatches(text, tailStart+3, false); ok {
+			c.dateStart = dateStart
+			c.dateEnd = tailStart + 3
+			return c, true
+		}
+	}
+	// \d\d\d
+	if tailStart+3 <= n && allDigits(text, tailStart, tailStart+3) {
+		if c, ok := isoRestMatches(text, tailStart+3, false); ok {
+			c.dateStart = dateStart
+			c.dateEnd = tailStart + 3
+			return c, true
+		}
+	}
+	// \d\d
+	if tailStart+2 <= n && allDigits(text, tailStart, tailStart+2) {
+		if c, ok := isoRestMatches(text, tailStart+2, false); ok {
+			c.dateStart = dateStart
+			c.dateEnd = tailStart + 2
+			return c, true
+		}
+	}
+	// empty tail
+	if c, ok := isoRestMatches(text, tailStart, false); ok {
+		c.dateStart = dateStart
+		c.dateEnd = tailStart
+		return c, true
+	}
+	return none, false
+}
+
+func isoPatAt(pat string, b []const byte, pos int) bool {
+	if pos+len(pat) > len(b) {
+		return false
+	}
+	for k := 0; k < len(pat); k++ {
+		pc := pat[k]
+		c := b[pos+k]
+		if pc == 'd' {
+			if c < '0' || c > '9' {
+				return false
+			}
+		} else if pc == 'S' {
+			if c != '+' && c != '-' {
+				return false
+			}
+		} else if c != pc {
+			return false
+		}
+	}
+	return true
+}
+
+func isoPatExists(pat string, b []const byte) bool {
+	for i := 0; i+len(pat) <= len(b); i++ {
+		if isoPatAt(pat, b, i) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseISODate(text []const byte, nowMs int64) (Moment, bool) {
+	var zero Moment
+	var caps isoCaps
+	extended := true
+	if c, ok := isoMatchOuter(text, true); ok {
+		caps = c
+	} else if c, ok := isoMatchOuter(text, false); ok {
+		caps = c
+		extended = false
+	} else {
+		return zero, false
+	}
+	datePart := text[caps.dateStart:caps.dateEnd]
+	patterns := []const string{
+		"Sdddddd-dd-dd", "dddd-dd-dd", "dddd-Wdd-d", "dddd-Wdd",
+		"dddd-ddd", "dddd-dd", "Sdddddddddd", "dddddddd",
+		"ddddWddd", "ddddWdd", "ddddddd", "dddddd", "dddd",
+	}
+	names := []const string{
+		"YYYYYY-MM-DD", "YYYY-MM-DD", "GGGG-[W]WW-E", "GGGG-[W]WW",
+		"YYYY-DDD", "YYYY-MM", "YYYYYYMMDD", "YYYYMMDD",
+		"GGGG[W]WWE", "GGGG[W]WW", "YYYYDDD", "YYYYMM", "YYYY",
+	}
+	allowTime := []const bool{true, true, true, false, true, false, true, true, true, false, true, false, false}
+	dateFmt := ""
+	allow := false
+	for i := 0; i < len(patterns); i++ {
+		if isoPatExists(patterns[i], datePart) {
+			dateFmt = names[i]
+			allow = allowTime[i]
+			break
+		}
+	}
+	if len(dateFmt) == 0 {
+		return zero, false
+	}
+	timeFmt := ""
+	if caps.hasTime {
+		tp := text[caps.timeStart:caps.timeEnd]
+		// Match isoTimes order: extended with colons or basic without.
+		hasColon := false
+		for k := 0; k < len(tp); k++ {
+			if tp[k] == ':' {
+				hasColon = true
+				break
+			}
+		}
+		if hasColon {
+			hasDot := false
+			hasComma := false
+			colons := 0
+			for k := 0; k < len(tp); k++ {
+				if tp[k] == '.' {
+					hasDot = true
+				} else if tp[k] == ',' {
+					hasComma = true
+				} else if tp[k] == ':' {
+					colons++
+				}
+			}
+			if hasDot {
+				timeFmt = "HH:mm:ss.SSSS"
+			} else if hasComma {
+				timeFmt = "HH:mm:ss,SSSS"
+			} else if colons >= 2 {
+				timeFmt = "HH:mm:ss"
+			} else {
+				timeFmt = "HH:mm"
+			}
+		} else {
+			hasDot := false
+			hasComma := false
+			for k := 0; k < len(tp); k++ {
+				if tp[k] == '.' {
+					hasDot = true
+				} else if tp[k] == ',' {
+					hasComma = true
+				}
+			}
+			if hasDot {
+				timeFmt = "HHmmss.SSSS"
+			} else if hasComma {
+				timeFmt = "HHmmss,SSSS"
+			} else if len(tp) >= 6 {
+				timeFmt = "HHmmss"
+			} else if len(tp) >= 4 {
+				timeFmt = "HHmm"
+			} else {
+				timeFmt = "HH"
+			}
+		}
+		if !allow {
+			return zero, false
+		}
+	}
+	_ = extended
+	pic := dateFmt
+	if caps.hasTime {
+		pic = pic + string([]const byte{caps.sep}) + timeFmt
+	}
+	if caps.hasTz {
+		pic = pic + "Z"
+	}
+	m := parseFormatEngine(text, []const byte(pic), nowMs)
+	return m, true
+}

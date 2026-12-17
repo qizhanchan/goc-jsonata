@@ -1,0 +1,763 @@
+package parser
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// TokKind is the lexical token kind.
+type TokKind uint8
+
+const (
+	TkEOF TokKind = 0
+	TkName TokKind = 1
+	TkVariable TokKind = 2
+	TkString TokKind = 3
+	TkNumber TokKind = 4
+	TkValue TokKind = 5
+	TkRegex TokKind = 6
+	TkTemplate TokKind = 7
+	TkTemplateText TokKind = 8
+	TkTemplateEnd TokKind = 9
+	TkOperator TokKind = 10
+)
+
+// Token is one lexical token; Value strings live in Program.Text.
+type Token struct {
+	Kind    TokKind
+	Value   value.Str
+	Flags   value.Str // regex flags
+	Num     value.Val
+	ValKind uint8 // TkValue: 0 null, 1 false, 2 true
+	Pos     int
+}
+
+// LexTemplate tracks an open template string delimiter.
+type LexTemplate struct {
+	CloseKind uint8 // 0 = » (U+00BB), 1 = >>
+	Depth     int
+}
+
+func decodeWTF8At(b []const byte, i int) (rune, int) {
+	if i >= len(b) {
+		return rune(0xFFFD), 0
+	}
+	c := b[i]
+	if c < 0x80 {
+		return rune(c), 1
+	}
+	if c == 0xED && i+2 < len(b) && b[i+1] >= 0xA0 && b[i+1] <= 0xBF && b[i+2]&0xC0 == 0x80 {
+		r := rune(c&0x0F)<<12 | rune(b[i+1]&0x3F)<<6 | rune(b[i+2]&0x3F)
+		return r, 3
+	}
+	// Minimal UTF-8 decode.
+	if c >= 0xC2 && c <= 0xDF && i+1 < len(b) && b[i+1]&0xC0 == 0x80 {
+		return rune(c&0x1F)<<6 | rune(b[i+1]&0x3F), 2
+	}
+	if c >= 0xE0 && c <= 0xEF && i+2 < len(b) && b[i+1]&0xC0 == 0x80 && b[i+2]&0xC0 == 0x80 {
+		r := rune(c&0x0F)<<12 | rune(b[i+1]&0x3F)<<6 | rune(b[i+2]&0x3F)
+		if r >= 0xD800 && r <= 0xDFFF {
+			return rune(0xFFFD), 1
+		}
+		return r, 3
+	}
+	if c >= 0xF0 && c <= 0xF4 && i+3 < len(b) && b[i+1]&0xC0 == 0x80 && b[i+2]&0xC0 == 0x80 && b[i+3]&0xC0 == 0x80 {
+		r := rune(c&0x07)<<18 | rune(b[i+1]&0x3F)<<12 | rune(b[i+2]&0x3F)<<6 | rune(b[i+3]&0x3F)
+		if r >= 0x10000 && r <= 0x10FFFF {
+			return r, 4
+		}
+	}
+	return rune(0xFFFD), 1
+}
+
+func sourceToUTF16(src []const byte) Vec[uint16] {
+	var out Vec[uint16]
+	i := 0
+	for i < len(src) {
+		r, size := decodeWTF8At(src, i)
+		if size == 0 {
+			size = 1
+			r = 0xFFFD
+		}
+		i += size
+		if r >= 0x10000 {
+			u := uint32(r) - 0x10000
+			out = append(out, uint16(0xD800+(u>>10)), uint16(0xDC00+(u&0x3FF)))
+		} else {
+			out = append(out, uint16(r))
+		}
+	}
+	return out
+}
+
+func appendWTF8Unit(out *Vec[byte], u uint16) {
+	if u < 0x80 {
+		*out = append(*out, byte(u))
+		return
+	}
+	if u < 0x800 {
+		*out = append(*out, byte(0xC0|(u>>6)), byte(0x80|(u&0x3F)))
+		return
+	}
+	*out = append(*out, byte(0xE0|(u>>12)), byte(0x80|((u>>6)&0x3F)), byte(0x80|(u&0x3F)))
+}
+
+func utf16ToWTF8(units []const uint16) Vec[byte] {
+	var out Vec[byte]
+	i := 0
+	for i < len(units) {
+		u := units[i]
+		if u >= 0xD800 && u <= 0xDBFF && i+1 < len(units) {
+			lo := units[i+1]
+			if lo >= 0xDC00 && lo <= 0xDFFF {
+				r := uint32(0x10000) + ((uint32(u) - 0xD800) << 10) + (uint32(lo) - 0xDC00)
+				out = append(out,
+					byte(0xF0|((r>>18)&0x07)),
+					byte(0x80|((r>>12)&0x3F)),
+					byte(0x80|((r>>6)&0x3F)),
+					byte(0x80|(r&0x3F)))
+				i += 2
+				continue
+			}
+		}
+		appendWTF8Unit(&out, u)
+		i++
+	}
+	return out
+}
+
+func (p *Parser) addTextBytes(b []const byte) (value.Str, bool) {
+	s, err := p.Prog.Text.PutBytes(b)
+	if err != nil {
+		if p.Err == nil {
+			p.Err = err
+		}
+		return value.Str{}, false
+	}
+	return s, true
+}
+
+func (p *Parser) addTextUnits(units []const uint16) (value.Str, bool) {
+	b := utf16ToWTF8(units)
+	return p.addTextBytes(b[:])
+}
+
+func (p *const Parser) lexChar(i int) int {
+	if i < 0 || i >= len(p.LexSrc) {
+		return -1
+	}
+	return int(p.LexSrc[i])
+}
+
+func isLexSpace(c int) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v'
+}
+
+func isOpChar(c int) bool {
+	switch c {
+	case '.', '[', ']', '{', '}', '(', ')', ',', '@', '#', ';', ':', '?',
+		'+', '-', '*', '/', '%', '|', '=', '<', '>', '^', '!', '~', '&':
+		return true
+	default:
+		return false
+	}
+}
+
+func isHex(c int) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func hexVal(c int) int {
+	if c >= '0' && c <= '9' {
+		return c - '0'
+	}
+	if c >= 'a' && c <= 'f' {
+		return c - 'a' + 10
+	}
+	return c - 'A' + 10
+}
+
+func isTemplateExtra(c int) bool {
+	return c == '{' || c == '}' || c == '<' || c == '>' || c == 0x00AB || c == 0x00BB
+}
+
+// scanEscape is called with LexPos on the character after the backslash.
+// It returns the decoded code unit. It leaves LexPos on the consumed
+// character (as the reference does), except for \u where it advances past
+// the four hex digits.
+func (p *Parser) scanEscape(extra bool) (uint16, bool) {
+	c := p.lexChar(p.LexPos)
+	if c < 0 {
+		return p.failEscapeNoChar()
+	}
+	switch c {
+	case '"':
+		return uint16('"'), true
+	case '\\':
+		return uint16('\\'), true
+	case '/':
+		return uint16('/'), true
+	case 'b':
+		return uint16('\b'), true
+	case 'f':
+		return uint16('\f'), true
+	case 'n':
+		return uint16('\n'), true
+	case 'r':
+		return uint16('\r'), true
+	case 't':
+		return uint16('\t'), true
+	}
+	if extra && isTemplateExtra(c) {
+		return uint16(c), true
+	}
+	if c == 'u' {
+		if p.LexPos+4 >= len(p.LexSrc) {
+			// check whether enough chars follow
+			if p.LexPos+4 > len(p.LexSrc) {
+				p.failEscape("S0104", 0)
+				return 0, false
+			}
+		}
+		h0 := p.lexChar(p.LexPos + 1)
+		h1 := p.lexChar(p.LexPos + 2)
+		h2 := p.lexChar(p.LexPos + 3)
+		h3 := p.lexChar(p.LexPos + 4)
+		if !isHex(h0) || !isHex(h1) || !isHex(h2) || !isHex(h3) {
+			p.failEscape("S0104", 0)
+			return 0, false
+		}
+		v := hexVal(h0)<<12 | hexVal(h1)<<8 | hexVal(h2)<<4 | hexVal(h3)
+		p.LexPos += 4
+		return uint16(v), true
+	}
+	// Illegal escape sequence: token is the escaped character (may be empty at EOF).
+	var units Vec[uint16]
+	units = append(units, uint16(c))
+	txt, ok := p.addTextUnits(units[:])
+	if !ok {
+		return 0, false
+	}
+	_ = txt
+	p.failEscape("S0103", c)
+	return 0, false
+}
+
+func (p *Parser) failEscape(code string, c int) {
+	if p.Err != nil {
+		return
+	}
+	if code == "S0104" {
+		p.Err = newError("S0104", p.LexPos, true, noVal(), noVal())
+		return
+	}
+	var units Vec[uint16]
+	if c >= 0 {
+		units = append(units, uint16(c))
+	}
+	b := utf16ToWTF8(units[:])
+	tok := ""
+	if len(b) > 0 {
+		tok = string(b[:])
+	}
+	p.Err = newError("S0103", p.LexPos, true, strVal(tok), noVal())
+}
+
+func (p *Parser) failEscapeNoChar() (uint16, bool) {
+	if p.Err == nil {
+		p.Err = newError("S0103", p.LexPos, true, strVal(""), noVal())
+	}
+	return 0, false
+}
+
+func (p *Parser) templateIsClose(tm LexTemplate) bool {
+	if tm.CloseKind == 0 {
+		return p.lexChar(p.LexPos) == 0x00BB
+	}
+	return p.lexChar(p.LexPos) == '>' && p.lexChar(p.LexPos+1) == '>'
+}
+
+func (p *Parser) nextTemplateToken() (Token, bool) {
+	if p.LexPos >= len(p.LexSrc) {
+		return Token{}, false
+	}
+	tm := p.LexTemplates[len(p.LexTemplates)-1]
+	if p.templateIsClose(tm) {
+		posSave := p.LexPos
+		if tm.CloseKind == 0 {
+			p.LexPos++
+			p.LexTemplates.Truncate(len(p.LexTemplates) - 1)
+			v, ok := p.addTextBytes([]const byte("»"))
+			if !ok {
+				return Token{}, false
+			}
+			return Token{Kind: TkTemplateEnd, Value: v, Pos: posSave + 1}, true
+		}
+		p.LexPos += 2
+		p.LexTemplates.Truncate(len(p.LexTemplates) - 1)
+		v, ok := p.addTextBytes([]const byte(">>"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkTemplateEnd, Value: v, Pos: posSave + 2}, true
+	}
+	var units Vec[uint16]
+	for p.LexPos < len(p.LexSrc) {
+		c := p.lexChar(p.LexPos)
+		if c == '{' || p.templateIsClose(tm) {
+			break
+		}
+		if c == '\\' {
+			p.LexPos++
+			u, ok := p.scanEscape(true)
+			if !ok {
+				return Token{}, false
+			}
+			units = append(units, u)
+		} else if c == '}' {
+			if p.Err == nil {
+				p.Err = newError("S0108", p.LexPos+1, true, strVal("}"), noVal())
+			}
+			return Token{}, false
+		} else {
+			units = append(units, uint16(c))
+		}
+		p.LexPos++
+	}
+	v, ok := p.addTextUnits(units[:])
+	if !ok {
+		return Token{}, false
+	}
+	return Token{Kind: TkTemplateText, Value: v, Pos: p.LexPos}, true
+}
+
+func (p *Parser) scanRegex(start int) (value.Str, value.Str, bool) {
+	// LexPos is at the first pattern character; start is that position.
+	depth := 0
+	for p.LexPos < len(p.LexSrc) {
+		c := p.lexChar(p.LexPos)
+		if c == '/' && depth == 0 {
+			bs := 0
+			for p.lexChar(p.LexPos-(bs+1)) == '\\' {
+				bs++
+			}
+			if bs%2 == 0 {
+				if p.LexPos == start {
+					if p.Err == nil {
+						p.Err = newError("S0301", p.LexPos, true, noVal(), noVal())
+					}
+					return value.Str{}, value.Str{}, false
+				}
+				patUnits := p.LexSrc[start:p.LexPos]
+				// Escape unescaped '/' outside character classes like RegExp.source.
+				var pat Vec[uint16]
+				classDepth := 0
+				for i := 0; i < len(patUnits); i++ {
+					u := patUnits[i]
+					if u == '[' {
+						classDepth++
+					} else if u == ']' && classDepth > 0 {
+						classDepth--
+					}
+					if u == '/' && classDepth == 0 {
+						bs := 0
+						for i-1-bs >= 0 && patUnits[i-1-bs] == '\\' {
+							bs++
+						}
+						if bs%2 == 0 {
+							pat = append(pat, '\\')
+						}
+					}
+					if u == '\n' {
+						pat = append(pat, '\\', 'n')
+					} else if u == '\r' {
+						pat = append(pat, '\\', 'r')
+					} else if u == 0x2028 {
+						pat = append(pat, '\\', 'u', '2', '0', '2', '8')
+					} else if u == 0x2029 {
+						pat = append(pat, '\\', 'u', '2', '0', '2', '9')
+					} else {
+						pat = append(pat, u)
+					}
+				}
+				patStr, ok := p.addTextUnits(pat[:])
+				if !ok {
+					return value.Str{}, value.Str{}, false
+				}
+				p.LexPos++
+				c = p.lexChar(p.LexPos)
+				hasI := false
+				hasM := false
+				for c == 'i' || c == 'm' {
+					if c == 'i' {
+						hasI = true
+					} else {
+						hasM = true
+					}
+					p.LexPos++
+					c = p.lexChar(p.LexPos)
+				}
+				var flagUnits Vec[uint16]
+				flagUnits = append(flagUnits, 'g')
+				if hasI {
+					flagUnits = append(flagUnits, 'i')
+				}
+				if hasM {
+					flagUnits = append(flagUnits, 'm')
+				}
+				flagStr, ok := p.addTextUnits(flagUnits[:])
+				if !ok {
+					return value.Str{}, value.Str{}, false
+				}
+				return patStr, flagStr, true
+			}
+		}
+		if (c == '(' || c == '[' || c == '{') && p.lexChar(p.LexPos-1) != '\\' {
+			depth++
+		}
+		if (c == ')' || c == ']' || c == '}') && p.lexChar(p.LexPos-1) != '\\' {
+			depth--
+		}
+		p.LexPos++
+	}
+	if p.Err == nil {
+		p.Err = newError("S0302", p.LexPos, true, noVal(), noVal())
+	}
+	return value.Str{}, value.Str{}, false
+}
+
+func (p *Parser) lexNext(infix bool) (Token, bool) {
+	if len(p.LexTemplates) > 0 {
+		tm := p.LexTemplates[len(p.LexTemplates)-1]
+		if tm.Depth == 0 && p.lexChar(p.LexPos) != '{' {
+			return p.nextTemplateToken()
+		}
+	}
+	if p.LexPos >= len(p.LexSrc) {
+		return Token{}, false
+	}
+	c := p.lexChar(p.LexPos)
+	for p.LexPos < len(p.LexSrc) && isLexSpace(c) {
+		p.LexPos++
+		c = p.lexChar(p.LexPos)
+	}
+	if c == '/' && p.lexChar(p.LexPos+1) == '*' {
+		commentStart := p.LexPos
+		p.LexPos += 2
+		c = p.lexChar(p.LexPos)
+		for !(c == '*' && p.lexChar(p.LexPos+1) == '/') {
+			p.LexPos++
+			if p.LexPos >= len(p.LexSrc) {
+				if p.Err == nil {
+					p.Err = newError("S0106", commentStart, true, noVal(), noVal())
+				}
+				return Token{}, false
+			}
+			c = p.lexChar(p.LexPos)
+		}
+		p.LexPos += 2
+		c = p.lexChar(p.LexPos)
+		return p.lexNext(infix)
+	}
+	if !infix && c == '/' {
+		p.LexPos++
+		start := p.LexPos
+		pat, flags, ok := p.scanRegex(start)
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkRegex, Value: pat, Flags: flags, Pos: p.LexPos}, true
+	}
+	// Template start: « always, << only in prefix position (infix == false).
+	if c == 0x00AB {
+		p.LexPos++
+		p.LexTemplates = append(p.LexTemplates, LexTemplate{CloseKind: 0, Depth: 0})
+		v, ok := p.addTextBytes([]const byte("«"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkTemplate, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '<' && !infix && p.lexChar(p.LexPos+1) == '<' {
+		p.LexPos += 2
+		p.LexTemplates = append(p.LexTemplates, LexTemplate{CloseKind: 1, Depth: 0})
+		v, ok := p.addTextBytes([]const byte("<<"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkTemplate, Value: v, Pos: p.LexPos}, true
+	}
+	// Double-character operators.
+	nextC := p.lexChar(p.LexPos + 1)
+	if c == '.' && nextC == '.' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte(".."))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == ':' && nextC == '=' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte(":="))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '!' && nextC == '=' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte("!="))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '>' && nextC == '=' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte(">="))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '<' && nextC == '=' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte("<="))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '*' && nextC == '*' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte("**"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '~' && nextC == '>' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte("~>"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '?' && nextC == ':' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte("?:"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '?' && nextC == '?' {
+		p.LexPos += 2
+		v, ok := p.addTextBytes([]const byte("??"))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if isOpChar(c) {
+		p.LexPos++
+		if len(p.LexTemplates) > 0 {
+			idx := len(p.LexTemplates) - 1
+			tm := p.LexTemplates[idx]
+			if c == '{' {
+				tm.Depth++
+			} else if c == '}' {
+				tm.Depth--
+			}
+			p.LexTemplates[idx] = tm
+		}
+		var units [1]uint16
+		units[0] = uint16(c)
+		v, ok := p.addTextBytes([]const byte{byte(c)})
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: p.LexPos}, true
+	}
+	if c == '"' || c == '\'' {
+		quote := c
+		p.LexPos++
+		var units Vec[uint16]
+		for p.LexPos < len(p.LexSrc) {
+			cc := p.lexChar(p.LexPos)
+			if cc == '\\' {
+				p.LexPos++
+				u, ok := p.scanEscape(false)
+				if !ok {
+					return Token{}, false
+				}
+				units = append(units, u)
+			} else if cc == quote {
+				p.LexPos++
+				v, ok := p.addTextUnits(units[:])
+				if !ok {
+					return Token{}, false
+				}
+				return Token{Kind: TkString, Value: v, Pos: p.LexPos}, true
+			} else {
+				units = append(units, uint16(cc))
+			}
+			p.LexPos++
+		}
+		if p.Err == nil {
+			p.Err = newError("S0101", p.LexPos, true, noVal(), noVal())
+		}
+		return Token{}, false
+	}
+	// Number literal: /^-?(0|([1-9][0-9]*))(\.[0-9]+)?([Ee][-+]?[0-9]+)?/
+	if numStart, numEnd, ok := p.matchNumber(p.LexPos); ok {
+		rawUnits := p.LexSrc[numStart:numEnd]
+		var ascii Vec[byte]
+		for i := 0; i < len(rawUnits); i++ {
+			ascii = append(ascii, byte(rawUnits[i]))
+		}
+		txt := string(ascii[:])
+		nv, perr, nok := value.ParseNumberWithError(&p.Prog.Text, ascii[:])
+		if perr != nil {
+			if p.Err == nil {
+				p.Err = perr
+			}
+			return Token{}, false
+		}
+		valid := nok
+		if valid {
+			f := value.ToFloat(&p.Prog.Text, nv)
+			if math.IsNaN(f) || math.IsInf(f, 0) {
+				valid = false
+			}
+		}
+		if valid {
+			p.LexPos = numEnd
+			return Token{Kind: TkNumber, Num: nv, Pos: p.LexPos}, true
+		}
+		if p.Err == nil {
+			p.Err = newError("S0102", numStart, true, strVal(txt), noVal())
+		}
+		return Token{}, false
+	}
+	// Quoted name (backtick).
+	if c == '`' {
+		p.LexPos++
+		end := -1
+		for i := p.LexPos; i < len(p.LexSrc); i++ {
+			if p.lexChar(i) == '`' {
+				end = i
+				break
+			}
+		}
+		if end != -1 {
+			var units Vec[uint16]
+			units = append(units, p.LexSrc[p.LexPos:end]...)
+			v, ok := p.addTextUnits(units[:])
+			if !ok {
+				return Token{}, false
+			}
+			p.LexPos = end + 1
+			return Token{Kind: TkName, Value: v, Pos: p.LexPos}, true
+		}
+		p.LexPos = len(p.LexSrc)
+		if p.Err == nil {
+			p.Err = newError("S0105", p.LexPos, true, noVal(), noVal())
+		}
+		return Token{}, false
+	}
+	// Name or variable or keyword.
+	i := p.LexPos
+	for {
+		ch := p.lexChar(i)
+		if i == len(p.LexSrc) || isLexSpace(ch) || isOpChar(ch) {
+			break
+		}
+		i++
+	}
+	if p.lexChar(p.LexPos) == '$' {
+		var units Vec[uint16]
+		units = append(units, p.LexSrc[p.LexPos+1:i]...)
+		p.LexPos = i
+		v, ok := p.addTextUnits(units[:])
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkVariable, Value: v, Pos: i}, true
+	}
+	var units Vec[uint16]
+	units = append(units, p.LexSrc[p.LexPos:i]...)
+	nameStr, ok := p.addTextUnits(units[:])
+	if !ok {
+		return Token{}, false
+	}
+	name := p.Prog.StrText(nameStr)
+	p.LexPos = i
+	switch name {
+	case "or", "in", "and":
+		v, ok := p.addTextBytes([]const byte(name))
+		if !ok {
+			return Token{}, false
+		}
+		return Token{Kind: TkOperator, Value: v, Pos: i}, true
+	case "true":
+		return Token{Kind: TkValue, ValKind: 2, Pos: i}, true
+	case "false":
+		return Token{Kind: TkValue, ValKind: 1, Pos: i}, true
+	case "null":
+		return Token{Kind: TkValue, ValKind: 0, Pos: i}, true
+	default:
+		if p.LexPos == len(p.LexSrc) && i == p.LexPos && len(name) == 0 {
+			// This is only reached if name started empty; preserve reference EOF check.
+		}
+		if len(name) == 0 && i == len(p.LexSrc) && p.LexPos == len(p.LexSrc) {
+			// Reference: if (position === length && name === '') return null.
+			// But position was moved to i; if i == length and substring empty.
+			return Token{}, false
+		}
+		return Token{Kind: TkName, Value: nameStr, Pos: i}, true
+	}
+}
+
+func (p *const Parser) matchNumber(start int) (int, int, bool) {
+	i := start
+	if p.lexChar(i) == '-' {
+		i++
+	}
+	c := p.lexChar(i)
+	if c == '0' {
+		i++
+	} else if c >= '1' && c <= '9' {
+		i++
+		for p.lexChar(i) >= '0' && p.lexChar(i) <= '9' {
+			i++
+		}
+	} else {
+		return 0, 0, false
+	}
+	if p.lexChar(i) == '.' && p.lexChar(i+1) >= '0' && p.lexChar(i+1) <= '9' {
+		i += 2
+		for p.lexChar(i) >= '0' && p.lexChar(i) <= '9' {
+			i++
+		}
+	}
+	ec := p.lexChar(i)
+	if ec == 'e' || ec == 'E' {
+		j := i + 1
+		if p.lexChar(j) == '+' || p.lexChar(j) == '-' {
+			j++
+		}
+		if p.lexChar(j) >= '0' && p.lexChar(j) <= '9' {
+			j++
+			for p.lexChar(j) >= '0' && p.lexChar(j) <= '9' {
+				j++
+			}
+			i = j
+		}
+	}
+	return start, i, true
+}

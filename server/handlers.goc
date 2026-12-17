@@ -1,0 +1,1315 @@
+package server
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"eventloop"
+	"exec"
+	"future"
+	"io"
+	"mem"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-jsonata"
+	"github.com/qizhanchan/goc-jsonata/errs"
+	"github.com/qizhanchan/goc-jsonata/eval"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Defaults from docs/server.md and the service limits.
+// DefaultIdleTimeout keeps connections open longer than load balancers do
+// (Google Cloud: 600 s), so that a balancer never sends a request on a
+// connection this server is closing.
+const DefaultIdleTimeout = 620 * time.Second
+
+// DefaultHeaderTimeout is how long a client may take to send the request line
+// and headers.
+const DefaultHeaderTimeout = 10 * time.Second
+
+const (
+	DefaultMaxBody        = 40 * 1024 * 1024
+	DefaultMaxExpression  = 1 * 1024 * 1024
+	DefaultEvalTimeoutMs  int64 = 5000
+	DefaultEvalMemory     = 512 * 1024 * 1024
+	DefaultQueue          = 1024
+	DefaultKeepVersions   = 20
+	DefaultMaxInflight    int64 = 1 << 30
+	DefaultReadTimeoutMs  int64 = 60000
+	DefaultWriteTimeoutMs int64 = 60000
+)
+
+// Config is the HTTP service configuration.
+type Config struct {
+	Token           string
+	MaxBody         int
+	MaxExpression   int
+	EvalTimeoutMs   int64
+	EvalMemory      int
+	Profile         jsonata.Profile
+	Globals         ?jsonata.Globals
+	MaxInflight     int64
+	ReadTimeoutMs   int64
+	WriteTimeoutMs  int64
+}
+
+// App is the shared HTTP application: store, evaluation pool, metrics,
+// logger, body budget and monitors. Copies share the same handles and may
+// run on every core's event loop.
+unsafe @assume(Sendable, Shareable)
+type App struct {
+	store    Store
+	pool     Pool
+	metrics  Metrics
+	log      Logger
+	monitor  Monitor
+	inflight Inflight
+	wmon     WriteMonitor
+	cfg      Config
+}
+
+// NewApp creates the handler application over a shared store and pool.
+func NewApp(store Store, pool Pool, metrics Metrics, log Logger, monitor Monitor, cfg Config) App {
+	c := cfg
+	if c.MaxInflight <= 0 {
+		c.MaxInflight = DefaultMaxInflight
+	}
+	if c.MaxInflight < int64(c.MaxBody) {
+		c.MaxInflight = int64(c.MaxBody)
+	}
+	inf := NewInflight(c.MaxInflight)
+	wm := NewWriteMonitor()
+	return App{store: store, pool: pool, metrics: metrics, log: log, monitor: monitor, inflight: inf, wmon: wm, cfg: c}
+}
+
+type reqRecord struct {
+	Rule       string // validated rule name (may be missing), safe to log
+	MetricRule bool   // true only when the rule exists (metric label allowed)
+	Status     int
+	ErrCode    string
+}
+
+// ---- in-flight body budget ---------------------------------------------------
+
+type inflightState struct {
+	total int64
+	limit int64
+	held  map[int]int64
+}
+
+// Inflight bounds the sum of body sizes reserved by requests past BeforeBody.
+// Reserving and releasing are keyed by connection fd; ConnState releases any
+// leftover when a connection becomes idle or closes.
+type Inflight struct {
+	m sync.Mutex[inflightState]
+}
+
+// NewInflight creates a body-size budget.
+func NewInflight(limit int64) Inflight {
+	return Inflight{m: sync.NewMutex[inflightState](inflightState{limit: limit, held: map[int]int64{}})}
+}
+
+// Reserve tries to reserve amount bytes for connection fd.
+func (f *const Inflight) Reserve(fd int, amount int64) bool {
+	ok := false
+	f.m.With(func(st *inflightState) {
+		if prev, exists := st.held[fd]; exists {
+			st.total -= prev
+			delete(st.held, fd)
+		}
+		if st.total+amount <= st.limit {
+			st.total += amount
+			if amount > 0 {
+				st.held[fd] = amount
+			}
+			ok = true
+		}
+	})
+	return ok
+}
+
+// Release gives back whatever connection fd currently holds.
+func (f *const Inflight) Release(fd int) {
+	f.m.With(func(st *inflightState) {
+		if amount, exists := st.held[fd]; exists {
+			st.total -= amount
+			delete(st.held, fd)
+		}
+	})
+}
+
+// Used returns the currently reserved bytes.
+func (f *const Inflight) Used() int64 {
+	n := int64(0)
+	f.m.With(func(st *inflightState) { n = st.total })
+	return n
+}
+
+// ---- response write timeout monitor -----------------------------------------
+
+type wflag struct {
+	active   bool
+	timedOut bool
+}
+
+type wentry struct {
+	fd       int
+	deadline int64
+	state    sync.Mutex[wflag]
+}
+
+// WriteMonitor enforces the response write timeout without touching handler
+// evaluation time: a deadline is registered only when the handler flushes the
+// response, and the connection is shut down if the socket write stalls.
+type WriteMonitor struct {
+	m sync.Mutex[map[int]wentry]
+}
+
+// NewWriteMonitor starts the response write deadline monitor.
+func NewWriteMonitor() WriteMonitor {
+	w := WriteMonitor{m: sync.NewMutex[map[int]wentry](map[int]wentry{})}
+	ww := w
+	h := thread.Spawn(new(move func() { writeMonitorLoop(ww) }))
+	h.Detach()
+	return w
+}
+
+// Register records a write deadline for fd.
+func (w *const WriteMonitor) Register(fd int, deadline int64, state sync.Mutex[wflag]) {
+	w.m.With(func(st *map[int]wentry) {
+		(*st)[fd] = wentry{fd: fd, deadline: deadline, state: state}
+	})
+}
+
+// Unregister removes fd's write deadline.
+func (w *const WriteMonitor) Unregister(fd int) {
+	w.m.With(func(st *map[int]wentry) {
+		delete(*st, fd)
+	})
+}
+
+func writeMonitorLoop(w WriteMonitor) {
+	for {
+		time.Sleep(5 * time.Millisecond)
+		var list Vec[wentry]
+		w.m.With(func(st *map[int]wentry) {
+			for _, e := range *st {
+				list = append(list, wentry{fd: e.fd, deadline: e.deadline, state: e.state})
+			}
+		})
+		now := time.Now().UnixNano()
+		for i := 0; i < len(list); i++ {
+			e := list[i]
+			e.state.With(func(f *wflag) {
+				if f.active && now >= e.deadline {
+					f.active = false
+					f.timedOut = true
+					eventloop.ShutdownFd(e.fd)
+				}
+			})
+		}
+	}
+}
+
+// ---- error wire format -------------------------------------------------------
+
+func appendJSONString(out *Vec[byte], s string) {
+	value.EncodeString(out, []const byte(s))
+}
+
+func encodeWireError(e WireError) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, `{"error":{"code":`...)
+	appendJSONString(&out, e.Code)
+	out = append(out, `,"message":`...)
+	appendJSONString(&out, e.Message)
+	if e.HasPosition {
+		out = append(out, `,"position":`...)
+		out = strconv.AppendInt(move out, int64(e.Position), 10)
+	}
+	if e.HasToken {
+		out = append(out, `,"token":`...)
+		appendJSONString(&out, e.Token)
+	}
+	out = append(out, `}}`...)
+	return out
+}
+
+func messageForCode(code, token, val string) string {
+	tmpl := errs.Message(code)
+	if tmpl == "" {
+		return code
+	}
+	s := strings.ReplaceAll(tmpl, "{{token}}", token)
+	s = strings.ReplaceAll(s, "{{value}}", val)
+	s = strings.ReplaceAll(s, "{{value2}}", val)
+	s = strings.ReplaceAll(s, "{{severity}}", "error")
+	s = strings.ReplaceAll(s, "{{index}}", "")
+	s = strings.ReplaceAll(s, "{{type}}", "")
+	s = strings.ReplaceAll(s, "{{functionName}}", "")
+	s = strings.ReplaceAll(s, "{{method}}", "")
+	if s == "" {
+		return code
+	}
+	return s
+}
+
+func errValueText(ev parser.ErrValue) string {
+	switch ev.Kind {
+	case 1:
+		return ev.Str
+	case 2:
+		return strconv.FormatFloat(ev.Num, 'g', -1, 64)
+	case 3:
+		if ev.Bool {
+			return "true"
+		}
+		return "false"
+	case 4:
+		return "null"
+	case 5:
+		return "(regex)"
+	default:
+		return ""
+	}
+}
+
+func wireErrorFromValue(err error) WireError {
+	if e := errors.As[value.Error](err); e != nil {
+		msg := e.Message
+		if msg == "" {
+			msg = messageForCode(e.Code, "", "")
+		}
+		return WireError{
+			Code:        e.Code,
+			Message:     msg,
+			Position:    e.Offset,
+			HasPosition: e.Offset >= 0,
+		}
+	}
+	return WireError{Code: "D2001", Message: "invalid JSON"}
+}
+
+func wireErrorFromCompile(err error) WireError {
+	if e := errors.As[parser.Error](err); e != nil {
+		tok := errValueText(e.Token)
+		val := errValueText(e.Value)
+		out := WireError{
+			Code:        e.Code,
+			Message:     messageForCode(e.Code, tok, val),
+			Position:    e.Position,
+			HasPosition: e.HasPosition,
+		}
+		if e.Token.Kind != 0 {
+			out.Token = tok
+			out.HasToken = true
+		}
+		return out
+	}
+	return WireError{Code: "internal_error", Message: "internal error"}
+}
+
+func wireErrorFromEval(store *const value.Store, err error) WireError {
+	if e := errors.As[eval.Error](err); e != nil {
+		msg := e.Message
+		if msg == "" {
+			msg = messageForCode(e.Code, e.Token, "")
+		}
+		out := WireError{
+			Code:        e.Code,
+			Message:     msg,
+			Position:    e.Position,
+			HasPosition: e.HasPosition,
+		}
+		if e.HasToken {
+			out.Token = e.Token
+			out.HasToken = true
+		}
+		return out
+	}
+	if e := errors.As[parser.Error](err); e != nil {
+		tok := errValueText(e.Token)
+		val := errValueText(e.Value)
+		out := WireError{
+			Code:        e.Code,
+			Message:     messageForCode(e.Code, tok, val),
+			Position:    e.Position,
+			HasPosition: e.HasPosition,
+		}
+		if e.Token.Kind != 0 {
+			out.Token = tok
+			out.HasToken = true
+		}
+		return out
+	}
+	if e := errors.As[value.Error](err); e != nil {
+		msg := e.Message
+		if msg == "" {
+			msg = messageForCode(e.Code, "", "")
+		}
+		return WireError{
+			Code:        e.Code,
+			Message:     msg,
+			Position:    e.Offset,
+			HasPosition: e.Offset >= 0,
+		}
+	}
+	_ = store
+	return WireError{Code: "internal_error", Message: "internal error"}
+}
+
+func internalError() WireError {
+	return WireError{Code: "internal_error", Message: "internal error"}
+}
+
+// ---- response helpers --------------------------------------------------------
+
+func writeJSON(w *http.ResponseWriter, status int, body []const byte) {
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	if len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+}
+
+func writeText(w *http.ResponseWriter, status int, contentType string, body []const byte) {
+	h := w.Header()
+	h.Set("Content-Type", contentType)
+	h.Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(status)
+	if len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+}
+
+func respondError(w *http.ResponseWriter, rec *reqRecord, status int, e WireError) {
+	body := encodeWireError(e)
+	writeJSON(w, status, body[:])
+	rec.Status = status
+	rec.ErrCode = e.Code
+}
+
+// flushResponse sends the response and applies the write timeout only from
+// this point on (so a response waiting for an evaluation is never cut short).
+async func (a *const App) flushResponse(w *http.ResponseWriter, r *http.Request, rec *reqRecord) {
+	if a.cfg.WriteTimeoutMs <= 0 {
+		rc := http.NewResponseController(w)
+		_ = await rc.Flush()
+		return
+	}
+	fd := context.Value[connFDKey, int](r.Context(), connFDKey{}) ?? -1
+	if fd < 0 {
+		rc := http.NewResponseController(w)
+		_ = await rc.Flush()
+		return
+	}
+	var state sync.Mutex[wflag] = sync.NewMutex[wflag](wflag{active: true})
+	deadline := time.Now().UnixNano() + a.cfg.WriteTimeoutMs*1_000_000
+	a.wmon.Register(fd, deadline, state)
+	rc := http.NewResponseController(w)
+	_ = await rc.Flush()
+	timedOut := false
+	state.With(func(f *wflag) {
+		f.active = false
+		timedOut = f.timedOut
+	})
+	a.wmon.Unregister(fd)
+	if timedOut {
+		rec.ErrCode = "write_timeout"
+	}
+}
+
+func (a *const App) completeRequest(rec *reqRecord, start time.Time) {
+	durNs := int64(time.Since(start))
+	status := rec.Status
+	if status == 0 {
+		status = 500
+	}
+	a.metrics.RecordRequest(rec.Rule, rec.MetricRule, status, durNs)
+	var fields Vec[Field]
+	fields = append(fields, FInt("status", int64(status)))
+	fields = append(fields, FInt("duration_ms", durNs/1_000_000))
+	if rec.Rule != "" {
+		fields = append(fields, FStr("rule", rec.Rule))
+	}
+	if rec.ErrCode != "" {
+		fields = append(fields, FStr("code", rec.ErrCode))
+	}
+	a.log.Info("request", fields[:]...)
+}
+
+// ---- disconnect monitor ------------------------------------------------------
+
+unsafe @extern("recv")
+func rawRecv(fd int32, buf *byte, n int, flags int32) int
+
+func peerClosed(fd int) bool {
+	var b byte
+	// MSG_PEEK = 2 on both Linux and Darwin; eventloop sockets are
+	// non-blocking, so this never blocks. 0 means the peer sent FIN.
+	n := rawRecv(int32(fd), &b, 1, 2)
+	return n == 0
+}
+
+type connFDKey struct{}
+
+type monEntry struct {
+	fd  int
+	sig exec.Signal
+}
+
+// Monitor watches active evaluation connections and fires the cancel signal
+// when a client disconnects. One thread polls every 50 ms.
+unsafe @assume(Sendable, Shareable)
+type Monitor struct {
+	m sync.Mutex[map[int]exec.Signal]
+}
+
+// NewMonitor starts the disconnect monitor.
+func NewMonitor() Monitor {
+	m := Monitor{m: sync.NewMutex[map[int]exec.Signal](map[int]exec.Signal{})}
+	mm := m
+	h := thread.Spawn(new(move func() { monitorLoop(mm) }))
+	h.Detach()
+	return m
+}
+
+// Register adds fd with its cancel signal.
+func (m *const Monitor) Register(fd int, sig exec.Signal) {
+	m.m.With(func(st *map[int]exec.Signal) {
+		(*st)[fd] = sig
+	})
+}
+
+// Unregister removes fd.
+func (m *const Monitor) Unregister(fd int) {
+	m.m.With(func(st *map[int]exec.Signal) {
+		delete(*st, fd)
+	})
+}
+
+func monitorLoop(m Monitor) {
+	for {
+		time.Sleep(50 * time.Millisecond)
+		var list Vec[monEntry]
+		m.m.With(func(st *map[int]exec.Signal) {
+			for fd, sig := range *st {
+				list = append(list, monEntry{fd: fd, sig: sig})
+			}
+		})
+		for i := 0; i < len(list); i++ {
+			if peerClosed(list[i].fd) {
+				list[i].sig.Fire()
+			}
+		}
+	}
+}
+
+type jobGuard struct {
+	cancel     sync.Mutex[bool]
+	mon        Monitor
+	pool       Pool
+	id         uint64
+	fd         int
+	registered bool
+}
+
+func (g *const jobGuard) touch() {}
+
+func (g *const jobGuard) cancelNow() {
+	g.cancel.With(func(b *bool) { *b = true })
+	g.pool.Cancel(g.id)
+}
+
+drop (g *jobGuard) {
+	g.cancel.With(func(b *bool) { *b = true })
+	g.pool.Cancel(g.id)
+	if g.registered {
+		g.mon.Unregister(g.fd)
+	}
+}
+
+// ---- request parsing ---------------------------------------------------------
+
+func readBody(r *http.Request) (Vec[byte], error) {
+	if r.Body != nil {
+		body, err := io.ReadAll(&r.Body)
+		if err != nil {
+			return Vec[byte]{}, err
+		}
+		return move body, nil
+	}
+	return Vec[byte]{}, nil
+}
+
+func parseVersionQuery(r *const http.Request) (int64, bool) {
+	vs := r.URL.Query().Get("version")
+	if vs == "" {
+		return 0, true
+	}
+	if len(vs) > 18 {
+		return 0, false
+	}
+	for i := 0; i < len(vs); i++ {
+		if vs[i] < '0' || vs[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseInt(vs, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// parsePutBody validates {"expression":"..."} strictly.
+func parsePutBody(body []const byte, maxExpr int) (Vec[byte], int, WireError) {
+	if len(body) == 0 {
+		return Vec[byte]{}, 400, WireError{Code: "invalid_request", Message: "request body is required"}
+	}
+	var st value.Store = value.NewStore(0)
+	root, derr := value.Decode(&st, body)
+	if derr != nil {
+		return Vec[byte]{}, 400, wireErrorFromValue(derr)
+	}
+	var objIdx uint32
+	switch x := root.(type) {
+	case value.Obj:
+		objIdx = uint32(x)
+	default:
+		return Vec[byte]{}, 400, WireError{Code: "invalid_request", Message: "request body must be a JSON object"}
+	}
+	found := false
+	var expr Vec[byte]
+	n := st.ObjLenAt(objIdx)
+	for i := 0; i < n; i++ {
+		e := st.ObjEntryAt(objIdx, i)
+		key := string(st.Bytes(e.Key))
+		switch key {
+		case "expression":
+			switch x := e.Val.(type) {
+			case value.Str:
+				expr = append(expr, st.Bytes(x)...)
+				found = true
+			default:
+				return Vec[byte]{}, 400, WireError{Code: "invalid_request", Message: "expression must be a string"}
+			}
+		default:
+			return Vec[byte]{}, 400, WireError{Code: "invalid_request", Message: "unknown field"}
+		}
+	}
+	if !found {
+		return Vec[byte]{}, 400, WireError{Code: "invalid_request", Message: "expression is required"}
+	}
+	if len(expr) > maxExpr {
+		return Vec[byte]{}, 400, WireError{Code: "expression_too_large", Message: "expression exceeds limit"}
+	}
+	return move expr, 0, WireError{}
+}
+
+type debugRequest struct {
+	expr        Vec[byte]
+	input       Vec[byte]
+	bindings    Vec[byte]
+	hasBindings bool
+}
+
+// parseDebugBody validates {"expression","input","bindings"} and preserves
+// input/bindings numbers by encoding them again with value.Encode (never
+// through float64).
+func parseDebugBody(body []const byte, maxExpr int) (debugRequest, int, WireError) {
+	if len(body) == 0 {
+		return debugRequest{}, 400, WireError{Code: "invalid_request", Message: "request body is required"}
+	}
+	var st value.Store = value.NewStore(0)
+	root, derr := value.Decode(&st, body)
+	if derr != nil {
+		return debugRequest{}, 400, wireErrorFromValue(derr)
+	}
+	var objIdx uint32
+	switch x := root.(type) {
+	case value.Obj:
+		objIdx = uint32(x)
+	default:
+		return debugRequest{}, 400, WireError{Code: "invalid_request", Message: "request body must be a JSON object"}
+	}
+	var out debugRequest
+	haveExpr := false
+	n := st.ObjLenAt(objIdx)
+	for i := 0; i < n; i++ {
+		e := st.ObjEntryAt(objIdx, i)
+		key := string(st.Bytes(e.Key))
+		switch key {
+		case "expression":
+			switch x := e.Val.(type) {
+			case value.Str:
+				out.expr = append(out.expr, st.Bytes(x)...)
+				haveExpr = true
+			default:
+				return debugRequest{}, 400, WireError{Code: "invalid_request", Message: "expression must be a string"}
+			}
+		case "input":
+			value.Encode(&st, e.Val, &out.input)
+		case "bindings":
+			switch x := e.Val.(type) {
+			case value.Obj:
+				_ = x
+				value.Encode(&st, e.Val, &out.bindings)
+				out.hasBindings = true
+			default:
+				return debugRequest{}, 400, WireError{Code: "invalid_request", Message: "bindings must be an object"}
+			}
+		default:
+			return debugRequest{}, 400, WireError{Code: "invalid_request", Message: "unknown field"}
+		}
+	}
+	if !haveExpr {
+		return debugRequest{}, 400, WireError{Code: "invalid_request", Message: "expression is required"}
+	}
+	if len(out.expr) > maxExpr {
+		return debugRequest{}, 400, WireError{Code: "expression_too_large", Message: "expression exceeds limit"}
+	}
+	return out, 0, WireError{}
+}
+
+// ---- responses for rules -----------------------------------------------------
+
+func encodeVersionBody(version int64) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, `{"version":`...)
+	out = strconv.AppendInt(move out, version, 10)
+	out = append(out, '}')
+	return out
+}
+
+func encodeRuleBody(rv RuleVersion) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, `{"name":`...)
+	appendJSONString(&out, rv.Name)
+	out = append(out, `,"version":`...)
+	out = strconv.AppendInt(move out, rv.Version, 10)
+	out = append(out, `,"latest_version":`...)
+	out = strconv.AppendInt(move out, rv.Version, 10)
+	out = append(out, `,"created_at":`...)
+	out = strconv.AppendInt(move out, rv.CreatedAt, 10)
+	out = append(out, `,"expression":`...)
+	appendJSONString(&out, rv.Expression)
+	out = append(out, '}')
+	return out
+}
+
+func encodeRuleListBody(infos []const RuleInfo) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, `{"rules":[`...)
+	for i := 0; i < len(infos); i++ {
+		if i > 0 {
+			out = append(out, ',')
+		}
+		info := infos[i]
+		out = append(out, `{"name":`...)
+		appendJSONString(&out, info.Name)
+		out = append(out, `,"latest_version":`...)
+		out = strconv.AppendInt(move out, info.LatestVersion, 10)
+		out = append(out, `,"version":`...)
+		out = strconv.AppendInt(move out, info.LatestVersion, 10)
+		out = append(out, `,"updated_at":`...)
+		out = strconv.AppendInt(move out, info.UpdatedAt, 10)
+		out = append(out, '}')
+	}
+	out = append(out, `]}`...)
+	return out
+}
+
+func successResultBody(res *const JobResult) Vec[byte] {
+	if !res.Defined {
+		return Vec[byte]{'{', '}'}
+	}
+	var out Vec[byte]
+	out = append(out, `{"result":`...)
+	out = append(out, res.Output[:]...)
+	out = append(out, '}')
+	return out
+}
+
+// ---- gate (BeforeBody) and request handlers ----------------------------------
+
+func (a *const App) evalOpts() jsonata.Options {
+	opts := jsonata.Options{
+		TimeLimitMs:      a.cfg.EvalTimeoutMs,
+		MemoryLimit:      a.cfg.EvalMemory,
+		StackBudgetBytes: WorkerStackBytes - (4 << 20),
+		Profile:          a.cfg.Profile,
+	}
+	if g := a.cfg.Globals; g != nil {
+		opts.Globals = g
+	}
+	return move opts
+}
+
+func (a *const App) checkAuth(r *const http.Request) bool {
+	if a.cfg.Token == "" {
+		return true
+	}
+	got := r.Header.Get("Authorization")
+	want := "Bearer " + a.cfg.Token
+	return subtle.ConstantTimeCompare([]const byte(got), []const byte(want)) == 1
+}
+
+func (a *const App) methodNotAllowed(w *http.ResponseWriter, rec *reqRecord, allow string) {
+	w.Header().Set("Allow", allow)
+	respondError(w, rec, 405, WireError{Code: "method_not_allowed", Message: "method not allowed"})
+}
+
+func (a *const App) checkBodyLimit(w *http.ResponseWriter, r *const http.Request, rec *reqRecord) bool {
+	if r.ContentLength > int64(a.cfg.MaxBody) {
+		respondError(w, rec, 413, WireError{Code: "payload_too_large", Message: "request body too large"})
+		return false
+	}
+	return true
+}
+
+func (a *const App) reserveInflight(w *http.ResponseWriter, r *const http.Request, rec *reqRecord, bodyAlreadyChecked bool) bool {
+	if !bodyAlreadyChecked {
+		if !a.checkBodyLimit(w, r, rec) {
+			return false
+		}
+	}
+	amount := r.ContentLength
+	if amount < 0 {
+		amount = int64(a.cfg.MaxBody)
+	}
+	if amount <= 0 {
+		return true
+	}
+	fd := context.Value[connFDKey, int](r.Context(), connFDKey{}) ?? -1
+	if fd < 0 {
+		return true
+	}
+	if !a.inflight.Reserve(fd, amount) {
+		w.Header().Set("Retry-After", "1")
+		respondError(w, rec, 503, WireError{Code: "in_flight_limit", Message: "too many request bodies in flight"})
+		return false
+	}
+	return true
+}
+
+// gateRequest runs in BeforeBody, before any body bytes are read. It answers
+// auth/path/method/name/size/existence refusals and reserves the in-flight
+// body budget; it returns true only when the request should proceed.
+func (a *const App) gateRequest(w *http.ResponseWriter, r *const http.Request, rec *reqRecord) bool {
+	path := r.URL.Path
+	if path == "/healthz" {
+		if r.Method != "GET" && r.Method != "HEAD" {
+			a.methodNotAllowed(w, rec, "GET, HEAD")
+			return false
+		}
+		return a.reserveInflight(w, r, rec, false)
+	}
+	if !a.checkAuth(r) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		respondError(w, rec, 401, WireError{Code: "unauthorized", Message: "missing or invalid bearer token"})
+		return false
+	}
+	if path == "/metrics" {
+		if r.Method != "GET" && r.Method != "HEAD" {
+			a.methodNotAllowed(w, rec, "GET, HEAD")
+			return false
+		}
+		return a.reserveInflight(w, r, rec, false)
+	}
+	if path == "/v1/evaluate" {
+		if r.Method != "POST" {
+			a.methodNotAllowed(w, rec, "POST")
+			return false
+		}
+		return a.reserveInflight(w, r, rec, false)
+	}
+	if path == "/v1/rules" {
+		if r.Method != "GET" && r.Method != "HEAD" {
+			a.methodNotAllowed(w, rec, "GET, HEAD")
+			return false
+		}
+		return a.reserveInflight(w, r, rec, false)
+	}
+	const rulesPrefix = "/v1/rules/"
+	if strings.HasPrefix(path, rulesPrefix) {
+		rest := path[len(rulesPrefix):]
+		if len(rest) == 0 {
+			respondError(w, rec, 400, WireError{Code: "invalid_name", Message: "invalid rule name"})
+			return false
+		}
+		if strings.HasSuffix(rest, "/evaluate") {
+			name := rest[:len(rest)-len("/evaluate")]
+			if !ValidName(name) {
+				respondError(w, rec, 400, WireError{Code: "invalid_name", Message: "invalid rule name"})
+				return false
+			}
+			rec.Rule = name
+			if r.Method != "POST" {
+				a.methodNotAllowed(w, rec, "POST")
+				return false
+			}
+			if !a.checkBodyLimit(w, r, rec) {
+				return false
+			}
+			version, ok := parseVersionQuery(r)
+			if !ok {
+				respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "invalid version"})
+				return false
+			}
+			if !a.store.VersionExists(name, version) {
+				respondError(w, rec, 404, WireError{Code: "not_found", Message: "rule not found"})
+				return false
+			}
+			return a.reserveInflight(w, r, rec, true)
+		}
+		name := rest
+		if !ValidName(name) {
+			respondError(w, rec, 400, WireError{Code: "invalid_name", Message: "invalid rule name"})
+			return false
+		}
+		rec.Rule = name
+		switch r.Method {
+		case "GET", "HEAD":
+			if !a.checkBodyLimit(w, r, rec) {
+				return false
+			}
+			version, ok := parseVersionQuery(r)
+			if !ok {
+				respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "invalid version"})
+				return false
+			}
+			if !a.store.VersionExists(name, version) {
+				respondError(w, rec, 404, WireError{Code: "not_found", Message: "rule not found"})
+				return false
+			}
+			return a.reserveInflight(w, r, rec, true)
+		case "PUT":
+			return a.reserveInflight(w, r, rec, false)
+		case "DELETE":
+			if !a.checkBodyLimit(w, r, rec) {
+				return false
+			}
+			if !a.store.Exists(name) {
+				respondError(w, rec, 404, WireError{Code: "not_found", Message: "rule not found"})
+				return false
+			}
+			return a.reserveInflight(w, r, rec, true)
+		default:
+			a.methodNotAllowed(w, rec, "GET, HEAD, PUT, DELETE")
+			return false
+		}
+	}
+	respondError(w, rec, 404, WireError{Code: "not_found", Message: "not found"})
+	return false
+}
+
+async func (a *const App) beforeBody(w *http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	rec := reqRecord{}
+	if a.gateRequest(w, r, &rec) {
+		return
+	}
+	await a.flushResponse(w, r, &rec)
+	a.completeRequest(&rec, start)
+}
+
+type beforeHandler struct {
+	app App
+}
+
+async func (b *const beforeHandler) ServeHTTP(w *http.ResponseWriter, r *http.Request) {
+	await b.app.beforeBody(w, r)
+}
+
+// runJob submits one task to the shared worker queue and waits for its
+// result without blocking the network thread. It writes 503/500/aborted
+// answers itself and returns ok=false in those cases.
+async func (a *const App) runJob(w *http.ResponseWriter, r *http.Request, rec *reqRecord, move j Job) (JobResult, bool) {
+	rtOpt := await exec.Current()
+	if rtOpt == nil {
+		respondError(w, rec, 500, internalError())
+		return JobResult{}, false
+	}
+	rt := rtOpt
+	sigOpt, sigErr := rt.NewSignal()
+	if sigErr != nil {
+		respondError(w, rec, 500, internalError())
+		return JobResult{}, false
+	}
+	sig := sigOpt
+	cancelSigOpt, cancelErr := rt.NewSignal()
+	if cancelErr != nil {
+		respondError(w, rec, 500, internalError())
+		return JobResult{}, false
+	}
+	cancelSig := cancelSigOpt
+	cflag := sync.NewMutex[bool](false)
+	slot := sync.NewMutex[?JobResult](nil)
+	fd := context.Value[connFDKey, int](r.Context(), connFDKey{}) ?? -1
+	id := a.pool.NewJobID()
+	guard := jobGuard{cancel: cflag, mon: a.monitor, pool: a.pool, id: id, fd: fd, registered: fd >= 0}
+	if fd >= 0 {
+		a.monitor.Register(fd, cancelSig)
+	}
+	j.ID = id
+	j.Slot = slot
+	j.Done = sig
+	j.Cancel = cflag
+	if leftover := a.pool.TrySubmit(move j); leftover != nil {
+		w.Header().Set("Retry-After", "1")
+		respondError(w, rec, 503, WireError{Code: "queue_full", Message: "evaluation queue is full"})
+		return JobResult{}, false
+	}
+	abandoned := false
+	if fd >= 0 {
+		abandoned = await future.Race[bool](
+			async func() bool {
+				await sig.Wait(rt)
+				return false
+			},
+			async func() bool {
+				await cancelSig.Wait(rt)
+				return true
+			},
+		)
+	} else {
+		await sig.Wait(rt)
+	}
+	guard.touch()
+	if abandoned {
+		guard.cancelNow()
+		rec.Status = 499
+		rec.ErrCode = "client_disconnected"
+		return JobResult{}, false
+	}
+	var outcome ?JobResult
+	slot.With(func(p *?JobResult) {
+		outcome = mem.Take(p)
+	})
+	if outcome == nil {
+		respondError(w, rec, 500, internalError())
+		return JobResult{}, false
+	}
+	status := outcome.Status
+	defined := outcome.Defined
+	version := outcome.Version
+	errVal := outcome.Err
+	out := move outcome.Output
+	var res JobResult = JobResult{
+		Status:  status,
+		Defined: defined,
+		Output:  move out,
+		Version: version,
+		Err:     errVal,
+	}
+	return res, true
+}
+
+func (a *const App) respondEvalResult(w *http.ResponseWriter, rec *reqRecord, res *const JobResult) {
+	if res.Status == 200 {
+		body := successResultBody(res)
+		writeJSON(w, 200, body[:])
+		rec.Status = 200
+		rec.ErrCode = ""
+		return
+	}
+	if res.Status == 400 || res.Status == 404 || res.Status == 422 {
+		respondError(w, rec, res.Status, res.Err)
+		return
+	}
+	respondError(w, rec, 500, internalError())
+}
+
+async func (a *const App) putRule(w *http.ResponseWriter, r *http.Request, rec *reqRecord, name string) {
+	body, rerr := readBody(r)
+	if rerr != nil {
+		respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "cannot read request body"})
+		return
+	}
+	if len(body) > a.cfg.MaxBody {
+		respondError(w, rec, 413, WireError{Code: "payload_too_large", Message: "request body too large"})
+		return
+	}
+	spec := Job{Kind: JobPutRule, Rule: name, Input: move body}
+	res, ok := await a.runJob(w, r, rec, move spec)
+	if !ok {
+		return
+	}
+	if res.Status == 200 {
+		rec.MetricRule = true
+		bodyOut := encodeVersionBody(res.Version)
+		writeJSON(w, 200, bodyOut[:])
+		rec.Status = 200
+		return
+	}
+	if res.Status == 400 || res.Status == 404 || res.Status == 422 {
+		respondError(w, rec, res.Status, res.Err)
+		return
+	}
+	respondError(w, rec, 500, internalError())
+}
+
+func (a *const App) getRule(w *http.ResponseWriter, r *http.Request, rec *reqRecord, name string) {
+	version, ok := parseVersionQuery(r)
+	if !ok {
+		respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "invalid version"})
+		return
+	}
+	rv, gerr := a.store.GetVersion(name, version)
+	if gerr != nil {
+		if errors.Is(gerr, ErrNotFound) {
+			respondError(w, rec, 404, WireError{Code: "not_found", Message: "rule not found"})
+		} else {
+			respondError(w, rec, 500, internalError())
+		}
+		return
+	}
+	rec.MetricRule = true
+	body := encodeRuleBody(rv)
+	writeJSON(w, 200, body[:])
+	rec.Status = 200
+}
+
+func (a *const App) deleteRule(w *http.ResponseWriter, rec *reqRecord, name string) {
+	existed := a.store.Exists(name)
+	deleted, derr := a.store.Delete(name)
+	if derr != nil {
+		a.log.Warn("failed to delete rule", FStr("rule", name))
+		respondError(w, rec, 500, internalError())
+		return
+	}
+	if !deleted {
+		respondError(w, rec, 404, WireError{Code: "not_found", Message: "rule not found"})
+		return
+	}
+	rec.MetricRule = existed
+	body := []const byte(`{"deleted":true}`)
+	writeJSON(w, 200, body)
+	rec.Status = 200
+}
+
+async func (a *const App) evaluateRule(w *http.ResponseWriter, r *http.Request, rec *reqRecord, name string) {
+	version, ok := parseVersionQuery(r)
+	if !ok {
+		respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "invalid version"})
+		return
+	}
+	body, rerr := readBody(r)
+	if rerr != nil {
+		respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "cannot read request body"})
+		return
+	}
+	if len(body) > a.cfg.MaxBody {
+		respondError(w, rec, 413, WireError{Code: "payload_too_large", Message: "request body too large"})
+		return
+	}
+	var comp Compiled
+	useSnapshot := false
+	if version <= 0 {
+		c, aerr := a.store.AcquireVersion(name, 0)
+		if aerr != nil {
+			if errors.Is(aerr, ErrNotFound) {
+				respondError(w, rec, 404, WireError{Code: "not_found", Message: "rule not found"})
+			} else {
+				respondError(w, rec, 500, internalError())
+			}
+			return
+		}
+		comp = c
+		useSnapshot = true
+	}
+	rec.MetricRule = true
+	spec := Job{
+		Kind:        JobEvalRule,
+		Rule:        name,
+		HasRule:     true,
+		Version:     version,
+		UseSnapshot: useSnapshot,
+		Comp:        comp,
+		Input:       move body,
+		Opts:        a.evalOpts(),
+	}
+	res, jok := await a.runJob(w, r, rec, move spec)
+	if !jok {
+		return
+	}
+	a.respondEvalResult(w, rec, &res)
+}
+
+async func (a *const App) evaluateDebug(w *http.ResponseWriter, r *http.Request, rec *reqRecord) {
+	body, rerr := readBody(r)
+	if rerr != nil {
+		respondError(w, rec, 400, WireError{Code: "invalid_request", Message: "cannot read request body"})
+		return
+	}
+	if len(body) > a.cfg.MaxBody {
+		respondError(w, rec, 413, WireError{Code: "payload_too_large", Message: "request body too large"})
+		return
+	}
+	spec := Job{Kind: JobEvalDebug, Input: move body, Opts: a.evalOpts()}
+	res, ok := await a.runJob(w, r, rec, move spec)
+	if !ok {
+		return
+	}
+	a.respondEvalResult(w, rec, &res)
+}
+
+func (a *const App) listRules(w *http.ResponseWriter, rec *reqRecord) {
+	infos := a.store.List()
+	body := encodeRuleListBody(infos[:])
+	writeJSON(w, 200, body[:])
+	rec.Status = 200
+}
+
+func (a *const App) serveMetrics(w *http.ResponseWriter, rec *reqRecord) {
+	body := a.metrics.Render(a.pool.QueueLen())
+	writeText(w, 200, "text/plain; version=0.0.4; charset=utf-8", body[:])
+	rec.Status = 200
+}
+
+async func (a *const App) route(w *http.ResponseWriter, r *http.Request, rec *reqRecord) {
+	path := r.URL.Path
+	if path == "/healthz" {
+		switch r.Method {
+		case "GET", "HEAD":
+			body := []const byte(`{"status":"ok"}`)
+			writeJSON(w, 200, body)
+			rec.Status = 200
+		default:
+			a.methodNotAllowed(w, rec, "GET, HEAD")
+		}
+		return
+	}
+	if !a.checkAuth(r) {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		respondError(w, rec, 401, WireError{Code: "unauthorized", Message: "missing or invalid bearer token"})
+		return
+	}
+	if path == "/metrics" {
+		switch r.Method {
+		case "GET", "HEAD":
+			a.serveMetrics(w, rec)
+		default:
+			a.methodNotAllowed(w, rec, "GET, HEAD")
+		}
+		return
+	}
+	if path == "/v1/evaluate" {
+		switch r.Method {
+		case "POST":
+			await a.evaluateDebug(w, r, rec)
+		default:
+			a.methodNotAllowed(w, rec, "POST")
+		}
+		return
+	}
+	if path == "/v1/rules" {
+		switch r.Method {
+		case "GET", "HEAD":
+			a.listRules(w, rec)
+		default:
+			a.methodNotAllowed(w, rec, "GET, HEAD")
+		}
+		return
+	}
+	const rulesPrefix = "/v1/rules/"
+	if strings.HasPrefix(path, rulesPrefix) {
+		rest := path[len(rulesPrefix):]
+		if len(rest) == 0 {
+			respondError(w, rec, 400, WireError{Code: "invalid_name", Message: "invalid rule name"})
+			return
+		}
+		if strings.HasSuffix(rest, "/evaluate") {
+			name := rest[:len(rest)-len("/evaluate")]
+			if !ValidName(name) {
+				respondError(w, rec, 400, WireError{Code: "invalid_name", Message: "invalid rule name"})
+				return
+			}
+			rec.Rule = name
+			if r.Method != "POST" {
+				a.methodNotAllowed(w, rec, "POST")
+				return
+			}
+			await a.evaluateRule(w, r, rec, name)
+			return
+		}
+		name := rest
+		if !ValidName(name) {
+			respondError(w, rec, 400, WireError{Code: "invalid_name", Message: "invalid rule name"})
+			return
+		}
+		rec.Rule = name
+		switch r.Method {
+		case "GET", "HEAD":
+			a.getRule(w, r, rec, name)
+		case "PUT":
+			await a.putRule(w, r, rec, name)
+		case "DELETE":
+			a.deleteRule(w, rec, name)
+		default:
+			a.methodNotAllowed(w, rec, "GET, HEAD, PUT, DELETE")
+		}
+		return
+	}
+	respondError(w, rec, 404, WireError{Code: "not_found", Message: "not found"})
+}
+
+// ServeHTTP handles one request, flushes the response, records metrics and
+// logs one JSON line. It logs only validated rule names, status, duration and
+// error code: never request bodies, expressions or tokens.
+async func (a *const App) ServeHTTP(w *http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	rec := reqRecord{}
+	await a.route(w, r, &rec)
+	await a.flushResponse(w, r, &rec)
+	fd := context.Value[connFDKey, int](r.Context(), connFDKey{}) ?? -1
+	if fd >= 0 {
+		a.inflight.Release(fd)
+	}
+	a.completeRequest(&rec, start)
+}
+
+// NewHTTPServer builds the net/http Server for one event loop. MaxBodyBytes
+// is the real body limit; BeforeBody enforces auth/routing/method/name/
+// existence/body-size and the in-flight body budget before any body is read.
+// WriteTimeout is implemented around response flushing so an evaluation that
+// waits longer than the write timeout is not cut off.
+func NewHTTPServer(move app App, cfg Config) http.Server {
+	aHandler := app
+	aBefore := app
+	aConn := app
+	handler := http.HandlerOf(move aHandler)
+	var bh beforeHandler = beforeHandler{app: aBefore}
+	before := http.HandlerOf(move bh)
+	readTimeout := time.Duration(cfg.ReadTimeoutMs) * time.Millisecond
+	headerTimeout := DefaultHeaderTimeout
+	if readTimeout > 0 && readTimeout < headerTimeout {
+		headerTimeout = readTimeout
+	}
+	return http.Server{
+		Handler:           handler,
+		BeforeBody:        before,
+		MaxBodyBytes:      int64(cfg.MaxBody),
+		ReadTimeout:       readTimeout,
+		ReadHeaderTimeout: headerTimeout,
+		WriteTimeout:      0,
+		IdleTimeout:       DefaultIdleTimeout,
+		ConnContext: new(func(ctx context.Context, c *const exec.Conn) context.Context {
+			return context.WithValue(ctx, connFDKey{}, c.Fd())
+		}),
+		ConnState: new(move func(c *const exec.Conn, state http.ConnState) {
+			if state == http.StateIdle || state == http.StateClosed {
+				aConn.inflight.Release(c.Fd())
+			}
+		}),
+	}
+}

@@ -1,0 +1,273 @@
+// Package jsonata is the public JSONata API: compile an expression once and
+// evaluate it concurrently against any number of inputs.
+package jsonata
+
+import (
+	"errors"
+
+	"github.com/qizhanchan/goc-jsonata/eval"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Profile selects optional extension behaviour.
+type Profile = eval.Profile
+
+const (
+	ProfileStandard = eval.ProfileStandard
+	ProfileDecimal   = eval.ProfileDecimal
+	Standard        = eval.ProfileStandard
+	Decimal          = eval.ProfileDecimal
+)
+
+// Options controls an evaluation. Zero values select defaults.
+type Options struct {
+	MaxDepth         int
+	TimeLimitMs      int64
+	MemoryLimit      int
+	NowMillis        int64
+	NowSet           bool
+	StackBudgetBytes int64
+	Profile          Profile
+	Globals          ?Globals
+}
+
+// Binding is one external variable binding (name without '$').
+type Binding struct {
+	Name  string
+	Value value.Val
+}
+
+// Expr is a compiled expression. It is immutable and may be shared by
+// multiple threads concurrently.
+unsafe @assume(Sendable, Shareable)
+type Expr struct {
+	prog parser.Program
+	prep eval.Prepared
+	refs Vec[uint32]
+}
+
+// Session holds reusable per-thread evaluation memory: the value Store,
+// interpreter scratch, regex scratch and output buffer. The zero value is
+// ready to use. A Session must not be used from multiple threads at once.
+//
+// Reset clears the Store and output buffer while keeping their capacities;
+// buffers that grew beyond 2 MiB are released so one large evaluation does not
+// pin memory. Evaluate runs on the Session's Store (after the caller has
+// decoded input into Store); EvaluateJSON resets, decodes, evaluates and
+// encodes into the Session output buffer. The Vec returned by EvaluateJSON
+// aliases that buffer and is valid only until the next call on the Session.
+unsafe @assume(Sendable, Shareable)
+type Session struct {
+	init  bool
+	store value.Store
+	es    eval.Session
+	out   Vec[byte]
+	all   Vec[eval.Binding]
+}
+
+func (s *Session) ensure() {
+	if !s.init {
+		s.store = value.NewStore(0)
+		s.init = true
+	}
+}
+
+// Reset clears the Session store and output buffer for reuse.
+func (s *Session) Reset() {
+	s.ensure()
+	s.store.Reset()
+	s.store.SetLimit(value.DefaultLimit)
+	s.es.Reset()
+	value.TrimBuffer(&s.out)
+	s.all.Truncate(0)
+}
+
+// Store returns the Session's Store. Call Reset first when reusing it; values
+// decoded into the Store are valid until the next Reset.
+func (s *Session) Store() *value.Store {
+	s.ensure()
+	return &s.store
+}
+
+// OutputBuffer returns the Session's reusable output buffer.
+func (s *Session) OutputBuffer() *Vec[byte] {
+	return &s.out
+}
+
+// Evaluate runs e on input using the Session's Store and scratch. The caller
+// must have decoded input and binding values into the Session's Store (or
+// another Store that outlives the call) and must not keep returned values past
+// the next Session evaluation.
+func (s *Session) Evaluate(e *const Expr, input value.Val, bindings []const Binding, opts Options) (value.Val, error) {
+	s.ensure()
+	lim := value.DefaultLimit
+	if opts.MemoryLimit > 0 {
+		lim = opts.MemoryLimit
+	}
+	if err := s.store.SetLimit(lim); err != nil {
+		return value.Val.Undef, err
+	}
+	s.all.Truncate(0)
+	if g := opts.Globals; g != nil {
+		if gerr := g.install(&e.prog, e.refs[:], &s.store, &s.all); gerr != nil {
+			return value.Val.Undef, gerr
+		}
+	}
+	for i := 0; i < len(bindings); i++ {
+		s.all = append(s.all, eval.Binding{Name: bindings[i].Name, Value: bindings[i].Value})
+	}
+	return s.es.Evaluate(&e.prog, &e.prep, &s.store, input, s.all[:], evalOptions(opts))
+}
+
+// EvaluateJSON resets the Session, decodes input JSON bytes (empty means
+// undefined), evaluates e and encodes the defined result into the Session
+// output buffer. The returned Vec aliases Session memory and is valid only
+// until the next call on the Session.
+func (s *Session) EvaluateJSON(e *const Expr, input []const byte, bindings []const Binding, opts Options) ([]const byte, bool, error) {
+	s.Reset()
+	if opts.MemoryLimit > 0 {
+		if err := s.store.SetLimit(opts.MemoryLimit); err != nil {
+			return []const byte{}, false, err
+		}
+	}
+	var in value.Val = value.Val.Undef
+	if len(input) > 0 {
+		v, err := value.Decode(&s.store, input)
+		if err != nil {
+			return []const byte{}, false, err
+		}
+		in = v
+	}
+	res, err := s.Evaluate(e, in, bindings, opts)
+	if err != nil {
+		return []const byte{}, false, err
+	}
+	if isUndef(res) || isFunc(res) {
+		return []const byte{}, false, nil
+	}
+	s.out.Truncate(0)
+	value.Encode(&s.store, res, &s.out)
+	return s.out[:], true, nil
+}
+
+// Compile parses and validates a JSONata expression.
+func Compile(expr []const byte) (Expr, error) {
+	prog, err := parser.Parse(expr)
+	if err != nil {
+		return Expr{}, err
+	}
+	var prep eval.Prepared = eval.Prepare(&prog)
+	refs := collectGlobalRefs(&prog)
+	return Expr{prog: move prog, prep: move prep, refs: move refs}, nil
+}
+
+func evalOptions(opts Options) eval.Options {
+	return eval.Options{
+		MaxDepth:         opts.MaxDepth,
+		TimeLimitMs:      opts.TimeLimitMs,
+		MemoryLimit:      opts.MemoryLimit,
+		NowMillis:        opts.NowMillis,
+		NowSet:           opts.NowSet,
+		StackBudgetBytes: opts.StackBudgetBytes,
+		Profile:          opts.Profile,
+	}
+}
+
+func evalBindings(bindings []const Binding) Vec[eval.Binding] {
+	var out Vec[eval.Binding]
+	for i := 0; i < len(bindings); i++ {
+		out = append(out, eval.Binding{Name: bindings[i].Name, Value: bindings[i].Value})
+	}
+	return move out
+}
+
+// Evaluate runs the compiled expression against input in store. The store
+// holds the input value and receives every result allocation.
+func (e *const Expr) Evaluate(store *value.Store, input value.Val, bindings []const Binding, opts Options) (value.Val, error) {
+	if opts.MemoryLimit > 0 && int64(opts.MemoryLimit) < store.Limit() {
+		if err := store.SetLimit(opts.MemoryLimit); err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	var all Vec[eval.Binding]
+	if g := opts.Globals; g != nil {
+		if gerr := g.install(&e.prog, e.refs[:], store, &all); gerr != nil {
+			return value.Val.Undef, gerr
+		}
+	}
+	for i := 0; i < len(bindings); i++ {
+		all = append(all, eval.Binding{Name: bindings[i].Name, Value: bindings[i].Value})
+	}
+	return eval.EvaluatePrepared(&e.prog, &e.prep, store, input, all[:], evalOptions(opts))
+}
+
+// EvaluateJSON is a convenience wrapper: it compiles expr and evaluates it
+// against input JSON bytes. Empty input means undefined input. The returned
+// boolean reports whether the result is defined; when it is false out is
+// empty.
+func (e *const Expr) EvaluateJSON(input []const byte, bindings []const Binding, opts Options) (Vec[byte], bool, error) {
+	store := value.NewStore(opts.MemoryLimit)
+	var in value.Val = value.Val.Undef
+	if len(input) > 0 {
+		v, err := value.Decode(&store, input)
+		if err != nil {
+			return Vec[byte]{}, false, err
+		}
+		in = v
+	}
+	res, err := e.Evaluate(&store, in, bindings, opts)
+	if err != nil {
+		return Vec[byte]{}, false, err
+	}
+	if isUndef(res) || isFunc(res) {
+		return Vec[byte]{}, false, nil
+	}
+	var out Vec[byte]
+	value.Encode(&store, res, &out)
+	return move out, true, nil
+}
+
+func isFunc(v value.Val) bool {
+	switch v := v.(type) {
+	case value.Func:
+		_ = v
+		return true
+	default:
+		return false
+	}
+}
+
+func isUndef(v value.Val) bool {
+	switch v := v.(type) {
+	case value.Undef:
+		return true
+	default:
+		_ = v
+		return false
+	}
+}
+
+// EvalJSON compiles expr and evaluates it against input JSON bytes. Empty
+// input means undefined. It is the convenience function for one-shot use.
+func EvalJSON(expr []const byte, input []const byte, bindings []const Binding, opts Options) (Vec[byte], bool, error) {
+	e, err := Compile(expr)
+	if err != nil {
+		return Vec[byte]{}, false, err
+	}
+	return e.EvaluateJSON(input, bindings, opts)
+}
+
+// ErrorCode returns the JSONata error code of err, or "" when it has none.
+func ErrorCode(err error) string {
+	if e := errors.As[eval.Error](err); e != nil {
+		return e.Code
+	}
+	if e := errors.As[parser.Error](err); e != nil {
+		return e.Code
+	}
+	if e := errors.As[value.Error](err); e != nil {
+		return e.Code
+	}
+	return ""
+}

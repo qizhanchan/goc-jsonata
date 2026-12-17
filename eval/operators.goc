@@ -1,0 +1,553 @@
+package eval
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func progTextEq(prog *const parser.Program, h value.Str, s string) bool {
+	b := prog.Text.Bytes(h)
+	if len(b) != len(s) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (it *Interp) setErrInfo(err error, pos int, hasPos bool, tok string, hasTok bool, overwrite bool) error {
+	return it.withInfo(err, pos, hasPos, tok, hasTok, overwrite)
+}
+func (it *Interp) evalBinary(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	lhs, err := it.evaluate(prog, progId, n.Child0, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	hasPos := n.Position() != parser.NoPos
+	pos := int(n.Position())
+	// Operator name bytes: use the AST text without copying where possible.
+	opBytes := prog.Text.Bytes(n.Value)
+	if bytesEqLiteral(opBytes, "and") || bytesEqLiteral(opBytes, "or") {
+		op := "and"
+		if bytesEqLiteral(opBytes, "or") {
+			op = "or"
+		}
+		ltruth, berr := it.booleanValue(lhs)
+		if berr != nil {
+			return value.Val.Undef, it.setErrInfo(berr, pos, hasPos, op, true, false)
+		}
+		if op == "and" && !ltruth {
+			return value.Val.Bool(false), nil
+		}
+		if op == "or" && ltruth {
+			return value.Val.Bool(true), nil
+		}
+		rhs, rerr := it.evaluate(prog, progId, n.Child1, input, env)
+		if rerr != nil {
+			return value.Val.Undef, it.setErrInfo(rerr, pos, hasPos, op, true, false)
+		}
+		rtruth, berr := it.booleanValue(rhs)
+		if berr != nil {
+			return value.Val.Undef, it.setErrInfo(berr, pos, hasPos, op, true, false)
+		}
+		return value.Val.Bool(rtruth), nil
+	}
+	rhs, err := it.evaluate(prog, progId, n.Child1, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	op := "+"
+	if bytesEqLiteral(opBytes, "-") {
+		op = "-"
+	} else if bytesEqLiteral(opBytes, "*") {
+		op = "*"
+	} else if bytesEqLiteral(opBytes, "/") {
+		op = "/"
+	} else if bytesEqLiteral(opBytes, "%") {
+		op = "%"
+	} else if bytesEqLiteral(opBytes, "=") {
+		op = "="
+	} else if bytesEqLiteral(opBytes, "!=") {
+		op = "!="
+	} else if bytesEqLiteral(opBytes, "<") {
+		op = "<"
+	} else if bytesEqLiteral(opBytes, "<=") {
+		op = "<="
+	} else if bytesEqLiteral(opBytes, ">") {
+		op = ">"
+	} else if bytesEqLiteral(opBytes, ">=") {
+		op = ">="
+	} else if bytesEqLiteral(opBytes, "&") {
+		op = "&"
+	} else if bytesEqLiteral(opBytes, "..") {
+		op = ".."
+	} else if bytesEqLiteral(opBytes, "in") {
+		op = "in"
+	} else if !bytesEqLiteral(opBytes, "+") {
+		op = opName(opBytes)
+	}
+	var result value.Val
+	var operr error
+	switch op {
+	case "+", "-", "*", "/", "%":
+		result, operr = it.evalNumericOp(lhs, rhs, op)
+	case "=", "!=":
+		result, operr = it.evalEqualityOp(lhs, rhs, op)
+	case "<", "<=", ">", ">=":
+		result, operr = it.evalComparisonOp(lhs, rhs, op)
+	case "&":
+		result, operr = it.evalConcatOp(lhs, rhs)
+	case "..":
+		result, operr = it.evalRangeOp(lhs, rhs)
+	case "in":
+		result, operr = it.evalInOp(lhs, rhs)
+	default:
+		result = value.Val.Undef
+	}
+	if operr != nil {
+		return value.Val.Undef, it.setErrInfo(operr, pos, hasPos, op, true, true)
+	}
+	return result, nil
+}
+
+func bytesEqLiteral(b []const byte, s string) bool {
+	if len(b) != len(s) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if b[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func opName(b []const byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	// Operator texts are 1-3 ASCII bytes.
+	var buf [4]byte
+	if len(b) > 3 {
+		return string(b)
+	}
+	for i := 0; i < len(b); i++ {
+		buf[i] = b[i]
+	}
+	if len(b) == 1 {
+		return string([]const byte{buf[0]})
+	}
+	if len(b) == 2 {
+		return string([]const byte{buf[0], buf[1]})
+	}
+	return string([]const byte{buf[0], buf[1], buf[2]})
+}
+
+func (it *Interp) evalNumericOp(lhs, rhs value.Val, op string) (value.Val, error) {
+	if !isUndef(lhs) {
+		ok, err := it.isNumeric(lhs)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !ok {
+			return value.Val.Undef, new(Error{Code: "T2001", Value: lhs, HasValue: true})
+		}
+	}
+	if !isUndef(rhs) {
+		ok, err := it.isNumeric(rhs)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !ok {
+			return value.Val.Undef, new(Error{Code: "T2002", Value: rhs, HasValue: true})
+		}
+	}
+	lundef := isUndef(lhs)
+	rundef := isUndef(rhs)
+	if lundef || rundef {
+		return value.Val.Undef, nil
+	}
+	switch op {
+	case "+":
+		return value.Add(it.store, lhs, rhs), nil
+	case "-":
+		return value.Sub(it.store, lhs, rhs), nil
+	case "*":
+		return value.Mul(it.store, lhs, rhs), nil
+	case "/":
+		return value.Div(it.store, lhs, rhs), nil
+	case "%":
+		return value.Mod(it.store, lhs, rhs), nil
+	}
+	return value.Val.Undef, nil
+}
+
+func (it *Interp) evalEqualityOp(lhs, rhs value.Val, op string) (value.Val, error) {
+	lundef := isUndef(lhs)
+	rundef := isUndef(rhs)
+	if lundef || rundef {
+		return value.Val.Bool(false), nil
+	}
+	eq := it.valEqual(lhs, rhs)
+	if op == "!=" {
+		eq = !eq
+	}
+	return value.Val.Bool(eq), nil
+}
+
+func typeCategory(it *Interp, v value.Val) int {
+	// 0 undefined, 1 string, 2 number, 3 other
+	switch v_tv := v.(type) {
+	case value.Undef:
+		return 0
+	case value.Str:
+		return 1
+	case value.Int, value.Num, value.Big:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (it *Interp) evalComparisonOp(lhs, rhs value.Val, op string) (value.Val, error) {
+	lt := typeCategory(it, lhs)
+	rt := typeCategory(it, rhs)
+	lcomp := lt == 0 || lt == 1 || lt == 2
+	rcomp := rt == 0 || rt == 1 || rt == 2
+	if !lcomp || !rcomp {
+		bad := rhs
+		if lt != 1 && lt != 2 {
+			bad = lhs
+		}
+		return value.Val.Undef, new(Error{Code: "T2010", Value: bad, HasValue: true})
+	}
+	if lt == 0 || rt == 0 {
+		return value.Val.Undef, nil
+	}
+	if lt != rt {
+		return value.Val.Undef, new(Error{Code: "T2009", Value: lhs, HasValue: true, Value2: rhs, HasValue2: true})
+	}
+	if lt == 1 {
+		sa, _ := valStrOf(lhs)
+		sb, _ := valStrOf(rhs)
+		cmp := it.store.StrCompare(sa, sb)
+		return compareResult(cmp, op), nil
+	}
+	// numbers
+	if it.isNaNVal(lhs) || it.isNaNVal(rhs) {
+		return value.Val.Bool(false), nil
+	}
+	cmp := value.CompareNumbers(it.store, lhs, rhs)
+	return compareResult(cmp, op), nil
+}
+
+func compareResult(cmp int, op string) value.Val {
+	switch op {
+	case "<":
+		return value.Val.Bool(cmp < 0)
+	case "<=":
+		return value.Val.Bool(cmp <= 0)
+	case ">":
+		return value.Val.Bool(cmp > 0)
+	case ">=":
+		return value.Val.Bool(cmp >= 0)
+	}
+	return value.Val.Undef
+}
+
+func (it *Interp) evalConcatOp(lhs, rhs value.Val) (value.Val, error) {
+	ls, err := it.castString(lhs)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	rs, err := it.castString(rhs)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if ls.Len == 0 {
+		return value.Val.Str(rs), nil
+	}
+	if rs.Len == 0 {
+		return value.Val.Str(ls), nil
+	}
+	// If the right operand was just stored immediately after the left one,
+	// the concatenation is already contiguous in the store: share both.
+	lsBase := ls.Off & 0x80000000 != 0
+	rsBase := rs.Off & 0x80000000 != 0
+	lsOff := uint64(ls.Off & 0x7FFFFFFF)
+	rsOff := uint64(rs.Off & 0x7FFFFFFF)
+	if lsBase == rsBase && lsOff+uint64(ls.Len) == rsOff && lsOff+uint64(ls.Len)+uint64(rs.Len) < 0x80000000 {
+		return value.Val.Str(value.Str{Off: ls.Off, Len: ls.Len + rs.Len}), nil
+	}
+	h, err := it.store.ConcatStr(ls, rs)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) evalInOp(lhs, rhs value.Val) (value.Val, error) {
+	lundef := isUndef(lhs)
+	rundef := isUndef(rhs)
+	if lundef || rundef {
+		return value.Val.Bool(false), nil
+	}
+	if it.isArr(rhs) {
+		cnt := it.store.ArrLen(rhs)
+		for i := 0; i < cnt; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			if it.strictEqual(lhs, it.store.ArrGet(rhs, i)) {
+				return value.Val.Bool(true), nil
+			}
+		}
+		return value.Val.Bool(false), nil
+	}
+	if it.strictEqual(lhs, rhs) {
+		return value.Val.Bool(true), nil
+	}
+	return value.Val.Bool(false), nil
+}
+
+func (it *Interp) isIntegerVal(v value.Val) bool {
+	switch x := v.(type) {
+	case value.Int:
+		return true
+	case value.Num:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return false
+		}
+		return math.Trunc(f) == f
+	case value.Big:
+		// Inspect the decimal text: no fractional non-zero digits after the
+		// exponent sign.
+		b := it.store.Bytes(x)
+		return decimalTextIsInteger(b)
+	default:
+		return false
+	}
+}
+
+func decimalTextIsInteger(b []const byte) bool {
+	// Parse mantissa digit count after dot and exponent.
+	neg := false
+	i := 0
+	if i < len(b) && (b[i] == '-' || b[i] == '+') {
+		neg = b[i] == '-'
+		i++
+	}
+	_ = neg
+	dot := -1
+	frac := 0
+	exp := 0
+	expNeg := false
+	sawNX := false
+	digitsAfterDot := 0
+	for i < len(b) {
+		c := b[i]
+		if c == '.' {
+			dot = i
+			i++
+			continue
+		}
+		if c == 'e' || c == 'E' {
+			i++
+			if i < len(b) && b[i] == '-' {
+				expNeg = true
+				i++
+			} else if i < len(b) && b[i] == '+' {
+				i++
+			}
+			for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+				exp = exp*10 + int(b[i]-'0')
+				i++
+			}
+			sawNX = true
+			break
+		}
+		if c >= '0' && c <= '9' {
+			if dot >= 0 {
+				digitsAfterDot++
+			}
+			i++
+			continue
+		}
+		i++
+	}
+	_ = frac
+	_ = sawNX
+	effective := exp
+	if expNeg {
+		effective = -exp
+	}
+	// Need (digitsAfterDot - effective) <= 0 OR trailing fractional digits zero.
+	if effective >= digitsAfterDot {
+		return true
+	}
+	// Check if fractional digits past decimal shifted are all zero.
+	// Walk the digits and fractional positions.
+	pos := 0
+	fracPos := 0
+	for j := 0; j < len(b); j++ {
+		c := b[j]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c == '.' {
+			pos = 1
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			if pos == 1 {
+				fracPos++
+				// digit at 10^-(fracPos); after scaling by 10^effective it is
+				// fractional if fracPos > effective
+				if fracPos > effective && c != '0' {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (it *Interp) evalRangeOp(lhs, rhs value.Val) (value.Val, error) {
+	lundef := isUndef(lhs)
+	rundef := isUndef(rhs)
+	if !lundef && !it.isIntegerVal(lhs) {
+		return value.Val.Undef, new(Error{Code: "T2003", Value: lhs, HasValue: true})
+	}
+	if !rundef && !it.isIntegerVal(rhs) {
+		return value.Val.Undef, new(Error{Code: "T2004", Value: rhs, HasValue: true})
+	}
+	if lundef || rundef {
+		return value.Val.Undef, nil
+	}
+	if value.CompareNumbers(it.store, lhs, rhs) > 0 {
+		return value.Val.Undef, nil
+	}
+	// Fast exact Int path.
+	li, lok := intValOf(lhs)
+	ri, rok := intValOf(rhs)
+	if lok && rok {
+		if ri < li {
+			return value.Val.Undef, nil
+		}
+		diff := uint64(ri) - uint64(li)
+		if diff >= 10000000 {
+			sizeVal := value.Add(it.store, value.Sub(it.store, rhs, lhs), value.Val.Int(1))
+			return value.Val.Undef, new(Error{Code: "D2014", Value: sizeVal, HasValue: true})
+		}
+		var vals Vec[value.Val]
+		n := int64(diff) + 1
+		for k := int64(0); k < n; k++ {
+			if k&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			vals = append(vals, value.Val.Int(li+k))
+		}
+		rv, err := it.store.PutArr(vals[:], value.FlagSequence)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return rv, nil
+	}
+	fL := value.ToFloat(it.store, lhs)
+	fR := value.ToFloat(it.store, rhs)
+	size := fR - fL + 1
+	if size > 10000000 {
+		return value.Val.Undef, new(Error{Code: "D2014", Value: value.FromFloat(size), HasValue: true})
+	}
+	if size < 1 {
+		return value.Val.Undef, nil
+	}
+	cnt := int(size)
+	var vals Vec[value.Val]
+	for k := 0; k < cnt; k++ {
+		if k&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		vals = append(vals, value.FromFloat(fL+float64(k)))
+	}
+	rv, err := it.store.PutArr(vals[:], value.FlagSequence)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func intValOf(v value.Val) (int64, bool) {
+	switch x := v.(type) {
+	case value.Int:
+		return int64(x), true
+	default:
+		return 0, false
+	}
+}
+
+func (it *Interp) evalUnary(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	if progTextEq(prog, n.Value, "-") {
+		v, err := it.evaluate(prog, progId, n.Child0, input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if isUndef(v) {
+			return value.Val.Undef, nil
+		}
+		ok, nerr := it.isNumeric(v)
+		if nerr != nil {
+			return value.Val.Undef, nerr
+		}
+		if !ok {
+			op := "-"
+			e := new(Error{Code: "D1002", Position: int(n.Position()), HasPosition: n.Position() != parser.NoPos, Token: op, HasToken: true, Value: v, HasValue: true})
+			return value.Val.Undef, e
+		}
+		return value.Neg(it.store, v), nil
+	}
+	if progTextEq(prog, n.Value, "[") {
+		items := it.idList(prog, n.List)
+		base := len(it.vals)
+		for i := 0; i < len(items); i++ {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			itemNode := &prog.Nodes[int(items[i])]
+			v, err := it.evaluate(prog, progId, items[i], input, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if isUndef(v) {
+				continue
+			}
+			nestedCtor := itemNode.Kind() == parser.TUnary && progTextEq(prog, itemNode.Value, "[")
+			if nestedCtor {
+				it.pushVal(v)
+				continue
+			}
+			it.pushFlat(v)
+		}
+		flags := value.ArrFlags(0)
+		if n.Flags&parser.FlagConsArray != 0 {
+			flags |= value.FlagCons
+		}
+		return it.putVals(base, flags)
+	}
+	if progTextEq(prog, n.Value, "{") {
+		return it.evalGroup(prog, progId, n.List, int(n.Position()), input, env)
+	}
+	return value.Val.Undef, nil
+}

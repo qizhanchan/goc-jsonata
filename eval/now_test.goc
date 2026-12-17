@@ -1,0 +1,43 @@
+package eval
+
+import (
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata/format"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// The short cut for $now() without arguments gives what the general
+// formatter gives.
+func TestNowShortcut(t *testing.T) {
+	prog, err := parser.Parse([]const byte("$now()"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(ms int64) {
+		st := value.NewStore(0)
+		v, eerr := Evaluate(&prog, &st, value.Val.Undef, []const Binding{}, Options{NowMillis: ms, NowSet: true})
+		if eerr != nil {
+			t.Fatal(eerr)
+		}
+		h, _ := valStrOf(v)
+		want, ferr := format.FormatDateTime(ms, nil, nil)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		if string(st.Bytes(h)) != string(want[:]) {
+			t.Errorf("%d: %s, want %s", ms, string(st.Bytes(h)), string(want[:]))
+		}
+	}
+	for _, ms := range []int64{0, -1, 1, 951782399999, 951782400000, 951868800000, 4107542400000, -2203891200000, -62135596800000, -62167219200000, 253402300799999, 253402300800000, 1766000000123} {
+		check(ms)
+	}
+	x := uint64(88172645463325252)
+	for i := 0; i < 20000; i++ {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		check(int64(x%315537897600000) - 62135596800000)
+	}
+}

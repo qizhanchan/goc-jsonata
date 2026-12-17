@@ -1,0 +1,195 @@
+package jsonata
+
+import (
+	"errors"
+	"mem"
+	"os"
+	"path/filepath"
+
+	"github.com/qizhanchan/goc-jsonata/eval"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Globals is an immutable set of named JSON tables loaded once at startup.
+// Copies refer to the same read-only storage; no lock or reference count is
+// touched during evaluation.
+unsafe @assume(Sendable, Shareable)
+type Globals struct {
+	p unsafe.Ptr[globalState]
+}
+
+unsafe @assume(Sendable, Shareable)
+type globalState struct {
+	names Vec[byte]
+	offs  Vec[uint32]
+	lens  Vec[uint32]
+	snap  Box[value.Snapshot]
+	snapP unsafe.Ptr[value.Snapshot]
+}
+
+func validBindingName(name string) bool {
+	if len(name) == 0 || len(name) > 128 {
+		return false
+	}
+	var src Vec[byte]
+	src = append(src, '$')
+	src = append(src, []const byte(name)...)
+	prog, err := parser.Parse(src[:])
+	if err != nil {
+		return false
+	}
+	if int(prog.Root) >= len(prog.Nodes) {
+		return false
+	}
+	n := &prog.Nodes[int(prog.Root)]
+	if n.Kind() != parser.TVariable || n.Value.Len != uint32(len(name)) {
+		return false
+	}
+	b := prog.Text.Bytes(n.Value)
+	if len(b) != len(name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if b[i] != name[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// LoadGlobals reads every <name>.json file in dir into one immutable base.
+// Invalid file names or JSON content are reported as errors.
+func LoadGlobals(dir string) (Globals, error) {
+	if len(dir) == 0 {
+		return Globals{}, errors.New("bindings directory is empty")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Globals{}, errors.New("cannot read bindings directory: " + err.Error())
+	}
+	var names Vec[byte]
+	var offs Vec[uint32]
+	var lens Vec[uint32]
+	var roots Vec[value.Val]
+	var st = value.NewStore(0)
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		fn := de.Name()
+		if len(fn) <= 5 || fn[len(fn)-5:] != ".json" {
+			continue
+		}
+		name := fn[:len(fn)-5]
+		if !validBindingName(name) {
+			return Globals{}, errors.New("invalid binding name in file " + fn)
+		}
+		data, rerr := os.ReadFile(filepath.Join(dir, fn))
+		if rerr != nil {
+			return Globals{}, errors.New("cannot read bindings file " + fn + ": " + rerr.Error())
+		}
+		root, derr := value.Decode(&st, data[:])
+		if derr != nil {
+			return Globals{}, errors.New("invalid JSON in bindings file " + fn + ": " + derr.Error())
+		}
+		offs = append(offs, uint32(len(names)))
+		lens = append(lens, uint32(len(name)))
+		names = append(names, []const byte(name)...)
+		roots = append(roots, root)
+	}
+	var snap = value.MakeSnapshot(move st, roots[:])
+	var gs = new(globalState)
+	gs.names = move names
+	gs.offs = move offs
+	gs.lens = move lens
+	gs.snap = move snap
+	gs.snapP = unsafe.Of(&*gs.snap)
+	var p unsafe.Ptr[globalState]
+	p = unsafe.Of(&*gs)
+	mem.Forget(move gs)
+	return Globals{p: p}, nil
+}
+
+func bytesEq(a, b []const byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// install installs the read-only base and appends bindings for each referenced
+// global symbol that exists as a table. No allocation, lock, string or map is
+// used on this path.
+func (g *const Globals) install(prog *const parser.Program, refSyms []const uint32, store *value.Store, out *Vec[eval.Binding]) error {
+	st := unsafe(g.p.Raw())
+	store.UseSnapshot(st.snapP)
+	for i := 0; i < len(refSyms); i++ {
+		sym := refSyms[i]
+		if int(sym) >= len(prog.Syms) {
+			continue
+		}
+		name := prog.Text.Bytes(prog.Syms[int(sym)].Name)
+		for t := 0; t < len(st.lens); t++ {
+			off := st.offs[t]
+			ln := st.lens[t]
+			if bytesEq(name, st.names[int(off):int(off+ln)]) {
+				*out = append(*out, eval.Binding{
+					Sym:    sym,
+					Value:  value.SnapshotRoot(st.snapP, t),
+					HasSym: true,
+				})
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func progIdList(p *const parser.Program, id parser.ListId) []const parser.NodeId {
+	if id == parser.NoList || int(id) >= len(p.IdLists) {
+		return p.IdData[0:0]
+	}
+	sp := p.IdLists[int(id)]
+	return p.IdData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+func collectGlobalRefs(prog *const parser.Program) Vec[uint32] {
+	skip := make(Vec[byte], len(prog.Nodes))
+	for i := 0; i < len(prog.Nodes); i++ {
+		n := &prog.Nodes[i]
+		if n.Kind() == parser.TLambda {
+			params := progIdList(prog, n.List)
+			for j := 0; j < len(params); j++ {
+				if int(params[j]) < len(skip) {
+					skip[int(params[j])] = 1
+				}
+			}
+		} else if n.Kind() == parser.TBind && int(n.Child0) < len(prog.Nodes) &&
+			prog.Nodes[int(n.Child0)].Kind() == parser.TVariable {
+			skip[int(n.Child0)] = 1
+		}
+	}
+	seen := make(Vec[byte], len(prog.Syms))
+	var refs Vec[uint32]
+	for i := 0; i < len(prog.Nodes); i++ {
+		if skip[i] != 0 {
+			continue
+		}
+		n := &prog.Nodes[i]
+		if n.Kind() != parser.TVariable || n.Value.Len == 0 || n.Sym == parser.NoSym {
+			continue
+		}
+		s := uint32(n.Sym)
+		if int(s) < len(seen) && seen[int(s)] == 0 {
+			seen[int(s)] = 1
+			refs = append(refs, s)
+		}
+	}
+	return move refs
+}

@@ -1,0 +1,515 @@
+package regex
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"strings"
+	"testing"
+)
+
+type goldenCase struct {
+	P string `json:"p"`
+	F string `json:"f"`
+	S string `json:"s"`
+	I int `json:"i"`
+	E bool `json:"e"`
+	M Vec[int] `json:"m"`
+	G Vec[Vec[int]] `json:"g"`
+}
+
+func TestGoldenJSONL(t *testing.T) {
+	data, err := os.ReadFileString("testdata/golden.jsonl")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	lines := strings.Split(data, "\n")
+	total := 0
+	valid := 0
+	invalid := 0
+	var sc Scratch
+	sc.SetBudget(1 << 60)
+	for ln, line := range lines {
+		if len(line) == 0 {
+			continue
+		}
+		var tc goldenCase
+		if jerr := json.Unmarshal([]const byte(line), &tc); jerr != nil {
+			t.Fatalf("line %d: bad JSON: %v", ln+1, jerr)
+		}
+		total++
+		re, cerr := Compile([]const byte(tc.P), []const byte(tc.F))
+		if tc.E {
+			invalid++
+			if cerr == nil {
+				t.Errorf("case %d: /%s/%s: expected compile error", ln+1, tc.P, tc.F)
+			}
+			continue
+		}
+		if cerr != nil {
+			t.Errorf("case %d: /%s/%s: compile error: %v (text %q)", ln+1, tc.P, tc.F, cerr, tc.S)
+			continue
+		}
+		valid++
+		var m Match
+		ok, ferr := re.FindWith([]const byte(tc.S), tc.I, &m, &sc)
+		if ferr != nil {
+			t.Errorf("case %d: /%s/%s text %q: exec error: %v", ln+1, tc.P, tc.F, tc.S, ferr)
+			continue
+		}
+		wantMatch := len(tc.M) == 2
+		if !wantMatch {
+			if ok {
+				t.Errorf("case %d: /%s/%s text %q from %d: got match [%d,%d], want no match", ln+1, tc.P, tc.F, tc.S, tc.I, m.Start, m.End)
+			}
+			continue
+		}
+		if !ok {
+			t.Errorf("case %d: /%s/%s text %q from %d: no match, want [%d,%d]", ln+1, tc.P, tc.F, tc.S, tc.I, tc.M[0], tc.M[1])
+			continue
+		}
+		if m.Start != tc.M[0] || m.End != tc.M[1] {
+			t.Errorf("case %d: /%s/%s text %q from %d: match [%d,%d], want [%d,%d]", ln+1, tc.P, tc.F, tc.S, tc.I, m.Start, m.End, tc.M[0], tc.M[1])
+			continue
+		}
+		if len(m.Groups) != len(tc.G) {
+			t.Errorf("case %d: /%s/%s text %q: %d groups, want %d", ln+1, tc.P, tc.F, tc.S, len(m.Groups), len(tc.G))
+			continue
+		}
+		for gi := 0; gi < len(tc.G); gi++ {
+			eg := &tc.G[gi]
+			g := m.Groups[gi]
+			if len(*eg) == 0 {
+				if g.Start != -1 || g.End != -1 {
+					t.Errorf("case %d: /%s/%s text %q: group %d = [%d,%d], want unmatched", ln+1, tc.P, tc.F, tc.S, gi+1, g.Start, g.End)
+				}
+			} else if g.Start != (*eg)[0] || g.End != (*eg)[1] {
+				t.Errorf("case %d: /%s/%s text %q: group %d = [%d,%d], want [%d,%d]", ln+1, tc.P, tc.F, tc.S, gi+1, g.Start, g.End, (*eg)[0], (*eg)[1])
+			}
+		}
+	}
+	t.Logf("golden: total %d, valid %d, invalid %d", total, valid, invalid)
+	if total < 5000 {
+		t.Errorf("golden has only %d cases", total)
+	}
+}
+
+func findText(t *testing.T, pat, flags, text string, from int) (bool, int, int, string) {
+	t.Helper()
+	re, err := Compile([]const byte(pat), []const byte(flags))
+	if err != nil {
+		t.Fatalf("Compile(%q,%q): %v", pat, flags, err)
+	}
+	var m Match
+	ok, err := re.Find([]const byte(text), from, &m)
+	if err != nil {
+		t.Fatalf("Find(%q,%q,%q): %v", pat, flags, text, err)
+	}
+	if !ok {
+		return false, -1, -1, ""
+	}
+	return true, m.Start, m.End, text[m.Start:m.End]
+}
+
+func TestJavaScriptSemantics(t *testing.T) {
+	// $ without m matches only at the very end (not before a final newline).
+	if ok, _, _, _ := findText(t, "a$", "", "a\n", 0); ok {
+		t.Errorf("a$ matched before a final newline without m")
+	}
+	if ok, s, e, txt := findText(t, "a$", "m", "a\nb", 0); !ok || s != 0 || e != 1 || txt != "a" {
+		t.Errorf("a$ with m: ok=%v [%d,%d] %q", ok, s, e, txt)
+	}
+	// Dot excludes \n, \r, U+2028, U+2029.
+	for _, ch := range []string{"\n", "\r", "\u2028", "\u2029"} {
+		if ok, _, _, _ := findText(t, ".", "", ch, 0); ok {
+			t.Errorf("dot matched %q without s", ch)
+		}
+		if ok, _, _, _ := findText(t, ".", "s", ch, 0); !ok {
+			t.Errorf("dot did not match %q with s", ch)
+		}
+	}
+	// \s includes FEFF but not U+0085.
+	if ok, _, _, _ := findText(t, "\\s", "", "\ufeff", 0); !ok {
+		t.Errorf("\\s did not include U+FEFF")
+	}
+	if ok, _, _, _ := findText(t, "\\s", "", "\u0085", 0); ok {
+		t.Errorf("\\s included U+0085")
+	}
+	// \d and \w are ASCII only; \b is ASCII.
+	if ok, _, _, _ := findText(t, "\\d", "", "٣", 0); ok {
+		t.Errorf("\\d matched an Arabic-Indic digit")
+	}
+	if ok, _, _, _ := findText(t, "\\w", "", "é", 0); ok {
+		t.Errorf("\\w matched a non-ASCII letter")
+	}
+	if ok, _, _, _ := findText(t, "\\bé", "", "é", 0); ok {
+		t.Errorf("\\b treated é as a word character")
+	}
+	// Empty classes and negated empty class.
+	if ok, _, _, _ := findText(t, "[]", "", "a", 0); ok {
+		t.Errorf("[] matched")
+	}
+	if ok, s, e, txt := findText(t, "[^]", "", "a", 0); !ok || s != 0 || e != 1 || txt != "a" {
+		t.Errorf("[^] on a: ok=%v [%d,%d] %q", ok, s, e, txt)
+	}
+	// Captures inside a repeated group reset per iteration.
+	re, err := Compile([]const byte("((a)|(b))+"), []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m Match
+	ok, err := re.Find([]const byte("ab"), 0, &m)
+	if err != nil || !ok {
+		t.Fatalf("((a)|(b))+: %v %v", ok, err)
+	}
+	if m.Groups[1].Start != -1 {
+		t.Errorf("group 2 after ((a)|(b))+ on ab = [%d,%d], want unmatched", m.Groups[1].Start, m.Groups[1].End)
+	}
+	if m.Groups[2].Start != 1 || m.Groups[2].End != 2 {
+		t.Errorf("group 3 = [%d,%d], want [1,2]", m.Groups[2].Start, m.Groups[2].End)
+	}
+	// \cX.
+	if ok, _, _, txt := findText(t, "\\cA", "", "\x01", 0); !ok || txt != "\x01" {
+		t.Errorf("\\cA: ok=%v %q", ok, txt)
+	}
+	// JavaScript case folding: without u, non-ASCII to ASCII folding is not
+	// applied (Kelvin sign); with u it is.
+	if ok, _, _, _ := findText(t, "k", "i", "\u212a", 0); ok {
+		t.Errorf("k with i matched Kelvin sign without u")
+	}
+	if ok, _, _, _ := findText(t, "k", "iu", "\u212a", 0); !ok {
+		t.Errorf("k with iu did not match Kelvin sign")
+	}
+	// Sticky flag.
+	if ok, _, _, _ := findText(t, "a", "y", "ba", 0); ok {
+		t.Errorf("sticky a matched at 0 of ba")
+	}
+	if ok, s, _, _ := findText(t, "a", "y", "ba", 1); !ok || s != 1 {
+		t.Errorf("sticky a at 1 of ba: ok=%v start=%d", ok, s)
+	}
+	// Literal prefix scan must try overlapping occurrences.
+	if ok, s, e, _ := findText(t, "aab", "", "aaab", 0); !ok || s != 1 || e != 4 {
+		t.Errorf("aab in aaab: ok=%v [%d,%d]", ok, s, e)
+	}
+}
+
+func TestMemoLinearAndBudget(t *testing.T) {
+	// (a+)+$ on many a's followed by b must finish quickly via memoisation.
+	var text Vec[byte]
+	for i := 0; i < 2000; i++ {
+		text = append(text, 'a')
+	}
+	text = append(text, 'b')
+	re, err := Compile([]const byte("(a+)+$"), []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m Match
+	var sc Scratch
+	ok, err := re.FindWith(text[:], 0, &m, &sc)
+	if err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if ok {
+		t.Errorf("(a+)+$ matched a^2000 b")
+	}
+	// A pattern with a backreference that blows up hits the U1004 budget.
+	re2, err := Compile([]const byte("(a+)+\\1$"), []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text2 Vec[byte]
+	for i := 0; i < 40; i++ {
+		text2 = append(text2, 'a')
+	}
+	text2 = append(text2, 'b')
+	sc.SetBudget(200000)
+	ok, err = re2.FindWith(text2[:], 0, &m, &sc)
+	if ok {
+		t.Errorf("(a+)+\\1$ unexpectedly matched")
+	}
+	if err == nil {
+		t.Errorf("want U1004 budget error, got nil")
+	} else if e := errors.As[Error](err); e == nil || e.Code != CodeTooExpensive {
+		t.Errorf("budget error = %v, want U1004", err)
+	}
+}
+
+func TestProgramSizeLimit(t *testing.T) {
+	if _, err := Compile([]const byte("(a{1000}){1000}"), []const byte{}); err == nil {
+		t.Errorf("(a{1000}){1000} compiled; want program size error")
+	}
+	if _, err := Compile([]const byte("a{1000000000}"), []const byte{}); err == nil {
+		t.Errorf("a{1000000000} compiled; want size error")
+	}
+	if _, err := Compile([]const byte("a{1000}"), []const byte{}); err != nil {
+		t.Errorf("a{1000} rejected: %v", err)
+	}
+}
+
+func runGlobal(t *testing.T, re *const Regex, text string, sc *Scratch) (int64, int, error) {
+	t.Helper()
+	from := 0
+	count := 0
+	for {
+		var m Match
+		ok, err := re.FindWith([]const byte(text), from, &m, sc)
+		if err != nil {
+			return sc.Steps(), count, err
+		}
+		if !ok {
+			break
+		}
+		count++
+		from = m.End
+		if from > len(text) {
+			break
+		}
+	}
+	return sc.Steps(), count, nil
+}
+
+func TestGlobalLoopLinearSteps(t *testing.T) {
+	patterns := []const string{"a+?|b", "(a|b)+?", "\\w+"}
+	for pi := 0; pi < len(patterns); pi++ {
+		re, err := Compile([]const byte(patterns[pi]), []const byte{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		makeText := func(repeats int) string {
+			var b Vec[byte]
+			for i := 0; i < repeats; i++ {
+				b = append(b, 'a', 'b', ',')
+			}
+			return string(b[:])
+		}
+		smallText := makeText(20000)
+		largeText := makeText(80000)
+		var sc Scratch
+		sc.SetBudget(1 << 60)
+		smallSteps, smallCount, err := runGlobal(t, &re, smallText, &sc)
+		if err != nil {
+			t.Fatalf("%q small: %v", patterns[pi], err)
+		}
+		largeSteps, largeCount, err := runGlobal(t, &re, largeText, &sc)
+		if err != nil {
+			t.Fatalf("%q large: %v", patterns[pi], err)
+		}
+		if smallCount == 0 || largeCount == 0 {
+			t.Fatalf("%q: no matches", patterns[pi])
+		}
+		// 4x text should be about 4x steps, not 16x or more.
+		if largeSteps > smallSteps*6+10000 {
+			t.Errorf("%q: steps not linear: small=%d large=%d (counts %d/%d)", patterns[pi], smallSteps, largeSteps, smallCount, largeCount)
+		}
+		if smallSteps <= int64(smallCount) {
+			t.Errorf("%q: suspiciously few steps %d for %d matches", patterns[pi], smallSteps, smallCount)
+		}
+	}
+}
+
+func TestBudgetSharedInScratch(t *testing.T) {
+	re, err := Compile([]const byte("[ab]{1000}c"), []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text Vec[byte]
+	for i := 0; i < 100000; i++ {
+		text = append(text, 'a')
+	}
+	var sc Scratch
+	sc.SetBudget(10000)
+	var m Match
+	ok, err := re.FindWith(text[:], 0, &m, &sc)
+	if ok {
+		t.Errorf("unexpected match")
+	}
+	if err == nil {
+		t.Fatalf("want U1004, got nil")
+	}
+	if e := errors.As[Error](err); e == nil || e.Code != CodeTooExpensive {
+		t.Fatalf("want U1004, got %v", err)
+	}
+	if sc.Steps() < 9000 || sc.Steps() > 11000 {
+		t.Errorf("steps = %d, want about 10000", sc.Steps())
+	}
+	// The remaining budget is shared: a second call fails immediately.
+	before := sc.Steps()
+	ok, err = re.FindWith(text[:], 0, &m, &sc)
+	if ok || err == nil {
+		t.Errorf("second call should fail: ok=%v err=%v", ok, err)
+	} else if e := errors.As[Error](err); e == nil || e.Code != CodeTooExpensive {
+		t.Errorf("second call error = %v, want U1004", err)
+	}
+	if sc.Steps()-before > 2 {
+		t.Errorf("second call consumed %d steps with an empty shared budget", sc.Steps()-before)
+	}
+}
+
+func TestFirstByteSetSkipsBeforeSetup(t *testing.T) {
+	var text Vec[byte]
+	for i := 0; i < 1000000; i++ {
+		text = append(text, 'x')
+	}
+	re, err := Compile([]const byte("hello"), []const byte("i"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sc Scratch
+	sc.SetBudget(1 << 60)
+	var m Match
+	ok, err := re.FindWith(text[:], 0, &m, &sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok {
+		t.Errorf("hello matched x's")
+	}
+	if sc.Steps() != 0 {
+		t.Errorf("skipped positions charged %d steps, want 0 (no per-start setup)", sc.Steps())
+	}
+	// Case folding is included: HeLLo matches, and finding it is cheap.
+	text = append(text, 'H', 'e', 'L', 'L', 'o')
+	sc.SetBudget(1 << 60)
+	ok, err = re.FindWith(text[:], 990000, &m, &sc)
+	if err != nil || !ok || m.Start != 1000000 || m.End != 1000005 {
+		t.Errorf("HeLLo match: ok=%v [%d,%d] err=%v", ok, m.Start, m.End, err)
+	}
+}
+
+var fuzzRegexPatternRunes = []const rune{
+	'a', 'b', 'c', '0', '1', '(', ')', '[', ']', '{', '}', '*', '+', '?', '|', '^', '$', '.', '\\',
+	'-', '_', ' ', ':', '<', '>', '=', '!', 'd', 'D', 's', 'S', 'w', 'W', 'b', 'B', 'k', 'x', 'u', 'p',
+	'\u00e9', 0xD800, 0x1F600,
+}
+
+var fuzzRegexTextRunes = []const rune{
+	'a', 'b', 'c', '0', ' ', '\n', '\r', '\u00e9', '\u00df', '\u212a', '\ufeff', 0xD800, 0x1F600,
+}
+
+func fuzzRegexNext(s *uint64) uint64 {
+	x := *s
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	*s = x
+	return x
+}
+
+func TestFuzzRegexPublicNoPanic(t *testing.T) {
+	const iterations = 200000
+	var state uint64 = 0x243F6A8885A308D3
+	flagsList := []const string{"", "i", "m", "s", "u", "g", "y", "im", "iu", "ms", "isu", "gy", "imsu"}
+	for it := 0; it < iterations; it++ {
+		var pb Vec[byte]
+		pn := int(fuzzRegexNext(&state) % 22)
+		for i := 0; i < pn; i++ {
+			appendWF8(&pb, fuzzRegexPatternRunes[int(fuzzRegexNext(&state)%uint64(len(fuzzRegexPatternRunes)))])
+		}
+		var tb Vec[byte]
+		tn := int(fuzzRegexNext(&state) % 12)
+		for i := 0; i < tn; i++ {
+			appendWF8(&tb, fuzzRegexTextRunes[int(fuzzRegexNext(&state)%uint64(len(fuzzRegexTextRunes)))])
+		}
+		flags := flagsList[int(fuzzRegexNext(&state)%uint64(len(flagsList)))]
+		re, err := Compile(pb[:], []const byte(flags))
+		if err != nil {
+			continue
+		}
+		var sc Scratch
+		sc.SetBudget(20000)
+		var m Match
+		from := int(fuzzRegexNext(&state) % uint64(len(tb)+1))
+		_, _ = re.FindWith(tb[:], from, &m, &sc)
+		_ = sc.Steps()
+		var m2 Match
+		_, _ = re.Find(tb[:], from, &m2)
+	}
+}
+
+func TestUnicodeNulDecimalEscape(t *testing.T) {
+	if _, err := Compile([]const byte("\\01"), []const byte("u")); err == nil {
+		t.Errorf("\\01 with u flag accepted; want syntax error")
+	}
+	if _, err := Compile([]const byte("[\\01]"), []const byte("u")); err == nil {
+		t.Errorf("[\\01] with u flag accepted; want syntax error")
+	}
+	if _, err := Compile([]const byte("\\0"), []const byte("u")); err != nil {
+		t.Errorf("\\0 with u flag rejected: %v", err)
+	}
+	if _, err := Compile([]const byte("\\01"), []const byte{}); err != nil {
+		t.Errorf("\\01 without u flag rejected: %v", err)
+	}
+}
+
+func TestBackrefAndClassCostCharged(t *testing.T) {
+	// Back-reference comparisons of a long capture must charge steps and hit
+	// the budget instead of taking quadratic time.
+	re, err := Compile([]const byte("(a+)\\1b"), []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var text Vec[byte]
+	for i := 0; i < 5000; i++ {
+		text = append(text, 'a')
+	}
+	var sc Scratch
+	sc.SetBudget(200000)
+	var m Match
+	ok, ferr := re.FindWith(text[:], 0, &m, &sc)
+	if ok {
+		t.Errorf("unexpected match")
+	}
+	if ferr == nil {
+		t.Fatalf("want U1004 budget error")
+	}
+	if e := errors.As[Error](ferr); e == nil || e.Code != CodeTooExpensive {
+		t.Fatalf("error = %v, want U1004", ferr)
+	}
+	if sc.Steps() < 200000 || sc.Steps() > 210000 {
+		t.Errorf("backref steps = %d, want about 200000", sc.Steps())
+	}
+
+	// A character class with many items also charges per item compared.
+	var pat Vec[byte]
+	pat = append(pat, '[')
+	for i := 0; i < 2000; i++ {
+		pat = append(pat, 'a')
+	}
+	pat = append(pat, ']')
+	re2, err := Compile(pat[:], []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc = Scratch{}
+	sc.SetBudget(100)
+	ok, ferr = re2.FindWith([]const byte("a"), 0, &m, &sc)
+	if ok {
+		t.Errorf("unexpected class match")
+	}
+	if ferr == nil {
+		t.Fatalf("want U1004 for long class")
+	}
+	if e := errors.As[Error](ferr); e == nil || e.Code != CodeTooExpensive {
+		t.Fatalf("class error = %v, want U1004", ferr)
+	}
+	if sc.Steps() < 100 {
+		t.Errorf("class steps = %d, want budget consumed", sc.Steps())
+	}
+
+	// A short matching backreference is still allowed with enough budget, and
+	// its steps include the compared bytes.
+	re3, err := Compile([]const byte("(aaaa)\\1"), []const byte{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc = Scratch{}
+	sc.SetBudget(1000)
+	ok, ferr = re3.FindWith([]const byte("aaaaaaaa"), 0, &m, &sc)
+	if ferr != nil || !ok || m.Start != 0 || m.End != 8 {
+		t.Errorf("(aaaa)\\1: ok=%v [%d,%d] err=%v", ok, m.Start, m.End, ferr)
+	}
+	if sc.Steps() < 4 {
+		t.Errorf("steps = %d, expected at least the 4 compared bytes", sc.Steps())
+	}
+}

@@ -1,0 +1,728 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/regex"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func (it *Interp) getArity(v value.Val) int {
+	rec, ok := it.funcRec(v)
+	if !ok {
+		return 0
+	}
+	return int(rec.Arity)
+}
+
+func (it *Interp) procNodeName(prog *const parser.Program, procId parser.NodeId) (string, bool, error) {
+	if int(procId) >= len(prog.Nodes) {
+		return "", false, nil
+	}
+	pn := &prog.Nodes[int(procId)]
+	if pn.Kind() == parser.TPath {
+		steps := it.idList(prog, pn.List)
+		if len(steps) == 0 {
+			return "", false, nil
+		}
+		first := &prog.Nodes[int(steps[0])]
+		return nodeValueToken(prog, first)
+	}
+	return nodeValueToken(prog, pn)
+}
+
+func nodeValueToken(prog *const parser.Program, n *const parser.Node) (string, bool, error) {
+	switch n.Kind() {
+	case parser.TNumber:
+		var out Vec[byte]
+		value.AppendNumber(&prog.Text, prog.NumValue(n), &out)
+		return string(out[:]), true, nil
+	case parser.TValue:
+		switch n.ValKind() {
+		case 1:
+			return "false", true, nil
+		case 2:
+			return "true", true, nil
+		default:
+			return "null", true, nil
+		}
+	case parser.TLambda, parser.TPath, parser.TBlock, parser.TFunction, parser.TCondition, parser.TBinary, parser.TUnary:
+		// Value may be empty for structured nodes.
+		if n.Value.Len == 0 {
+			return "", false, nil
+		}
+	}
+	b := prog.Text.Bytes(n.Value)
+	if len(b) == 0 {
+		// Distinguish an explicit empty variable name (rare) from absent.
+		return "", false, nil
+	}
+	return string(b), true, nil
+}
+
+func (it *Interp) evalFunction(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	return it.callFunction(prog, progId, n, input, env, false, value.Val.Undef)
+}
+
+func (it *Interp) callFunction(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32, hasContext bool, context value.Val) (value.Val, error) {
+	proc, err := it.evaluate(prog, progId, n.Child0, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	hasPos := n.Position() != parser.NoPos
+	pos := int(n.Position())
+	if isUndef(proc) {
+		// Helpful error when the user forgot the leading '$'.
+		if int(n.Child0) < len(prog.Nodes) && prog.Nodes[int(n.Child0)].Kind() == parser.TPath {
+			steps := it.idList(prog, prog.Nodes[int(n.Child0)].List)
+			if len(steps) > 0 {
+				first := &prog.Nodes[int(steps[0])]
+				nameBytes := prog.Text.Bytes(first.Value)
+				if v, ok := it.lookupName(env, nameBytes); ok {
+					truth, berr := it.jsTruthy(v)
+					if berr != nil {
+						return value.Val.Undef, berr
+					}
+					if truth {
+						ftok := string(nameBytes)
+						e := new(Error{Code: "T1005", Position: pos, HasPosition: hasPos, Token: ftok, HasToken: len(ftok) > 0})
+						return value.Val.Undef, e
+					}
+				}
+			}
+		}
+	}
+	var evaluated smallVals
+	if hasContext {
+		evaluated.add(context)
+	}
+	args := it.idList(prog, n.List)
+	for j := 0; j < len(args); j++ {
+		av, err := it.evaluate(prog, progId, args[j], input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if it.isCallableValue(av) {
+			wrap := FuncRec{Kind: FnWrap, FuncA: av, Env: env, Arity: int32(it.getArity(av))}
+			av = it.newFunc(wrap)
+		}
+		evaluated.add(av)
+	}
+	result, err := it.apply(move proc, evaluated.slice(), input, env, "", false, pos, hasPos)
+	if err != nil {
+		tok, hasTok, _ := it.procNodeName(prog, n.Child0)
+		err = it.setErrInfo(err, pos, hasPos, tok, hasTok, false)
+		return value.Val.Undef, err
+	}
+	return result, nil
+}
+
+// evalApply handles the ~> operator.
+func (it *Interp) evalApply(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	lhs, err := it.evaluate(prog, progId, n.Child0, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	rhsNode := &prog.Nodes[int(n.Child1)]
+	if rhsNode.Kind() == parser.TFunction {
+		return it.callFunction(prog, progId, rhsNode, input, env, true, lhs)
+	}
+	funcVal, err := it.evaluate(prog, progId, n.Child1, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if !it.isCallableValue(funcVal) {
+		e := new(Error{Code: "T2006", Position: int(n.Position()), HasPosition: n.Position() != parser.NoPos, Value: funcVal, HasValue: true})
+		return value.Val.Undef, e
+	}
+	var result value.Val
+	if it.isCallableValue(lhs) {
+		// Function chaining: returns function($x){ $g($f($x)) }.
+		comp := FuncRec{Kind: FnCompose, FuncA: lhs, FuncB: funcVal, Env: env, Arity: 1}
+		return it.newFunc(comp), nil
+	}
+	var args [1]value.Val
+	args[0] = lhs
+	result, err = it.apply(funcVal, args[:], value.Val.Null, env, "", false, 0, false)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return result, nil
+}
+
+// apply applies a function and runs the tail-call trampoline.
+func (it *Interp) apply(proc value.Val, args []const value.Val, input value.Val, env uint32, callTok string, hasTok bool, callPos int, hasPos bool) (value.Val, error) {
+	result, err := it.applyInner(proc, args, input, env, callTok, hasTok, callPos, hasPos)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	for {
+		if kind, isf := it.funcKind(result); !isf || kind != FnLambda {
+			break
+		}
+		rec, _ := it.funcRec(result)
+		if !rec.Thunk {
+			break
+		}
+		next, nextArgs, nextTok, hasNextTok, nextPos, hasNextPos, err := it.evalThunk(&rec)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		result, err = it.applyInner(next, nextArgs.slice(), rec.Input, rec.Env, nextTok, hasNextTok, nextPos, hasNextPos)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	return result, nil
+}
+
+func (it *Interp) evalThunk(rec *const FuncRec) (value.Val, smallVals, string, bool, int, bool, error) {
+	if rec.ProgId == 0 {
+		return it.evalThunkIn(it.root, rec.ProgId, rec)
+	}
+	h := it.evalProgs[int(rec.ProgId-1)]
+	ep := &*h
+	return it.evalThunkIn(&ep.Prog, rec.ProgId, rec)
+}
+
+func (it *Interp) evalThunkIn(prog *const parser.Program, progId uint32, rec *const FuncRec) (value.Val, smallVals, string, bool, int, bool, error) {
+	var outArgs smallVals
+	body := &prog.Nodes[int(rec.Node)]
+	if body.Child0 == parser.NoNode {
+		return value.Val.Undef, move outArgs, "", false, 0, false, nil
+	}
+	call := &prog.Nodes[int(body.Child0)]
+	next, err := it.evaluate(prog, progId, call.Child0, rec.Input, rec.Env)
+	if err != nil {
+		return value.Val.Undef, move outArgs, "", false, 0, false, err
+	}
+	tok := ""
+	hasTok := false
+	if call.Child0 != parser.NoNode {
+		pn := &prog.Nodes[int(call.Child0)]
+		if pn.Kind() == parser.TVariable {
+			tok = string(prog.Text.Bytes(pn.Value))
+			hasTok = len(tok) > 0
+		}
+		hasPos := false
+		pos := 0
+		if call.Child0 != parser.NoNode {
+			pn2 := &prog.Nodes[int(call.Child0)]
+			hasPos = pn2.Position() != parser.NoPos
+			pos = int(pn2.Position())
+		}
+		args := it.idList(prog, call.List)
+		for i := 0; i < len(args); i++ {
+			av, err := it.evaluate(prog, progId, args[i], rec.Input, rec.Env)
+			if err != nil {
+				return value.Val.Undef, move outArgs, "", false, 0, false, err
+			}
+			outArgs.add(av)
+		}
+		return next, move outArgs, tok, hasTok, pos, hasPos, nil
+	}
+	return next, move outArgs, "", false, 0, false, nil
+}
+
+func (it *const Interp) validateLambdaSig(rec *const FuncRec, args []const value.Val, input value.Val, dst *smallVals) (bool, bool, error) {
+	if rec.ProgId == 0 {
+		if int(rec.Node) >= len(it.root.Nodes) {
+			return false, false, nil
+		}
+		n := &it.root.Nodes[int(rec.Node)]
+		sigId := it.root.NodeSigId(n)
+		if n.Flags&parser.FlagHasSig == 0 || sigId == parser.NoSig || int(sigId) >= len(it.prep.Sigs) {
+			return false, false, nil
+		}
+		changed, verr := it.validateValidator(&it.prep.Sigs[int(sigId)], args, input, dst)
+		return true, changed, verr
+	}
+	h := it.evalProgs[int(rec.ProgId-1)]
+	ep := &*h
+	if int(rec.Node) >= len(ep.Prog.Nodes) {
+		return false, false, nil
+	}
+	n := &ep.Prog.Nodes[int(rec.Node)]
+	sigId := ep.Prog.NodeSigId(n)
+	if n.Flags&parser.FlagHasSig == 0 || sigId == parser.NoSig || int(sigId) >= len(ep.Prep.Sigs) {
+		return false, false, nil
+	}
+	changed, verr := it.validateValidator(&ep.Prep.Sigs[int(sigId)], args, input, dst)
+	return true, changed, verr
+}
+
+func (it *Interp) applyInner(proc value.Val, args []const value.Val, input value.Val, env uint32, callTok string, hasTok bool, callPos int, hasPos bool) (value.Val, error) {
+	rec, isf := it.funcRec(proc)
+	var validated smallVals
+	useValidated := false
+	var err error
+	if isf {
+		switch rec.Kind {
+		case FnBuiltin:
+			if !(rec.Builtin == BSum && it.profile == ProfileDecimal) {
+				var v *const sigValidator = &builtinValidators[int(rec.Builtin)]
+				if len(v.Atoms) > 0 {
+					changed := false
+					changed, err = it.validateValidator(v, args, input, &validated)
+					if err == nil && changed {
+						useValidated = true
+					}
+				}
+			}
+		case FnLambda:
+			var has bool
+			var changed bool
+			has, changed, err = it.validateLambdaSig(&rec, args, input, &validated)
+			if has && err == nil && changed {
+				useValidated = true
+			}
+		case FnTransform:
+			var changed bool
+			changed, err = it.validateValidator(&transformValidator, args, input, &validated)
+			if err == nil && changed {
+				useValidated = true
+			}
+		default:
+		}
+	}
+	if err != nil {
+		return value.Val.Undef, it.applyErrInfo(err, callTok, hasTok, callPos, hasPos)
+	}
+	callArgs := args
+	if useValidated {
+		callArgs = validated.slice()
+	}
+	var result value.Val
+	if !isf {
+		err = new(Error{Code: "T1006"})
+		return value.Val.Undef, it.applyErrInfo(err, callTok, hasTok, callPos, hasPos)
+	}
+	switch rec.Kind {
+	case FnBuiltin:
+		result, err = it.callBuiltin(rec.Builtin, callArgs, input, env)
+	case FnLambda:
+		result, err = it.applyLambdaRec(progForRec{}, &rec, callArgs)
+	case FnPartialLambda:
+		result, err = it.applyPartialLambdaRec(&rec, callArgs)
+	case FnPartialCall:
+		result, err = it.applyPartialCallRec(&rec, callArgs)
+	case FnTransform:
+		if len(callArgs) == 0 {
+			result = value.Val.Undef
+		} else {
+			result, err = it.applyTransformRec(&rec, callArgs[0])
+		}
+	case FnRegex:
+		result, err = it.applyRegexRec(&rec, callArgs)
+	case FnCompose:
+		var arg value.Val = value.Val.Undef
+		if len(callArgs) > 0 {
+			arg = callArgs[0]
+		}
+		var a1 [1]value.Val
+		a1[0] = arg
+		mid, aerr := it.apply(rec.FuncA, a1[:], value.Val.Null, rec.Env, "f", true, 0, false)
+		if aerr != nil {
+			err = aerr
+		} else {
+			var a2 [1]value.Val
+			a2[0] = mid
+			result, err = it.apply(rec.FuncB, a2[:], value.Val.Null, rec.Env, "g", true, 0, false)
+		}
+	case FnWrap:
+		result, err = it.apply(rec.FuncA, callArgs, value.Val.Null, rec.Env, "", false, 0, false)
+	case FnMatchNext:
+		result, err = it.applyMatchNextRec(&rec)
+	case FnMomentMethod:
+		result, err = it.applyMomentMethod(&rec, callArgs)
+	default:
+		err = new(Error{Code: "T1006"})
+	}
+	if err != nil {
+		return value.Val.Undef, it.applyErrInfo(err, callTok, hasTok, callPos, hasPos)
+	}
+	return result, nil
+}
+
+// progForRec is an empty placeholder type kept to make the call site clear.
+type progForRec struct{}
+
+func (it *Interp) applyErrInfo(err error, tok string, hasTok bool, pos int, hasPos bool) error {
+	return it.withInfoFlags(err, pos, hasPos, true, tok, hasTok, false)
+}
+
+func (it *Interp) applyLambdaRec(_ progForRec, rec *const FuncRec, args []const value.Val) (value.Val, error) {
+	if rec.ProgId == 0 {
+		return it.applyLambdaIn(it.root, rec, args)
+	}
+	h := it.evalProgs[int(rec.ProgId-1)]
+	ep := &*h
+	return it.applyLambdaIn(&ep.Prog, rec, args)
+}
+
+func (it *Interp) applyLambdaIn(prog *const parser.Program, rec *const FuncRec, args []const value.Val) (value.Val, error) {
+	frame := it.newFrame(rec.Env)
+	node := &prog.Nodes[int(rec.Node)]
+	params := it.idList(prog, node.List)
+	for i := 0; i < len(params); i++ {
+		pnode := &prog.Nodes[int(params[i])]
+		sym := it.globalSym(rec.ProgId, pnode.Sym)
+		var av value.Val = value.Val.Undef
+		if i < len(args) {
+			av = args[i]
+		}
+		it.bindSym(frame, sym, av)
+	}
+	return it.evaluate(prog, rec.ProgId, node.Child0, rec.Input, frame)
+}
+
+func (it *Interp) applyPartialLambdaRec(rec *const FuncRec, args []const value.Val) (value.Val, error) {
+	frame := it.newFrame(rec.Env)
+	for i := 0; i < int(rec.Len); i++ {
+		slot := it.partialArgs[int(rec.Off)+i]
+		var av value.Val = value.Val.Undef
+		if i < len(args) {
+			av = args[i]
+		}
+		it.bindSym(frame, slot.Sym, av)
+	}
+	if rec.ProgId == 0 {
+		node := &it.root.Nodes[int(rec.Node)]
+		return it.evaluate(it.root, rec.ProgId, node.Child0, rec.Input, frame)
+	}
+	h := it.evalProgs[int(rec.ProgId-1)]
+	ep := &*h
+	node := &ep.Prog.Nodes[int(rec.Node)]
+	return it.evaluate(&ep.Prog, rec.ProgId, node.Child0, rec.Input, frame)
+}
+
+func (it *Interp) applyPartialCallRec(rec *const FuncRec, args []const value.Val) (value.Val, error) {
+	var full smallVals
+	nextArg := 0
+	for i := 0; i < int(rec.Len); i++ {
+		slot := it.partialArgs[int(rec.Off)+i]
+		if slot.IsPlaceholder {
+			var av value.Val = value.Val.Undef
+			if nextArg < len(args) {
+				av = args[nextArg]
+			}
+			nextArg++
+			full.add(av)
+		} else {
+			full.add(slot.Val)
+		}
+	}
+	child := it.newFrame(rec.Env)
+	return it.callRaw(rec.FuncA, full.slice(), value.Val.Undef, child)
+}
+
+// callRaw invokes a non-lambda function value without signature validation.
+func (it *Interp) callRaw(proc value.Val, args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	rec, isf := it.funcRec(proc)
+	if !isf {
+		return value.Val.Undef, new(Error{Code: "T1006"})
+	}
+	switch rec.Kind {
+	case FnBuiltin:
+		return it.callBuiltin(rec.Builtin, args, input, env)
+	case FnTransform:
+		if len(args) == 0 {
+			return value.Val.Undef, nil
+		}
+		return it.applyTransformRec(&rec, args[0])
+	case FnRegex:
+		return it.applyRegexRec(&rec, args)
+	case FnCompose:
+		var arg value.Val = value.Val.Undef
+		if len(args) > 0 {
+			arg = args[0]
+		}
+		var a1 [1]value.Val
+		a1[0] = arg
+		mid, err := it.apply(rec.FuncA, a1[:], value.Val.Null, rec.Env, "", false, 0, false)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		var a2 [1]value.Val
+		a2[0] = mid
+		return it.apply(rec.FuncB, a2[:], value.Val.Null, rec.Env, "", false, 0, false)
+	case FnWrap:
+		return it.apply(rec.FuncA, args, value.Val.Null, rec.Env, "", false, 0, false)
+	case FnLambda:
+		return it.applyLambdaRec(progForRec{}, &rec, args)
+	case FnMomentMethod:
+		return it.applyMomentMethod(&rec, args)
+	default:
+		return value.Val.Undef, new(Error{Code: "T1006"})
+	}
+}
+
+func (it *Interp) evalLambda(prog *const parser.Program, progId uint32, nodeId parser.NodeId, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	arity := it.idListLen(prog, n.List)
+	rec := FuncRec{
+		Kind:   FnLambda,
+		ProgId: progId,
+		Node:   nodeId,
+		Env:    env,
+		Input:  input,
+		Arity:  int32(arity),
+		Thunk:  n.Flags&parser.FlagThunk != 0,
+	}
+	return it.newFunc(rec), nil
+}
+
+func (it *Interp) evalPartial(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	args := it.idList(prog, n.List)
+	var vals Vec[value.Val]
+	var isPlaceholder Vec[bool]
+	for i := 0; i < len(args); i++ {
+		an := &prog.Nodes[int(args[i])]
+		if an.Kind() == parser.TOperator && progTextEq(prog, an.Value, "?") {
+			vals = append(vals, value.Val.Undef)
+			isPlaceholder = append(isPlaceholder, true)
+		} else {
+			av, err := it.evaluate(prog, progId, args[i], input, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			vals = append(vals, av)
+			isPlaceholder = append(isPlaceholder, false)
+		}
+	}
+	proc, err := it.evaluate(prog, progId, n.Child0, input, env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if isUndef(proc) {
+		if int(n.Child0) < len(prog.Nodes) && prog.Nodes[int(n.Child0)].Kind() == parser.TPath {
+			steps := it.idList(prog, prog.Nodes[int(n.Child0)].List)
+			if len(steps) > 0 {
+				first := &prog.Nodes[int(steps[0])]
+				nameBytes := prog.Text.Bytes(first.Value)
+				if v, ok := it.lookupName(env, nameBytes); ok {
+					truth, berr := it.jsTruthy(v)
+					if berr != nil {
+						return value.Val.Undef, berr
+					}
+					if truth {
+						ftok := string(nameBytes)
+						e := new(Error{Code: "T1007", Position: int(n.Position()), HasPosition: n.Position() != parser.NoPos, Token: ftok, HasToken: len(ftok) > 0})
+						return value.Val.Undef, e
+					}
+				}
+			}
+		}
+	}
+	prec, isf := it.funcRec(proc)
+	if !isf || prec.Kind == FnMoment {
+		tok, hasTok, _ := it.procNodeName(prog, n.Child0)
+		e := new(Error{Code: "T1008", Position: int(n.Position()), HasPosition: n.Position() != parser.NoPos, Token: tok, HasToken: hasTok})
+		return value.Val.Undef, e
+	}
+	if prec.Kind == FnLambda {
+		return it.partialApplyLambda(&prec, vals[:], isPlaceholder[:])
+	}
+	if prec.Kind == FnPartialLambda || prec.Kind == FnWrap {
+		// Partial application of an already partial or wrapped function uses
+		// the generic call-slot form.
+	}
+	return it.partialApplyCall(proc, &prec, vals[:], isPlaceholder[:], env)
+}
+
+func (it *Interp) partialApplyLambda(prec *const FuncRec, vals []const value.Val, isPlaceholder []const bool) (value.Val, error) {
+	// Build a frame for the bound parameters and record unbound symbols.
+	frame := it.newFrame(prec.Env)
+	var unbound Vec[PartialSlot]
+	// Read the lambda argument list from its program.
+	if prec.ProgId == 0 {
+		node := &it.root.Nodes[int(prec.Node)]
+		params := it.idList(it.root, node.List)
+		for i := 0; i < len(params); i++ {
+			pnode := &it.root.Nodes[int(params[i])]
+			sym := it.globalSym(prec.ProgId, pnode.Sym)
+			if i < len(isPlaceholder) && isPlaceholder[i] {
+				unbound = append(unbound, PartialSlot{IsPlaceholder: true, Sym: sym})
+			} else {
+				var av value.Val = value.Val.Undef
+				if i < len(vals) {
+					av = vals[i]
+				}
+				it.bindSym(frame, sym, av)
+			}
+		}
+	} else {
+		h := it.evalProgs[int(prec.ProgId-1)]
+		ep := &*h
+		node := &ep.Prog.Nodes[int(prec.Node)]
+		params := it.idList(&ep.Prog, node.List)
+		for i := 0; i < len(params); i++ {
+			pnode := &ep.Prog.Nodes[int(params[i])]
+			sym := it.globalSym(prec.ProgId, pnode.Sym)
+			if i < len(isPlaceholder) && isPlaceholder[i] {
+				unbound = append(unbound, PartialSlot{IsPlaceholder: true, Sym: sym})
+			} else {
+				var av value.Val = value.Val.Undef
+				if i < len(vals) {
+					av = vals[i]
+				}
+				it.bindSym(frame, sym, av)
+			}
+		}
+	}
+	off := uint32(len(it.partialArgs))
+	for i := 0; i < len(unbound); i++ {
+		it.partialArgs = append(it.partialArgs, unbound[i])
+	}
+	rec := FuncRec{
+		Kind:   FnPartialLambda,
+		ProgId: prec.ProgId,
+		Node:   prec.Node,
+		Env:    frame,
+		Input:  prec.Input,
+		Off:    off,
+		Len:    uint32(len(unbound)),
+		Arity:  int32(len(unbound)),
+	}
+	return it.newFunc(rec), nil
+}
+
+func (it *Interp) partialApplyCall(proc value.Val, prec *const FuncRec, vals []const value.Val, isPlaceholder []const bool, env uint32) (value.Val, error) {
+	if prec.Kind == FnPartialCall {
+		// Applying a previously partial native function fills its remaining
+		// placeholders from the new arguments, preserving earlier bindings.
+		var slots Vec[PartialSlot]
+		newArg := 0
+		placeholders := 0
+		for i := 0; i < int(prec.Len); i++ {
+			old := it.partialArgs[int(prec.Off)+i]
+			if !old.IsPlaceholder {
+				slots = append(slots, old)
+				continue
+			}
+			if newArg < len(isPlaceholder) && isPlaceholder[newArg] {
+				slots = append(slots, PartialSlot{IsPlaceholder: true})
+				placeholders++
+			} else {
+				var av value.Val = value.Val.Undef
+				if newArg < len(vals) {
+					av = vals[newArg]
+				}
+				slots = append(slots, PartialSlot{IsPlaceholder: false, Val: av})
+			}
+			newArg++
+		}
+		off := uint32(len(it.partialArgs))
+		for i := 0; i < len(slots); i++ {
+			it.partialArgs = append(it.partialArgs, slots[i])
+		}
+		rec := FuncRec{
+			Kind:  FnPartialCall,
+			FuncA: prec.FuncA,
+			Env:   prec.Env,
+			Off:   off,
+			Len:   uint32(len(slots)),
+			Arity: int32(placeholders),
+		}
+		return it.newFunc(rec), nil
+	}
+	arity := int(prec.Arity)
+	if prec.Kind == FnBuiltin {
+		arity = builtinTable[prec.Builtin].Arity
+	} else if prec.Kind == FnRegex || prec.Kind == FnTransform || prec.Kind == FnCompose {
+		arity = int(prec.Arity)
+	}
+	frame := it.newFrame(env)
+	off := uint32(len(it.partialArgs))
+	placeholders := 0
+	for i := 0; i < int(arity); i++ {
+		if i < len(isPlaceholder) && isPlaceholder[i] {
+			it.partialArgs = append(it.partialArgs, PartialSlot{IsPlaceholder: true})
+			placeholders++
+		} else {
+			var av value.Val = value.Val.Undef
+			if i < len(vals) {
+				av = vals[i]
+			}
+			it.partialArgs = append(it.partialArgs, PartialSlot{IsPlaceholder: false, Val: av})
+		}
+	}
+	base := proc
+	rec := FuncRec{
+		Kind:  FnPartialCall,
+		FuncA: base,
+		Env:   frame,
+		Off:   off,
+		Len:   uint32(arity),
+		Arity: int32(placeholders),
+	}
+	return it.newFunc(rec), nil
+}
+
+func (it *Interp) evalTransform(prog *const parser.Program, progId uint32, nodeId parser.NodeId, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	rec := FuncRec{
+		Kind:   FnTransform,
+		ProgId: progId,
+		Node:   nodeId,
+		Env:    env,
+		Arity:  1,
+	}
+	return it.newFunc(rec), nil
+}
+
+func lookupPreparedRegex(prep *const Prepared, nodeId parser.NodeId) (unsafe.Ptr[regex.Regex], bool) {
+	for i := 0; i < len(prep.RegexNodes); i++ {
+		if prep.RegexNodes[i] == nodeId {
+			return prep.RegexPtrs[i], true
+		}
+	}
+	var zero unsafe.Ptr[regex.Regex]
+	return zero, false
+}
+
+func (it *Interp) findPreparedRegex(prog *const parser.Program, nodeId parser.NodeId) (unsafe.Ptr[regex.Regex], bool) {
+	if prog == it.root {
+		return lookupPreparedRegex(it.prep, nodeId)
+	}
+	for i := 0; i < len(it.evalProgs); i++ {
+		h := it.evalProgs[i]
+		ep := &*h
+		if &ep.Prog == prog {
+			return lookupPreparedRegex(&ep.Prep, nodeId)
+		}
+	}
+	var zero unsafe.Ptr[regex.Regex]
+	return zero, false
+}
+
+func (it *Interp) evalRegex(prog *const parser.Program, nodeId parser.NodeId, n *const parser.Node) (value.Val, error) {
+	pat, err := it.copyProgStr(prog, n.Value)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	fl, err := it.copyProgStr(prog, prog.NodeRegexFlags(n))
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	var regIdx uint32
+	if p, ok := it.findPreparedRegex(prog, nodeId); ok {
+		regIdx = uint32(len(it.regexes))
+		it.regexes = append(it.regexes, regexCache{re: p})
+		it.escapeRollback()
+	} else {
+		var cerr error
+		regIdx, cerr = it.extCompileRegex(pat, fl)
+		if cerr != nil {
+			return value.Val.Undef, cerr
+		}
+	}
+	rec := FuncRec{
+		Kind:    FnRegex,
+		Pattern: pat,
+		Flags:   fl,
+		Pos:     int32(n.Position()),
+		Arity:   2,
+		RegIdx:  regIdx,
+	}
+	return it.newFunc(rec), nil
+}
+
+func (it *Interp) evalSortExprStub() {}

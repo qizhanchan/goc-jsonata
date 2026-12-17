@@ -1,0 +1,435 @@
+package eval
+
+import (
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+type editOp struct {
+	isDelete bool
+	key      string
+	keyH     value.Str
+	val      value.Val
+}
+
+type editList struct {
+	ops Vec[editOp]
+}
+
+type transformEdits struct {
+	objLists Vec[editList]
+	objMap   map[uint32]uint32
+	arrLists Vec[editList]
+	arrMap   map[uint32]uint32
+	any      bool
+}
+
+func newTransformEdits() transformEdits {
+	return transformEdits{
+		objMap: make(map[uint32]uint32),
+		arrMap: make(map[uint32]uint32),
+	}
+}
+
+func (te *transformEdits) addObj(handle uint32, op editOp) {
+	idx, ok := te.objMap[handle]
+	if !ok {
+		idx = uint32(len(te.objLists))
+		te.objMap[handle] = idx
+		var l editList
+		te.objLists = append(te.objLists, move l)
+	}
+	ops := &te.objLists[int(idx)].ops
+	*ops = append(*ops, op)
+	te.any = true
+}
+
+func (te *transformEdits) addArr(handle uint32, op editOp) {
+	idx, ok := te.arrMap[handle]
+	if !ok {
+		idx = uint32(len(te.arrLists))
+		te.arrMap[handle] = idx
+		var l editList
+		te.arrLists = append(te.arrLists, move l)
+	}
+	ops := &te.arrLists[int(idx)].ops
+	*ops = append(*ops, op)
+	te.any = true
+}
+
+// collectObjects records all array and object handles reachable from v.
+func (it *Interp) collectObjects(v value.Val) (map[uint32]bool, map[uint32]bool, error) {
+	arrays := make(map[uint32]bool)
+	objs := make(map[uint32]bool)
+	pending := Vec[value.Val]{v}
+	for len(pending) > 0 {
+		item := pending[len(pending)-1]
+		pending.Truncate(len(pending) - 1)
+		switch x := item.(type) {
+		case value.Arr:
+			if arrays[uint32(x)] {
+				continue
+			}
+			arrays[uint32(x)] = true
+			cnt := it.store.ArrLenAt(x)
+			for i := 0; i < cnt; i++ {
+				pending = append(pending, it.store.ArrAt(x, i))
+			}
+		case value.Obj:
+			if objs[uint32(x)] {
+				continue
+			}
+			objs[uint32(x)] = true
+			cnt := it.store.ObjLenAt(x)
+			for i := 0; i < cnt; i++ {
+				e := it.store.ObjEntryAt(x, i)
+				pending = append(pending, e.Val)
+			}
+		default:
+		}
+	}
+	return move arrays, move objs, nil
+}
+
+func (it *Interp) applyTransformRec(rec *const FuncRec, obj value.Val) (value.Val, error) {
+	if isUndef(obj) {
+		return value.Val.Undef, nil
+	}
+	if rec.ProgId == 0 {
+		return it.applyTransformIn(it.root, rec, obj)
+	}
+	h := it.evalProgs[int(rec.ProgId-1)]
+	ep := &*h
+	return it.applyTransformIn(&ep.Prog, rec, obj)
+}
+
+func isArrayIndexKey(key string) (int, bool) {
+	if len(key) == 0 {
+		return 0, false
+	}
+	if len(key) > 1 && key[0] == '0' {
+		return 0, false
+	}
+	v := 0
+	for i := 0; i < len(key); i++ {
+		if key[i] < '0' || key[i] > '9' {
+			return 0, false
+		}
+		v = v*10 + int(key[i]-'0')
+		if v > 0xFFFFFFFE {
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+// rebuildValue applies recorded edit operations bottom-up to the cloned tree.
+// It returns the original value unchanged (changed=false) when the subtree
+// contains no edited handle, so only paths to changed objects are rebuilt.
+func (it *Interp) rebuildValue(v value.Val, te *transformEdits) (value.Val, bool, error) {
+	if err := it.checkTime(); err != nil {
+		return value.Val.Undef, false, err
+	}
+	switch x := v.(type) {
+	case value.Obj:
+		handle := uint32(x)
+		listIdx, edited := te.objMap[handle]
+		cnt := it.store.ObjLenAt(x)
+		var newVals Vec[value.Val]
+		childChanged := false
+		for i := 0; i < cnt; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, false, err
+				}
+			}
+			e := it.store.ObjEntryAt(x, i)
+			nv, ch, err := it.rebuildValue(e.Val, te)
+			if err != nil {
+				return value.Val.Undef, false, err
+			}
+			newVals = append(newVals, nv)
+			if ch {
+				childChanged = true
+			}
+		}
+		if !edited && !childChanged {
+			return v, false, nil
+		}
+		if !edited {
+			b := it.store.NewObj()
+			for i := 0; i < cnt; i++ {
+				e := it.store.ObjEntryAt(x, i)
+				if err := b.AddStr(it.store, e.Key, newVals[i]); err != nil {
+					return value.Val.Undef, false, it.wrapStoreError(err)
+				}
+			}
+			rv, err := it.store.PutObj(&b)
+			if err != nil {
+				return value.Val.Undef, false, it.wrapStoreError(err)
+			}
+			return rv, true, nil
+		}
+		// Edited object: maintain members and insertion order in local arrays.
+		var keys Vec[string]
+		var handles Vec[value.Str]
+		var vals Vec[value.Val]
+		alive := Vec[bool]{}
+		positions := make(map[string]int)
+		for i := 0; i < cnt; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			key := string(it.store.Bytes(e.Key))
+			positions[key] = len(keys)
+			keys = append(keys, key)
+			handles = append(handles, e.Key)
+			vals = append(vals, newVals[i])
+			alive = append(alive, true)
+		}
+		var opsCopy Vec[editOp]
+		{
+			ops := &te.objLists[int(listIdx)].ops
+			for oi := 0; oi < len(*ops); oi++ {
+				opsCopy = append(opsCopy, (*ops)[oi])
+			}
+		}
+		for oi := 0; oi < len(opsCopy); oi++ {
+			op := opsCopy[oi]
+			if op.isDelete {
+				if pos, ok := positions[op.key]; ok {
+					alive[pos] = false
+					delete(positions, op.key)
+				}
+				continue
+			}
+			nv, _, err := it.rebuildValue(op.val, te)
+			if err != nil {
+				return value.Val.Undef, false, err
+			}
+			if pos, ok := positions[op.key]; ok {
+				vals[pos] = nv
+			} else {
+				positions[op.key] = len(keys)
+				keys = append(keys, op.key)
+				handles = append(handles, op.keyH)
+				vals = append(vals, nv)
+				alive = append(alive, true)
+			}
+		}
+		b := it.store.NewObj()
+		for i := 0; i < len(keys); i++ {
+			if !alive[i] {
+				continue
+			}
+			if err := b.AddStr(it.store, handles[i], vals[i]); err != nil {
+				return value.Val.Undef, false, it.wrapStoreError(err)
+			}
+		}
+		rv, err := it.store.PutObj(&b)
+		if err != nil {
+			return value.Val.Undef, false, it.wrapStoreError(err)
+		}
+		return rv, true, nil
+	case value.Arr:
+		handle := uint32(x)
+		cnt := it.store.ArrLenAt(x)
+		var vals Vec[value.Val]
+		childChanged := false
+		for i := 0; i < cnt; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, false, err
+				}
+			}
+			nv, ch, err := it.rebuildValue(it.store.ArrAt(x, i), te)
+			if err != nil {
+				return value.Val.Undef, false, err
+			}
+			vals = append(vals, nv)
+			if ch {
+				childChanged = true
+			}
+		}
+		listIdx, edited := te.arrMap[handle]
+		if !edited && !childChanged {
+			return v, false, nil
+		}
+		if edited {
+			var opsCopy Vec[editOp]
+			{
+				ops := &te.arrLists[int(listIdx)].ops
+				for oi := 0; oi < len(*ops); oi++ {
+					opsCopy = append(opsCopy, (*ops)[oi])
+				}
+			}
+			for oi := 0; oi < len(opsCopy); oi++ {
+				op := opsCopy[oi]
+				idx, ok := isArrayIndexKey(op.key)
+				if !ok {
+					continue
+				}
+				if op.isDelete {
+					if idx < len(vals) {
+						vals[idx] = value.Val.Undef
+					}
+					continue
+				}
+				nv, _, err := it.rebuildValue(op.val, te)
+				if err != nil {
+					return value.Val.Undef, false, err
+				}
+				for len(vals) <= idx {
+					vals = append(vals, value.Val.Undef)
+				}
+				vals[idx] = nv
+			}
+		}
+		rv, err := it.store.PutArr(vals[:], 0)
+		if err != nil {
+			return value.Val.Undef, false, it.wrapStoreError(err)
+		}
+		return rv, true, nil
+	default:
+		return v, false, nil
+	}
+}
+
+func (it *Interp) applyTransformIn(prog *const parser.Program, rec *const FuncRec, obj value.Val) (value.Val, error) {
+	node := &prog.Nodes[int(rec.Node)]
+	// Look up $clone from the top-level execution environment.
+	cloneSym := it.internSymText("clone")
+	cloneFunc, ok := it.lookupSym(it.execEnv, cloneSym)
+	_, isf := it.funcRec(cloneFunc)
+	if !ok || !isf {
+		e := new(Error{Code: "T2013", Position: int(node.Position()), HasPosition: node.Position() != parser.NoPos})
+		return value.Val.Undef, e
+	}
+	var cloneArgs Vec[value.Val]
+	cloneArgs = append(cloneArgs, obj)
+	result, err := it.apply(cloneFunc, cloneArgs[:], value.Val.Null, rec.Env, "", false, 0, false)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	matches, err := it.evaluate(prog, rec.ProgId, node.Child0, result, rec.Env)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	if isUndef(matches) {
+		return result, nil
+	}
+	var matchList Vec[value.Val]
+	if it.isArr(matches) {
+		cnt := it.store.ArrLen(matches)
+		for i := 0; i < cnt; i++ {
+			matchList = append(matchList, it.store.ArrGet(matches, i))
+		}
+	} else {
+		matchList = append(matchList, matches)
+	}
+	copyArrays, copyObjs, _ := it.collectObjects(result)
+	for i := 0; i < len(matchList); i++ {
+		matched := matchList[i]
+		switch x := matched.(type) {
+		case value.Arr:
+			if !copyArrays[uint32(x)] {
+				e := new(Error{Code: "D1014", Position: int(node.Position()), HasPosition: node.Position() != parser.NoPos})
+				return value.Val.Undef, e
+			}
+		case value.Obj:
+			if !copyObjs[uint32(x)] {
+				e := new(Error{Code: "D1014", Position: int(node.Position()), HasPosition: node.Position() != parser.NoPos})
+				return value.Val.Undef, e
+			}
+		case value.Func:
+			e := new(Error{Code: "D1014", Position: int(node.Position()), HasPosition: node.Position() != parser.NoPos})
+			return value.Val.Undef, e
+		default:
+		}
+	}
+	edits := newTransformEdits()
+	for i := 0; i < len(matchList); i++ {
+		matched := matchList[i]
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		update, err := it.evaluate(prog, rec.ProgId, node.Child1, matched, rec.Env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !isUndef(update) {
+			updObj, isObj := valObjIdxOf(update)
+			if !isObj {
+				updateNode := &prog.Nodes[int(node.Child1)]
+				if it.isCallableValue(update) {
+					return value.Val.Undef, new(Error{Code: "T2011", Position: int(updateNode.Position()), HasPosition: updateNode.Position() != parser.NoPos})
+				}
+				return value.Val.Undef, new(Error{Code: "T2011", Position: int(updateNode.Position()), HasPosition: updateNode.Position() != parser.NoPos, Value: update, HasValue: true})
+			}
+			ucnt := it.store.ObjLenAt(updObj)
+			for k := 0; k < ucnt; k++ {
+				ue := it.store.ObjEntryAt(updObj, k)
+				var kb Vec[byte]
+				kb = append(kb, it.store.Bytes(ue.Key)...)
+				keyStr := string(kb[:])
+				if oi, isO := valObjIdxOf(matched); isO {
+					edits.addObj(oi, editOp{isDelete: false, key: keyStr, keyH: ue.Key, val: ue.Val})
+				} else if ai, isA := valArrIdxOf(matched); isA {
+					edits.addArr(ai, editOp{isDelete: false, key: keyStr, keyH: ue.Key, val: ue.Val})
+				}
+			}
+		}
+		if node.Child2 != parser.NoNode {
+			deletions, err := it.evaluate(prog, rec.ProgId, node.Child2, matched, rec.Env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if !isUndef(deletions) {
+				delNode := &prog.Nodes[int(node.Child2)]
+				origVal := deletions
+				var delList Vec[value.Val]
+				if it.isArr(deletions) {
+					cnt := it.store.ArrLen(deletions)
+					for k := 0; k < cnt; k++ {
+						delList = append(delList, it.store.ArrGet(deletions, k))
+					}
+				} else {
+					delList = append(delList, deletions)
+				}
+				allStrs := true
+				for k := 0; k < len(delList); k++ {
+					if _, isStr := valStrOf(delList[k]); !isStr {
+						allStrs = false
+						break
+					}
+				}
+				if !allStrs {
+					return value.Val.Undef, new(Error{Code: "T2012", Position: int(delNode.Position()), HasPosition: delNode.Position() != parser.NoPos, Value: origVal, HasValue: true})
+				}
+				for k := 0; k < len(delList); k++ {
+					sh, _ := valStrOf(delList[k])
+					var kb Vec[byte]
+					kb = append(kb, it.store.Bytes(sh)...)
+					keyStr := string(kb[:])
+					if oi, isO := valObjIdxOf(matched); isO {
+						edits.addObj(oi, editOp{isDelete: true, key: keyStr, keyH: sh})
+					} else if ai, isA := valArrIdxOf(matched); isA {
+						edits.addArr(ai, editOp{isDelete: true, key: keyStr, keyH: sh})
+					}
+				}
+			}
+		}
+	}
+	if !edits.any {
+		return result, nil
+	}
+	rebuilt, _, err := it.rebuildValue(result, &edits)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return rebuilt, nil
+}
+
+func intToStr(n int) string {
+	return strconv.Itoa(n)
+}

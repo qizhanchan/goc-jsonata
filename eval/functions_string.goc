@@ -1,0 +1,852 @@
+package eval
+
+import (
+	"unicode"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func decodeWTF8Rune(b []const byte, i int) (rune, int) {
+	if i >= len(b) {
+		return rune(0xFFFD), 0
+	}
+	c := b[i]
+	if c < 0x80 {
+		return rune(c), 1
+	}
+	if c == 0xED && i+2 < len(b) && b[i+1] >= 0xA0 && b[i+1] <= 0xBF && b[i+2]&0xC0 == 0x80 {
+		r := (int(c)&0x0F)<<12 | (int(b[i+1])&0x3F)<<6 | int(b[i+2]&0x3F)
+		return rune(r), 3
+	}
+	if c >= 0xC2 && c <= 0xDF && i+1 < len(b) && b[i+1]&0xC0 == 0x80 {
+		r := (int(c)&0x1F)<<6 | int(b[i+1]&0x3F)
+		return rune(r), 2
+	}
+	if c >= 0xE0 && c <= 0xEF && i+2 < len(b) && b[i+1]&0xC0 == 0x80 && b[i+2]&0xC0 == 0x80 {
+		r := (int(c)&0x0F)<<12 | (int(b[i+1])&0x3F)<<6 | int(b[i+2]&0x3F)
+		return rune(r), 3
+	}
+	if c >= 0xF0 && c <= 0xF4 && i+3 < len(b) && b[i+1]&0xC0 == 0x80 && b[i+2]&0xC0 == 0x80 && b[i+3]&0xC0 == 0x80 {
+		r := (int(c)&0x07)<<18 | (int(b[i+1])&0x3F)<<12 | (int(b[i+2])&0x3F)<<6 | int(b[i+3]&0x3F)
+		return rune(r), 4
+	}
+	return rune(0xFFFD), 1
+}
+
+func codePointLengthBytes(b []const byte) int {
+	n := 0
+	i := 0
+	for i < len(b) {
+		_, sz := decodeWTF8Rune(b, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		i += sz
+		n++
+	}
+	return n
+}
+
+func codePointOffset(b []const byte, cp int) int {
+	if cp <= 0 {
+		return 0
+	}
+	i := 0
+	seen := 0
+	for i < len(b) && seen < cp {
+		_, sz := decodeWTF8Rune(b, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		i += sz
+		seen++
+	}
+	return i
+}
+
+func subHandle(h value.Str, fromByte, toByte int) value.Str {
+	return value.Str{Off: h.Off + uint32(fromByte), Len: uint32(toByte - fromByte)}
+}
+
+func bytesIndex(hay, needle []const byte, from int) int {
+	if from < 0 {
+		from = 0
+	}
+	if len(needle) == 0 {
+		if from <= len(hay) {
+			return from
+		}
+		return -1
+	}
+	if from > len(hay)-len(needle) {
+		return -1
+	}
+	for i := from; i <= len(hay)-len(needle); i++ {
+		ok := true
+		for j := 0; j < len(needle); j++ {
+			if hay[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i
+		}
+	}
+	return -1
+}
+
+func (it *Interp) fnString(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	pretty, _ := valBoolOf(argAt(args, 1))
+	h, err := it.stringifyVal(v, pretty)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return value.Val.Str(h), nil
+}
+
+func sliceIndexF(index float64, length int) int {
+	var idx float64
+	if index < 0 {
+		idx = mathCeil(index)
+	} else {
+		idx = mathFloor(index)
+	}
+	l := float64(length)
+	if idx < 0 {
+		idx = l + idx
+		if idx < 0 {
+			idx = 0
+		}
+	}
+	if idx > l {
+		idx = l
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	return int(idx)
+}
+
+func (it *Interp) fnSubstring(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, ok := valStrOf(v)
+	if !ok {
+		return value.Val.Undef, nil
+	}
+	b := it.store.Bytes(str)
+	strLen := codePointLengthBytes(b)
+	startF := value.ToFloat(it.store, argAt(args, 1))
+	if mathNaN(startF) {
+		// An undefined start: no index is below the end, so nothing is left.
+		h, err := it.store.PutBytes([]const byte{})
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return value.Val.Str(h), nil
+	}
+	if float64(strLen)+startF < 0 {
+		startF = 0
+	}
+	endF := float64(strLen)
+	lenArg := argAt(args, 2)
+	if !isUndef(lenArg) {
+		lF := value.ToFloat(it.store, lenArg)
+		if lF <= 0 {
+			h, err := it.store.PutBytes([]const byte{})
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			return value.Val.Str(h), nil
+		}
+		if startF >= 0 {
+			endF = startF + lF
+		} else {
+			endF = float64(strLen) + startF + lF
+		}
+	}
+	from := sliceIndexF(startF, strLen)
+	to := sliceIndexF(endF, strLen)
+	if from >= to {
+		h, err := it.store.PutBytes([]const byte{})
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return value.Val.Str(h), nil
+	}
+	if from == 0 && to == strLen {
+		return v, nil
+	}
+	fb := codePointOffset(b, from)
+	tb := codePointOffset(b, to)
+	return value.Val.Str(subHandle(str, fb, tb)), nil
+}
+
+func (it *Interp) fnSubstringBefore(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	chars, _ := valStrOf(argAt(args, 1))
+	sb := it.store.Bytes(str)
+	cb := it.store.Bytes(chars)
+	if isUndef(argAt(args, 1)) {
+		cb = []const byte("undefined") // what indexOf(undefined) looks for
+	}
+	pos := bytesIndex(sb, cb, 0)
+	if pos < 0 {
+		return v, nil
+	}
+	return value.Val.Str(subHandle(str, 0, pos)), nil
+}
+
+func (it *Interp) fnSubstringAfter(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	chars, _ := valStrOf(argAt(args, 1))
+	sb := it.store.Bytes(str)
+	cb := it.store.Bytes(chars)
+	pos := bytesIndex(sb, cb, 0)
+	if pos < 0 {
+		return v, nil
+	}
+	return value.Val.Str(subHandle(str, pos+len(cb), len(sb))), nil
+}
+
+func caseCased(r rune) bool {
+	return unicode.IsUpper(r) || unicode.IsLower(r) || unicode.IsTitle(r)
+}
+
+func caseIgnorable(r rune) bool {
+	return unicode.IsMark(r) || unicode.IsUpper(r) == false && unicode.IsLower(r) == false && (r == '\'' || r == 0x2019 || r == 0x00B7 || r == 0x0387)
+}
+
+func (it *const Interp) mapCaseBytes(b []const byte, upper bool, out *Vec[byte]) (value.Str, error) {
+	out.Truncate(0)
+	i := 0
+	runeCount := 0
+	prevCased := false
+	for i < len(b) {
+		if runeCount&0x3FF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Str{}, err
+			}
+		}
+		r, sz := decodeWTF8Rune(b, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		if upper {
+			if sp, ok := upperSpecial[r]; ok {
+				*out = append(*out, []const byte(sp)...)
+			} else {
+				encodeWTF8Rune(unicode.ToUpper(r), out)
+			}
+		} else {
+			if sp, ok := lowerSpecial[r]; ok {
+				*out = append(*out, []const byte(sp)...)
+			} else if r == 0x03A3 {
+				nextCased := false
+				j := i + sz
+				for j < len(b) {
+					nr, nsz := decodeWTF8Rune(b, j)
+					if nsz <= 0 {
+						nsz = 1
+					}
+					if caseIgnorable(nr) {
+						j += nsz
+						continue
+					}
+					nextCased = caseCased(nr)
+					break
+				}
+				if prevCased && !nextCased {
+					encodeWTF8Rune(0x03C2, out)
+				} else {
+					encodeWTF8Rune(0x03C3, out)
+				}
+			} else {
+				encodeWTF8Rune(unicode.ToLower(r), out)
+			}
+		}
+		if r != 0x03A3 || upper {
+			if !caseIgnorable(r) {
+				prevCased = caseCased(r)
+			}
+		} else {
+			if !caseIgnorable(r) {
+				prevCased = false
+			}
+		}
+		if len(*out)&0xFFF < 4 {
+			if err := it.checkBudget(int64(len(*out)) + 4); err != nil {
+				return value.Str{}, err
+			}
+		}
+		i += sz
+		runeCount++
+	}
+	h, err := it.store.PutBytes((*out)[:])
+	if err != nil {
+		return value.Str{}, it.wrapStoreError(err)
+	}
+	return h, nil
+}
+
+func (it *Interp) fnLowercase(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	b := it.store.Bytes(str)
+	outp := unsafe.Of(&it.bytesBuf2)
+	out := unsafe(outp.Raw())
+	h, err := it.mapCaseBytes(b, false, out)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnUppercase(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	b := it.store.Bytes(str)
+	outp := unsafe.Of(&it.bytesBuf2)
+	out := unsafe(outp.Raw())
+	h, err := it.mapCaseBytes(b, true, out)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnLength(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, ok := valStrOf(v)
+	if !ok {
+		return value.Val.Int(0), nil
+	}
+	b := it.store.Bytes(str)
+	return value.Val.Int(int64(codePointLengthBytes(b))), nil
+}
+
+func (it *Interp) fnTrim(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	op := unsafe.Of(&it.bytesBuf)
+	out := unsafe(op.Raw())
+	out.Truncate(0)
+	rb := it.store.Bytes(str)
+	inSpace := false
+	for i := 0; i < len(rb); i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.checkBudget(int64(len(*out)) + 64); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		c := rb[i]
+		isSp := c == ' ' || c == '\t' || c == '\n' || c == '\r'
+		if isSp {
+			if !inSpace {
+				*out = append(*out, ' ')
+				inSpace = true
+			}
+		} else {
+			*out = append(*out, c)
+			inSpace = false
+		}
+	}
+	start := 0
+	end := len(*out)
+	if start < end && (*out)[start] == ' ' {
+		start++
+	}
+	if end > start && (*out)[end-1] == ' ' {
+		end--
+	}
+	h, err := it.store.PutBytes((*out)[start:end])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnPad(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	width := mathTrunc(value.ToFloat(it.store, argAt(args, 1)))
+	padChar := " "
+	charArg := argAt(args, 2)
+	if !isUndef(charArg) {
+		cs, _ := valStrOf(charArg)
+		cb := it.store.Bytes(cs)
+		if len(cb) > 0 {
+			var tmp Vec[byte]
+			tmp = append(tmp, cb...)
+			padChar = string(tmp[:])
+		}
+	}
+	sb := it.store.Bytes(str)
+	var strCopy Vec[byte]
+	strCopy = append(strCopy, sb...)
+	strLen := codePointLengthBytes(strCopy[:])
+	absWidth := width
+	if absWidth < 0 {
+		absWidth = -absWidth
+	}
+	padLength := absWidth - float64(strLen)
+	if padLength <= 0 {
+		return value.Val.Str(str), nil
+	}
+	if padLength > 1e7 {
+		return value.Val.Undef, new(Error{Code: "D2016", Value: value.FromFloat(padLength), HasValue: true})
+	}
+	charLen := codePointLengthBytes([]const byte(padChar))
+	repeatCount := int(mathFloor(padLength / float64(charLen)))
+	var out Vec[byte]
+	var padBuf Vec[byte]
+	for i := 0; i < repeatCount; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		padBuf = append(padBuf, []const byte(padChar)...)
+	}
+	// partial char code points
+	remPoints := int(padLength) % charLen
+	if remPoints > 0 {
+		cb := []const byte(padChar)
+		end := codePointOffset(cb, remPoints)
+		padBuf = append(padBuf, cb[:end]...)
+	}
+	if width > 0 {
+		out = append(out, strCopy[:]...)
+		out = append(out, padBuf[:]...)
+	} else {
+		out = append(out, padBuf[:]...)
+		out = append(out, strCopy[:]...)
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnJoin(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	var sep value.Str
+	hasSep := false
+	sepArg := argAt(args, 1)
+	if !isUndef(sepArg) {
+		if ss, ok := valStrOf(sepArg); ok {
+			sep = ss
+			hasSep = true
+		}
+	}
+	op := unsafe.Of(&it.bytesBuf)
+	out := unsafe(op.Raw())
+	out.Truncate(0)
+	if it.isArr(v) {
+		cnt := it.store.ArrLen(v)
+		for i := 0; i < cnt; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			lim := it.store.Limit()
+			used := it.store.UsedBytes()
+			if i > 0 && hasSep {
+				if err := appendCheckedRaw(out, it.store.Bytes(sep), lim, used); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			ev := it.store.ArrGet(v, i)
+			if es, ok := valStrOf(ev); ok {
+				if err := appendCheckedRaw(out, it.store.Bytes(es), lim, used); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+		}
+	} else if ss, ok := valStrOf(v); ok {
+		lim := it.store.Limit()
+		used := it.store.UsedBytes()
+		if err := appendCheckedRaw(out, it.store.Bytes(ss), lim, used); err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	h, err := it.store.PutBytes((*out)[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+func (it *Interp) fnBase64Encode(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	var raw Vec[byte]
+	{
+		rb := it.store.Bytes(str)
+		raw = append(raw, rb...)
+	}
+	// Node Buffer.from(str,'binary'): each UTF-16 code unit's low byte.
+	var bytes Vec[byte]
+	i := 0
+	iter := 0
+	for i < len(raw) {
+		if iter&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.checkBudget(int64(len(bytes)) + 64); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		iter++
+		r, sz := decodeWTF8Rune(raw[:], i)
+		if sz <= 0 {
+			sz = 1
+		}
+		u := int(r)
+		if u >= 0x10000 {
+			u -= 0x10000
+			hi := 0xD800 + (u >> 10)
+			lo := 0xDC00 + (u & 0x3FF)
+			bytes = append(bytes, byte(hi&0xFF))
+			bytes = append(bytes, byte(lo&0xFF))
+		} else {
+			bytes = append(bytes, byte(u&0xFF))
+		}
+		i += sz
+	}
+	var out Vec[byte]
+	j := 0
+	for j < len(bytes) {
+		if (j/3)&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		var b0, b1, b2 byte
+		b0 = bytes[j]
+		have1 := j+1 < len(bytes)
+		have2 := j+2 < len(bytes)
+		if have1 {
+			b1 = bytes[j+1]
+		}
+		if have2 {
+			b2 = bytes[j+2]
+		}
+		out = append(out, b64Alphabet[b0>>2])
+		out = append(out, b64Alphabet[((b0&3)<<4)|(b1>>4)])
+		if have1 {
+			out = append(out, b64Alphabet[((b1&15)<<2)|(b2>>6)])
+		} else {
+			out = append(out, '=')
+		}
+		if have2 {
+			out = append(out, b64Alphabet[b2&63])
+		} else {
+			out = append(out, '=')
+		}
+		j += 3
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func b64val(c byte) int {
+	if c >= 'A' && c <= 'Z' {
+		return int(c - 'A')
+	}
+	if c >= 'a' && c <= 'z' {
+		return int(c-'a') + 26
+	}
+	if c >= '0' && c <= '9' {
+		return int(c-'0') + 52
+	}
+	if c == '+' || c == '-' { // the reference takes the URL-safe alphabet too
+		return 62
+	}
+	if c == '/' || c == '_' {
+		return 63
+	}
+	return -1
+}
+
+func (it *Interp) fnBase64Decode(args []const value.Val) (value.Val, error) {
+	v := argAt(args, 0)
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	var raw Vec[byte]
+	{
+		rb := it.store.Bytes(str)
+		raw = append(raw, rb...)
+	}
+	var out Vec[byte]
+	var acc uint32
+	bits := 0
+	for i := 0; i < len(raw); i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		c := raw[i]
+		if c == '=' {
+			break // the reference ignores what follows the padding
+		}
+		d := b64val(c)
+		if d < 0 {
+			continue
+		}
+		acc = (acc << 6) | uint32(d)
+		bits += 6
+		if bits >= 8 {
+			bits -= 8
+			b := byte((acc >> uint(bits)) & 0xFF)
+			out = append(out, b)
+		}
+	}
+	// Convert bytes as binary string (Latin-1 -> UTF-8/WTF-8).
+	var res Vec[byte]
+	for i := 0; i < len(out); i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.checkBudget(int64(len(res)) + 64); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		b := out[i]
+		if b < 0x80 {
+			res = append(res, b)
+		} else {
+			res = append(res, 0xC0|(b>>6), 0x80|(b&0x3F))
+		}
+	}
+	h, err := it.store.PutBytes(res[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func hexDigit(c byte) int {
+	if c >= '0' && c <= '9' {
+		return int(c - '0')
+	}
+	if c >= 'a' && c <= 'f' {
+		return int(c-'a') + 10
+	}
+	return int(c-'A') + 10
+}
+
+const urlHex = "0123456789ABCDEF"
+
+func uriUnescaped(c byte, component bool) bool {
+	if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '-', '_', '.', '!', '~', '*', '\'', '(', ')':
+		return true
+	case ';', ',', '/', '?', ':', '@', '&', '=', '+', '$', '#':
+		return !component
+	}
+	return false
+}
+
+func (it *Interp) uriEncode(v value.Val, component bool, fname string) (value.Val, error) {
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	raw := it.store.Bytes(str)
+	var copyRaw Vec[byte]
+	copyRaw = append(copyRaw, raw...)
+	var out Vec[byte]
+	i := 0
+	iter := 0
+	for i < len(copyRaw) {
+		if iter&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.checkBudget(int64(len(out)) + 64); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		iter++
+		r, sz := decodeWTF8Rune(copyRaw[:], i)
+		if sz <= 0 {
+			sz = 1
+		}
+		// Lone surrogate: JS URIError.
+		if r >= 0xD800 && r <= 0xDFFF {
+			return value.Val.Undef, new(Error{Code: "D3140", Value: v, HasValue: true, FunctionName: fname, HasFunctionName: true})
+		}
+		if sz == 1 && uriUnescaped(copyRaw[i], component) {
+			out = append(out, copyRaw[i])
+			i++
+			continue
+		}
+		for k := 0; k < sz; k++ {
+			c := copyRaw[i+k]
+			out = append(out, '%', urlHex[(c>>4)&0xF], urlHex[c&0xF])
+		}
+		i += sz
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) uriDecode(v value.Val, reserved bool, fname string) (value.Val, error) {
+	if isUndef(v) {
+		return value.Val.Undef, nil
+	}
+	str, _ := valStrOf(v)
+	raw := it.store.Bytes(str)
+	var copyRaw Vec[byte]
+	copyRaw = append(copyRaw, raw...)
+	var out Vec[byte]
+	i := 0
+	iter := 0
+	for i < len(copyRaw) {
+		if iter&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.checkBudget(int64(len(out)) + 64); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		iter++
+		if copyRaw[i] != '%' {
+			out = append(out, copyRaw[i])
+			i++
+			continue
+		}
+		if i+2 >= len(copyRaw) || !isHexByte(copyRaw[i+1]) || !isHexByte(copyRaw[i+2]) {
+			return value.Val.Undef, new(Error{Code: "D3140", Value: v, HasValue: true, FunctionName: fname, HasFunctionName: true})
+		}
+		b0 := byte(hexDigit(copyRaw[i+1])<<4 | hexDigit(copyRaw[i+2]))
+		// Determine full UTF-8 sequence length.
+		need := 0
+		if b0 < 0x80 {
+			need = 1
+		} else if b0 >= 0xC2 && b0 <= 0xDF {
+			need = 2
+		} else if b0 >= 0xE0 && b0 <= 0xEF {
+			need = 3
+		} else if b0 >= 0xF0 && b0 <= 0xF4 {
+			need = 4
+		} else {
+			return value.Val.Undef, new(Error{Code: "D3140", Value: v, HasValue: true, FunctionName: fname, HasFunctionName: true})
+		}
+		seq := make(Vec[byte], need)
+		seq[0] = b0
+		pos := i + 3
+		ok := true
+		for k := 1; k < need; k++ {
+			if pos+2 >= len(copyRaw) || copyRaw[pos] != '%' || !isHexByte(copyRaw[pos+1]) || !isHexByte(copyRaw[pos+2]) {
+				ok = false
+				break
+			}
+			seq[k] = byte(hexDigit(copyRaw[pos+1])<<4 | hexDigit(copyRaw[pos+2]))
+			pos += 3
+		}
+		if !ok {
+			return value.Val.Undef, new(Error{Code: "D3140", Value: v, HasValue: true, FunctionName: fname, HasFunctionName: true})
+		}
+		// Validate sequence decoding.
+		r, sz := decodeWTF8Rune(seq[:], 0)
+		if sz != need || (r >= 0xD800 && r <= 0xDFFF) {
+			return value.Val.Undef, new(Error{Code: "D3140", Value: v, HasValue: true, FunctionName: fname, HasFunctionName: true})
+		}
+		if reserved && need == 1 {
+			// decodeURI leaves encoded reserved characters as-is.
+			switch b0 {
+			case ';', ',', '/', '?', ':', '@', '&', '=', '+', '$', '#':
+				out = append(out, copyRaw[i:pos]...)
+				i = pos
+				continue
+			}
+		}
+		out = append(out, seq[:]...)
+		i = pos
+	}
+	h, err := it.store.PutBytes(out[:])
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return value.Val.Str(h), nil
+}
+
+func (it *Interp) fnEncodeURLComponent(args []const value.Val) (value.Val, error) {
+	return it.uriEncode(argAt(args, 0), true, "encodeUrlComponent")
+}
+
+func (it *Interp) fnEncodeURL(args []const value.Val) (value.Val, error) {
+	return it.uriEncode(argAt(args, 0), false, "encodeUrl")
+}
+
+func (it *Interp) fnDecodeURLComponent(args []const value.Val) (value.Val, error) {
+	return it.uriDecode(argAt(args, 0), false, "decodeUrlComponent")
+}
+
+func (it *Interp) fnDecodeURL(args []const value.Val) (value.Val, error) {
+	return it.uriDecode(argAt(args, 0), true, "decodeUrl")
+}

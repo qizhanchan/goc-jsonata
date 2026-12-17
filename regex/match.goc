@@ -1,0 +1,882 @@
+package regex
+
+import "unicode"
+
+type Trail struct {
+	slot int
+	old  int
+}
+
+type Frame struct {
+	altPc    int
+	pos      int
+	trailLen int
+	memoBit  int
+	triedAlt bool
+}
+
+type Call struct {
+	pc        int
+	pos       int
+	frameBase int
+	trailBase int
+	backward  bool
+	neg       bool
+	isLook    bool
+}
+
+// DefaultStepBudget is the step budget of a Scratch that has never had
+// SetBudget called. It is about one second of matching work.
+const DefaultStepBudget int64 = 100000000
+
+// Scratch holds the reusable work buffers of FindWith. A Scratch must not be
+// used from two threads at once. Its zero value is ready to use.
+type Scratch struct {
+	regs        Vec[int]
+	trail       Vec[Trail]
+	frames      Vec[Frame]
+	calls       Vec[Call]
+	memo        Vec[byte]
+	memoActive  bool
+	memoStride  int
+	memoSplits  int
+	memoTouched Vec[int]
+	budgetInit  bool
+	remaining   int64
+	steps       int64
+}
+
+// SetBudget sets the step budget available to all subsequent FindWith calls
+// on this Scratch (the remaining budget is shared by the calls, so one
+// Scratch can bound a whole loop or evaluation). Steps is reset to zero.
+func (s *Scratch) SetBudget(steps int64) {
+	if steps < 0 {
+		steps = 0
+	}
+	s.remaining = steps
+	s.budgetInit = true
+	s.steps = 0
+}
+
+// Steps returns the number of matching steps charged since the Scratch was
+// created or SetBudget was last called.
+func (s *const Scratch) Steps() int64 {
+	return s.steps
+}
+
+func chargeSteps(sc *Scratch, n int64) bool {
+	sc.steps += n
+	if n > sc.remaining {
+		sc.remaining = 0
+		return false
+	}
+	sc.remaining -= n
+	return true
+}
+
+func budgetError() error {
+	return new(Error{Code: CodeTooExpensive, Message: "regular expression is too expensive"})
+}
+
+func setMemoBit(sc *Scratch, bit int) {
+	if bit < 0 {
+		return
+	}
+	idx := bit >> 3
+	if idx < 0 || idx >= len(sc.memo) {
+		return
+	}
+	if sc.memo[idx] == 0 {
+		sc.memoTouched = append(sc.memoTouched, idx)
+	}
+	sc.memo[idx] |= byte(1) << uint(bit&7)
+}
+
+// canonCase maps a rune the way JavaScript canonicalizes for case-insensitive
+// matching. With the u flag it is Unicode simple case folding; without u, a
+// non-ASCII character whose upper case would be a different non-ASCII single
+// UTF-16 unit is mapped to upper case, otherwise kept as is (so Kelvin sign
+// does not match k without u).
+func canonCase(r rune, unicodeMode bool) rune {
+	if unicodeMode {
+		c := r
+		f := r
+		for k := 0; k < 32; k++ {
+			f = unicode.SimpleFold(f)
+			if f == r {
+				break
+			}
+			if f < c {
+				c = f
+			}
+		}
+		return c
+	}
+	if r >= 0 && r < 128 {
+		if r >= 'a' && r <= 'z' {
+			return r - ('a' - 'A')
+		}
+		return r
+	}
+	u := unicode.ToUpper(r)
+	if u == r {
+		return r
+	}
+	if u >= 0 && u < 128 {
+		// Non-ASCII to ASCII would change canonicalization; keep original.
+		return r
+	}
+	return u
+}
+
+func foldEq(a, b rune, unicodeMode bool) bool {
+	if a == b {
+		return true
+	}
+	return canonCase(a, unicodeMode) == canonCase(b, unicodeMode)
+}
+
+func runeInRangeFold(r, lo, hi rune, icase bool, unicodeMode bool) bool {
+	if r >= lo && r <= hi {
+		return true
+	}
+	if !icase {
+		return false
+	}
+	cr := canonCase(r, unicodeMode)
+	cl := canonCase(lo, unicodeMode)
+	ch := canonCase(hi, unicodeMode)
+	if cl <= ch {
+		return cr >= cl && cr <= ch
+	}
+	return cr >= ch && cr <= cl
+}
+
+func jsIsSpace(r rune) bool {
+	if r == 0x09 || r == 0x0A || r == 0x0B || r == 0x0C || r == 0x0D || r == 0x20 {
+		return true
+	}
+	if r == 0xA0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200A) || r == 0x2028 || r == 0x2029 || r == 0x202F || r == 0x205F || r == 0x3000 || r == 0xFEFF {
+		return true
+	}
+	return false
+}
+
+func isAsciiWord(r rune) bool {
+	return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_'
+}
+
+func isWordRune(r rune, icase bool, unicodeMode bool) bool {
+	if isAsciiWord(r) {
+		return true
+	}
+	if icase {
+		return isAsciiWord(canonCase(r, unicodeMode))
+	}
+	return false
+}
+
+func isLineTerm(r rune) bool {
+	return r == 0x0A || r == 0x0D || r == 0x2028 || r == 0x2029
+}
+
+func classMatches(items []const ClassItem, neg bool, r rune, icase bool, unicodeMode bool) bool {
+	matched := false
+	for i := 0; i < len(items); i++ {
+		it := items[i]
+		switch it.kind {
+		case ciRange:
+			if runeInRangeFold(r, it.lo, it.hi, icase, unicodeMode) {
+				matched = true
+			}
+		case ciDigit:
+			if r >= '0' && r <= '9' {
+				matched = true
+			}
+		case ciNotDigit:
+			if !(r >= '0' && r <= '9') {
+				matched = true
+			}
+		case ciSpace:
+			if jsIsSpace(r) {
+				matched = true
+			}
+		case ciNotSpace:
+			if !jsIsSpace(r) {
+				matched = true
+			}
+		case ciWord:
+			if isWordRune(r, icase, unicodeMode) {
+				matched = true
+			}
+		case ciNotWord:
+			if !isWordRune(r, icase, unicodeMode) {
+				matched = true
+			}
+		}
+		if matched {
+			break
+		}
+	}
+	if neg {
+		return !matched
+	}
+	return matched
+}
+
+func dotMatches(r *const Regex, ch rune) bool {
+	if r.flags.dotall {
+		return true
+	}
+	return ch != 0x0A && ch != 0x0D && ch != 0x2028 && ch != 0x2029
+}
+
+func assertHolds(r *const Regex, kind uint8, text []const byte, pos int) bool {
+	switch kind {
+	case assertStart:
+		if pos == 0 {
+			return true
+		}
+		if !r.flags.multiline {
+			return false
+		}
+		ch, _ := wf8DecodeBack(text, pos)
+		return isLineTerm(ch)
+	case assertEnd:
+		if pos >= len(text) {
+			return true
+		}
+		if !r.flags.multiline {
+			return false
+		}
+		ch, _ := wf8Decode(text, pos)
+		return isLineTerm(ch)
+	case assertWordB, assertNotWordB:
+		before := false
+		if pos > 0 {
+			ch, _ := wf8DecodeBack(text, pos)
+			before = isWordRune(ch, r.flags.icase, r.flags.unicode)
+		}
+		after := false
+		if pos < len(text) {
+			ch, _ := wf8Decode(text, pos)
+			after = isWordRune(ch, r.flags.icase, r.flags.unicode)
+		}
+		if kind == assertWordB {
+			return before != after
+		}
+		return before == after
+	default:
+		return false
+	}
+}
+
+func bytesEqualAt(text []const byte, pos int, cap []const byte) bool {
+	if pos < 0 || pos+len(cap) > len(text) {
+		return false
+	}
+	for i := 0; i < len(cap); i++ {
+		if text[pos+i] != cap[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func restoreTrail(sc *Scratch, n int) {
+	if n > len(sc.trail) {
+		n = len(sc.trail)
+	}
+	i := len(sc.trail)
+	for i > n {
+		i--
+		t := sc.trail[i]
+		if t.slot >= 0 && t.slot < len(sc.regs) {
+			sc.regs[t.slot] = t.old
+		}
+	}
+	sc.trail.Truncate(n)
+}
+
+func setReg(sc *Scratch, slot int, val int) {
+	if slot < 0 || slot >= len(sc.regs) {
+		return
+	}
+	sc.trail = append(sc.trail, Trail{slot: slot, old: sc.regs[slot]})
+	sc.regs[slot] = val
+}
+
+// backrefMatch tries to match the captured group at pos in the given
+// direction and returns the new position.
+func compareBytesCharged(text []const byte, pos int, cap []const byte, sc *Scratch) (bool, error) {
+	if pos < 0 || pos+len(cap) > len(text) {
+		return false, nil
+	}
+	compared := 0
+	ok := true
+	for i := 0; i < len(cap); i++ {
+		compared++
+		if text[pos+i] != cap[i] {
+			ok = false
+			break
+		}
+	}
+	if !chargeSteps(sc, int64(compared)) {
+		return false, budgetError()
+	}
+	return ok, nil
+}
+
+func backrefMatch(r *const Regex, text []const byte, pos int, g int, backward bool, newPos *int, sc *Scratch) (bool, error) {
+	if g < 1 || g > r.ngroups {
+		*newPos = pos
+		return true, nil
+	}
+	s := sc.regs[2*(g-1)]
+	e := sc.regs[2*(g-1)+1]
+	if s < 0 || e < 0 || e < s || e > len(text) {
+		// An unmatched group reference matches the empty string.
+		*newPos = pos
+		return true, nil
+	}
+	cap := text[s:e]
+	if len(cap) == 0 {
+		*newPos = pos
+		return true, nil
+	}
+	if !r.flags.icase {
+		if backward {
+			start := pos - len(cap)
+			if start < 0 {
+				return false, nil
+			}
+			ok, err := compareBytesCharged(text, start, cap, sc)
+			if err != nil || !ok {
+				return false, err
+			}
+			*newPos = start
+			return true, nil
+		}
+		ok, err := compareBytesCharged(text, pos, cap, sc)
+		if err != nil || !ok {
+			return false, err
+		}
+		*newPos = pos + len(cap)
+		return true, nil
+	}
+	// Case-insensitive: compare rune by rune with simple case folding.
+	capCount := 0
+	for i := 0; i < len(cap); {
+		_, sz := wf8Decode(cap, i)
+		if sz <= 0 {
+			sz = 1
+		}
+		i += sz
+		capCount++
+	}
+	// Charge for scanning the captured text and comparing runes.
+	if !chargeSteps(sc, int64(len(cap))) {
+		return false, budgetError()
+	}
+	if backward {
+		start := pos
+		for k := 0; k < capCount; k++ {
+			if start <= 0 {
+				return false, nil
+			}
+			_, sz := wf8DecodeBack(text, start)
+			if sz <= 0 {
+				sz = 1
+			}
+			start -= sz
+		}
+		ci := 0
+		ti := start
+		for k := 0; k < capCount; k++ {
+			cr, csz := wf8Decode(cap, ci)
+			tr, tsz := wf8Decode(text, ti)
+			if csz <= 0 {
+				csz = 1
+			}
+			if tsz <= 0 {
+				tsz = 1
+			}
+			if !chargeSteps(sc, 1) {
+				return false, budgetError()
+			}
+			if !foldEq(cr, tr, r.flags.unicode) {
+				return false, nil
+			}
+			ci += csz
+			ti += tsz
+		}
+		if ti != pos {
+			return false, nil
+		}
+		*newPos = start
+		return true, nil
+	}
+	ti := pos
+	ci := 0
+	for k := 0; k < capCount; k++ {
+		if ti >= len(text) {
+			return false, nil
+		}
+		cr, csz := wf8Decode(cap, ci)
+		tr, tsz := wf8Decode(text, ti)
+		if csz <= 0 {
+			csz = 1
+		}
+		if tsz <= 0 {
+			tsz = 1
+		}
+		if !chargeSteps(sc, 1) {
+			return false, budgetError()
+		}
+		if !foldEq(cr, tr, r.flags.unicode) {
+			return false, nil
+		}
+		ci += csz
+		ti += tsz
+	}
+	*newPos = ti
+	return true, nil
+}
+
+func fillMatch(r *const Regex, sc *Scratch, m *Match) {
+	m.Groups.Truncate(0)
+	for g := 1; g <= r.ngroups; g++ {
+		s := sc.regs[2*(g-1)]
+		e := sc.regs[2*(g-1)+1]
+		if s < 0 || e < 0 || e < s {
+			m.Groups = append(m.Groups, Span{Start: -1, End: -1})
+		} else {
+			m.Groups = append(m.Groups, Span{Start: s, End: e})
+		}
+	}
+}
+
+func (r *const Regex) prepare(textLen int, sc *Scratch) {
+	if !sc.budgetInit {
+		sc.remaining = DefaultStepBudget
+		sc.budgetInit = true
+	}
+	if len(sc.regs) != r.numRegs {
+		sc.regs.Clear()
+		for i := 0; i < r.numRegs; i++ {
+			sc.regs = append(sc.regs, 0)
+		}
+	}
+	sc.trail.Clear()
+	sc.frames.Clear()
+	sc.calls.Clear()
+	// Clear only the memo bytes touched by the previous call.
+	for i := 0; i < len(sc.memoTouched); i++ {
+		idx := sc.memoTouched[i]
+		if idx >= 0 && idx < len(sc.memo) {
+			sc.memo[idx] = 0
+		}
+	}
+	sc.memoTouched.Clear()
+	sc.memoActive = false
+	if r.useMemo && r.numSplits > 0 && textLen >= 0 {
+		stride := textLen + 1
+		bits := int64(r.numSplits) * int64(stride)
+		if bits > 0 && bits <= (1<<29) && bits/int64(stride) == int64(r.numSplits) {
+			need := int((bits + 7) / 8)
+			if need != len(sc.memo) {
+				if need > len(sc.memo) {
+					for len(sc.memo) < need {
+						sc.memo = append(sc.memo, 0)
+					}
+				} else {
+					sc.memo.Truncate(need)
+				}
+			}
+			sc.memoStride = stride
+			sc.memoSplits = r.numSplits
+			sc.memoActive = true
+		}
+	}
+}
+
+func (r *const Regex) runAttempt(text []const byte, start int, m *Match, sc *Scratch) (bool, error) {
+	if !chargeSteps(sc, int64(len(sc.regs))) {
+		return false, budgetError()
+	}
+	caps := 2 * r.ngroups
+	for i := 0; i < len(sc.regs); i++ {
+		if i < caps {
+			sc.regs[i] = -1
+		} else {
+			sc.regs[i] = 0
+		}
+	}
+	sc.trail.Clear()
+	sc.frames.Clear()
+	sc.calls.Clear()
+	sc.calls = append(sc.calls, Call{pc: 0, pos: start, frameBase: 0, trailBase: 0, backward: false, neg: false, isLook: false})
+	pc := 0
+	pos := start
+	backward := false
+	textLen := len(text)
+	memoActive := sc.memoActive
+	stride := textLen + 1
+	for {
+		failed := false
+		for !failed {
+			sc.steps++
+			if sc.remaining <= 0 {
+				return false, budgetError()
+			}
+			sc.remaining--
+			inst := r.code[pc]
+			switch inst.op {
+			case opAccept:
+				if len(sc.calls) > 1 {
+					last := len(sc.calls) - 1
+					child := sc.calls[last]
+					sc.calls.Truncate(last)
+					if len(sc.frames) > child.frameBase {
+						sc.frames.Truncate(child.frameBase)
+					}
+					pidx := len(sc.calls) - 1
+					if child.neg {
+						restoreTrail(sc, child.trailBase)
+						pc = sc.calls[pidx].pc
+						pos = sc.calls[pidx].pos
+						backward = sc.calls[pidx].backward
+						failed = true
+					} else {
+						pc = sc.calls[pidx].pc
+						pos = sc.calls[pidx].pos
+						backward = sc.calls[pidx].backward
+					}
+				} else {
+					if !chargeSteps(sc, int64(r.ngroups)) {
+						return false, budgetError()
+					}
+					m.Start = start
+					m.End = pos
+					fillMatch(r, sc, m)
+					return true, nil
+				}
+			case opChar:
+				var ch rune
+				var sz int
+				if backward {
+					if pos <= 0 {
+						failed = true
+						break
+					}
+					ch, sz = wf8DecodeBack(text, pos)
+				} else {
+					if pos >= textLen {
+						failed = true
+						break
+					}
+					ch, sz = wf8Decode(text, pos)
+				}
+				ok := ch == inst.r
+				if !ok && (inst.flags&1) != 0 {
+					ok = foldEq(ch, inst.r, r.flags.unicode)
+				}
+				if !ok {
+					failed = true
+					break
+				}
+				if sz <= 0 {
+					sz = 1
+				}
+				if backward {
+					pos -= sz
+				} else {
+					pos += sz
+				}
+				pc++
+			case opAny:
+				var ch rune
+				var sz int
+				if backward {
+					if pos <= 0 {
+						failed = true
+						break
+					}
+					ch, sz = wf8DecodeBack(text, pos)
+				} else {
+					if pos >= textLen {
+						failed = true
+						break
+					}
+					ch, sz = wf8Decode(text, pos)
+				}
+				if !dotMatches(r, ch) {
+					failed = true
+					break
+				}
+				if sz <= 0 {
+					sz = 1
+				}
+				if backward {
+					pos -= sz
+				} else {
+					pos += sz
+				}
+				pc++
+			case opClass:
+				var ch rune
+				var sz int
+				if backward {
+					if pos <= 0 {
+						failed = true
+						break
+					}
+					ch, sz = wf8DecodeBack(text, pos)
+				} else {
+					if pos >= textLen {
+						failed = true
+						break
+					}
+					ch, sz = wf8Decode(text, pos)
+				}
+				items := r.classes[inst.cls].items[:]
+				if len(items) > 0 && !chargeSteps(sc, int64(len(items))) {
+					return false, budgetError()
+				}
+				if !classMatches(items, r.classes[inst.cls].neg, ch, r.flags.icase, r.flags.unicode) {
+					failed = true
+					break
+				}
+				if sz <= 0 {
+					sz = 1
+				}
+				if backward {
+					pos -= sz
+				} else {
+					pos += sz
+				}
+				pc++
+			case opSplit:
+				memoBit := -1
+				if memoActive && r.splitIndex[pc] >= 0 {
+					memoBit = r.splitIndex[pc]*stride + pos
+					byteIdx := memoBit >> 3
+					if byteIdx >= 0 && byteIdx < len(sc.memo) && (sc.memo[byteIdx]&(1<<uint(memoBit&7))) != 0 {
+						failed = true
+						break
+					}
+				}
+				sc.frames = append(sc.frames, Frame{altPc: inst.y, pos: pos, trailLen: len(sc.trail), memoBit: memoBit, triedAlt: false})
+				pc = inst.x
+			case opJmp:
+				pc = inst.x
+			case opSaveStart:
+				setReg(sc, 2*(inst.g-1), pos)
+				pc++
+			case opSaveEnd:
+				setReg(sc, 2*(inst.g-1)+1, pos)
+				pc++
+			case opClear:
+				setReg(sc, 2*(inst.g-1), -1)
+				setReg(sc, 2*(inst.g-1)+1, -1)
+				pc++
+			case opAssert:
+				if assertHolds(r, inst.flags, text, pos) {
+					pc++
+				} else {
+					failed = true
+				}
+			case opBackref:
+				var np int
+				matched, berr := backrefMatch(r, text, pos, inst.g, backward, &np, sc)
+				if berr != nil {
+					return false, berr
+				}
+				if matched {
+					pos = np
+					pc++
+				} else {
+					failed = true
+				}
+			case opLoopSave:
+				setReg(sc, inst.x, pos)
+				pc++
+			case opLoopCheck:
+				if inst.x >= 0 && inst.x < len(sc.regs) && sc.regs[inst.x] == pos {
+					failed = true
+				} else {
+					pc = inst.y
+				}
+			case opLook:
+				pidx := len(sc.calls) - 1
+				sc.calls[pidx].pc = inst.y
+				sc.calls[pidx].pos = pos
+				childBackward := (inst.flags & 2) != 0
+				childNeg := (inst.flags & 1) != 0
+				sc.calls = append(sc.calls, Call{pc: inst.x, pos: pos, frameBase: len(sc.frames), trailBase: len(sc.trail), backward: childBackward, neg: childNeg, isLook: true})
+				backward = childBackward
+				pc = inst.x
+			default:
+				failed = true
+			}
+		}
+		if failed {
+			resumed := false
+			for !resumed {
+				topIdx := len(sc.calls) - 1
+				if topIdx < 0 {
+					return false, nil
+				}
+				cbase := sc.calls[topIdx].frameBase
+				if len(sc.frames) > cbase {
+					fi := len(sc.frames) - 1
+					f := sc.frames[fi]
+					if !f.triedAlt {
+						restoreTrail(sc, f.trailLen)
+						sc.frames[fi].triedAlt = true
+						pc = f.altPc
+						pos = f.pos
+						resumed = true
+					} else {
+						restoreTrail(sc, f.trailLen)
+						if f.memoBit >= 0 && len(sc.memo) > 0 {
+							setMemoBit(sc, f.memoBit)
+						}
+						sc.frames.Truncate(fi)
+					}
+				} else {
+					if len(sc.calls) == 1 {
+						return false, nil
+					}
+					last := len(sc.calls) - 1
+					child := sc.calls[last]
+					sc.calls.Truncate(last)
+					if len(sc.frames) > child.frameBase {
+						sc.frames.Truncate(child.frameBase)
+					}
+					restoreTrail(sc, child.trailBase)
+					pidx := len(sc.calls) - 1
+					pc = sc.calls[pidx].pc
+					pos = sc.calls[pidx].pos
+					backward = sc.calls[pidx].backward
+					if child.neg {
+						// Inner failed: negative assertion succeeds.
+						resumed = true
+					}
+					// Positive: assertion failed, keep unwinding the parent.
+				}
+			}
+		}
+	}
+}
+
+func findPrefixIdx(text []const byte, from int, pat []const byte, fail []const int) int {
+	if len(pat) == 0 {
+		return from
+	}
+	if from < 0 {
+		from = 0
+	}
+	if from > len(text) {
+		return -1
+	}
+	m := len(pat)
+	k := 0
+	for i := from; i < len(text); i++ {
+		c := text[i]
+		for k > 0 && c != pat[k] {
+			k = fail[k-1]
+		}
+		if c == pat[k] {
+			k++
+			if k == m {
+				return i - m + 1
+			}
+		}
+	}
+	return -1
+}
+
+// Find finds the leftmost match starting at or after byte offset from. It
+// returns false if there is no match and does not modify m in that case.
+// With the y (sticky) flag, the match must start exactly at from.
+func (r *const Regex) Find(text []const byte, from int, m *Match) (bool, error) {
+	var sc Scratch
+	return r.FindWith(text, from, m, &sc)
+}
+
+// FindWith is Find using the caller-provided scratch buffers. Once the
+// scratch buffers have grown enough, repeated calls do not allocate.
+func (r *const Regex) FindWith(text []const byte, from int, m *Match, sc *Scratch) (bool, error) {
+	if from < 0 {
+		from = 0
+	}
+	textLen := len(text)
+	if from > textLen {
+		return false, nil
+	}
+	r.prepare(textLen, sc)
+	if r.flags.sticky {
+		return r.runAttempt(text, from, m, sc)
+	}
+	if r.hasPrefix {
+		pos := from
+		for {
+			idx := findPrefixIdx(text, pos, r.prefix[:], r.prefixFail[:])
+			if idx < 0 {
+				return false, nil
+			}
+			ok, err := r.runAttempt(text, idx, m, sc)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
+			pos = idx + 1
+			if pos > textLen {
+				return false, nil
+			}
+		}
+	}
+	if r.useStartFilter {
+		pos := from
+		for pos < textLen {
+			if r.startBytes[int(text[pos])] == 0 {
+				pos++
+				continue
+			}
+			ok, err := r.runAttempt(text, pos, m, sc)
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				return true, nil
+			}
+			_, sz := wf8Decode(text, pos)
+			if sz <= 0 {
+				sz = 1
+			}
+			pos += sz
+		}
+		return false, nil
+	}
+	pos := from
+	for {
+		ok, err := r.runAttempt(text, pos, m, sc)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+		if pos >= textLen {
+			return false, nil
+		}
+		_, sz := wf8Decode(text, pos)
+		if sz <= 0 {
+			sz = 1
+		}
+		pos += sz
+	}
+}

@@ -1,0 +1,1404 @@
+package value
+
+import (
+	"mem"
+	"time"
+	"unicode/utf8"
+)
+
+// baseBit marks handles that point into the read-only Snapshot installed
+// with UseSnapshot.
+const baseBit uint32 = 1 << 31
+
+// Memory accounting constants (bytes).
+const (
+	valSize       = 16
+	arrRecSize    = 16
+	entrySize     = 32
+	objRecSize    = 20
+	indexSlotSize = 4
+
+	maxValueDepth  = 1000
+	objLinearMax   = 16
+
+	// Reset keeps buffers up to this size.
+	keepBytes = 2 << 20
+
+	// Spare object indexes kept for later builders.
+	idxPoolMax = 8
+	idxPoolCap = 1 << 16
+)
+
+// decodeScratch holds per-depth object index scratch used by Decode. It is
+// allocated lazily so stores that only hold strings (compiled Programs) and
+// stores used only for evaluation stay small.
+unsafe @assume(Sendable)
+type decodeScratch struct {
+	idx [1001]Vec[int32]
+}
+
+// Store owns all strings, arrays and objects of a JSONata evaluation.
+// It is Sendable (moved to one thread) but not Shareable.
+unsafe @assume(Sendable)
+type Store struct {
+	base    unsafe.Ptr[Snapshot]
+	bytes   Vec[byte]
+	vals    Vec[Val]
+	arrs    Vec[ArrRec]
+	entries Vec[Entry]
+	objs    Vec[ObjRec]
+	index   Vec[int32]
+	limit   int64
+	used    int64
+	err     error
+	poison  bool
+	build      Vec[Entry]
+	idxPool    Vec[Vec[int32]]
+	decEntries Vec[Entry]
+	decVals    Vec[Val]
+	dec        ?Box[decodeScratch]
+	checkCount int64
+	checkNow   int64
+}
+
+// NewStore creates a store with the given byte limit. A limit <= 0 selects
+// DefaultLimit; limits above MaxLimit are clamped to MaxLimit (offsets are
+// uint32).
+func NewStore(limit int) Store {
+	lim := int64(limit)
+	if limit <= 0 {
+		lim = DefaultLimit
+	}
+	if lim > int64(MaxLimit) {
+		lim = int64(MaxLimit)
+	}
+	return Store{limit: lim}
+}
+
+// TrimBuffer empties a reusable buffer, and frees it when it grew beyond what
+// Reset keeps.
+func TrimBuffer[T any](v *Vec[T]) {
+	if cap(*v)*int(unsafe.Sizeof((*v)[0])) > keepBytes {
+		*v = Vec[T]{}
+	} else {
+		v.Truncate(0)
+	}
+}
+
+// Reset clears the store for reuse and keeps buffer capacities. When the
+// evaluation grew one of them beyond keepBytes, buffers are released instead
+// so a single large evaluation does not pin memory in a reusable Session.
+func (s *Store) Reset() {
+	var noBase unsafe.Ptr[Snapshot]
+	s.base = noBase
+	big := cap(s.bytes) > keepBytes || cap(s.vals) > keepBytes/valSize ||
+		cap(s.arrs) > keepBytes/arrRecSize || cap(s.entries) > keepBytes/entrySize ||
+		cap(s.objs) > keepBytes/objRecSize || cap(s.index) > keepBytes/indexSlotSize
+	if s.poison && !big {
+		for i := 0; i < len(s.bytes); i++ {
+			s.bytes[i] = 0xAA
+		}
+		for i := 0; i < len(s.vals); i++ {
+			s.vals[i] = Val.Func(uint32(0xFFFFFFFF))
+		}
+		for i := 0; i < len(s.arrs); i++ {
+			s.arrs[i] = ArrRec{Off: 0xFFFFFFFF, Len: 0xFFFFFFFF, Flags: 0xFFFFFFFF, Depth: 0xFFFFFFFF}
+		}
+		for i := 0; i < len(s.entries); i++ {
+			s.entries[i] = Entry{Key: Str{Off: 0xFFFFFFFF, Len: 0xFFFFFFFF}, Hash: 0xFFFFFFFF, Val: Val.Func(uint32(0xFFFFFFFF))}
+		}
+		for i := 0; i < len(s.objs); i++ {
+			s.objs[i] = ObjRec{Off: 0xFFFFFFFF, Len: 0xFFFFFFFF, Depth: 0xFFFFFFFF, IdxOff: 0xFFFFFFFF, IdxLen: 0xFFFFFFFF}
+		}
+		for i := 0; i < len(s.index); i++ {
+			s.index[i] = -1
+		}
+	}
+	if big {
+		var eb Vec[byte]
+		var ev Vec[Val]
+		var ea Vec[ArrRec]
+		var ee Vec[Entry]
+		var eo Vec[ObjRec]
+		var ei Vec[int32]
+		s.bytes = move eb
+		s.vals = move ev
+		s.arrs = move ea
+		s.entries = move ee
+		s.objs = move eo
+		s.index = move ei
+	} else {
+		s.bytes.Truncate(0)
+		s.vals.Truncate(0)
+		s.arrs.Truncate(0)
+		s.entries.Truncate(0)
+		s.objs.Truncate(0)
+		s.index.Truncate(0)
+	}
+	if cap(s.build) > keepBytes/entrySize {
+		s.build = Vec[Entry]{}
+	} else {
+		s.build.Truncate(0)
+	}
+	TrimBuffer(&s.decEntries)
+	TrimBuffer(&s.decVals)
+	s.used = 0
+	s.err = nil
+}
+
+func ensureDecodeScratch(s *Store) unsafe.Ptr[decodeScratch] {
+	if s.dec == nil {
+		s.dec = new(decodeScratch{})
+	}
+	if s.dec != nil {
+		var dp *decodeScratch = &s.dec
+		return unsafe.Of(dp)
+	}
+	panic("missing decode scratch")
+}
+
+// ResetCheck resets the throttled wall-clock check cache for a new evaluation.
+func (s *Store) ResetCheck() {
+	s.checkCount = 0
+	s.checkNow = 0
+}
+
+// NextCheckNow returns a cached millisecond timestamp, refreshing the clock
+// every 16 checks so time limits still hold within 50 ms without calling the
+// kernel on every node.
+func (s *Store) NextCheckNow() int64 {
+	s.checkCount++
+	if s.checkNow == 0 || s.checkCount&15 == 1 {
+		s.checkNow = time.Now().UnixMilli()
+	}
+	return s.checkNow
+}
+
+// Err returns the first allocation error recorded by ParseNumber, which has
+// no error result of its own. It is nil otherwise.
+func (s *const Store) Err() error {
+	return s.err
+}
+
+func limitError(limit int64) error {
+	return new(Error{Code: CodeLimit, Message: "memory limit exceeded", Offset: -1, Limit: int(limit)})
+}
+
+func depthError() error {
+	return new(Error{Code: CodeDepth, Message: "value nesting too deep", Offset: -1})
+}
+
+func (s *Store) reserve(cost int64) error {
+	if cost < 0 {
+		cost = 0
+	}
+	if s.used > s.limit || cost > s.limit-s.used {
+		return limitError(s.limit)
+	}
+	s.used += cost
+	return nil
+}
+
+// SetLimit changes the byte limit of the store. A limit <= 0 selects
+// DefaultLimit; limits above MaxLimit are clamped to MaxLimit. If the store
+// already holds more than the new limit, a limit error is returned.
+func (s *Store) SetLimit(limit int) error {
+	lim := int64(limit)
+	if limit <= 0 {
+		lim = DefaultLimit
+	}
+	if lim > int64(MaxLimit) {
+		lim = int64(MaxLimit)
+	}
+	if s.used > lim {
+		return limitError(lim)
+	}
+	s.limit = lim
+	return nil
+}
+
+// UsedBytes returns the bytes currently charged to the store.
+func (s *const Store) UsedBytes() int64 {
+	return s.used
+}
+
+// Limit returns the byte limit of the store.
+func (s *const Store) Limit() int64 {
+	return s.limit
+}
+
+// PutBytes stores a copy of data and returns its handle.
+func (s *Store) PutBytes(data []const byte) (Str, error) {
+	if err := s.reserve(int64(len(data))); err != nil {
+		return Str{}, err
+	}
+	return s.appendBytesRaw(data), nil
+}
+
+func (s *Store) appendBytesRaw(data []const byte) Str {
+	off := len(s.bytes)
+	s.bytes = append(s.bytes, data...)
+	return Str{Off: uint32(off), Len: uint32(len(data))}
+}
+
+// appendBytesChecked charges and appends data; used by the JSON string
+// scanner, which writes string bytes directly into the store.
+func (s *Store) appendBytesChecked(data []const byte) error {
+	if err := s.reserve(int64(len(data))); err != nil {
+		return err
+	}
+	s.bytes = append(s.bytes, data...)
+	return nil
+}
+
+// Bytes returns the bytes of a stored string.
+func (s *const Store) Bytes(r Str) []const byte from s {
+	if r.Off&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		off := int(r.Off &^ baseBit)
+		end := off + int(r.Len)
+		if off < 0 || off > len(b.src.bytes) || end < off || end > len(b.src.bytes) {
+			return b.src.bytes[0:0]
+		}
+		return b.src.bytes[off:end]
+	}
+	off := int(r.Off)
+	end := off + int(r.Len)
+	if off < 0 || off > len(s.bytes) || end < off || end > len(s.bytes) {
+		return s.bytes[0:0]
+	}
+	return s.bytes[off:end]
+}
+
+// AllBytes returns the bytes of every string stored so far.
+func (s *const Store) AllBytes() []const byte from s {
+	return s.bytes[:]
+}
+
+// Depth returns the precomputed value nesting depth: 0 for scalars, and for
+// arrays/objects 1 + the maximum child depth.
+func (s *const Store) Depth(v Val) uint32 {
+	switch x := v.(type) {
+	case Arr:
+		if x&baseBit != 0 {
+			b := unsafe(s.base.Raw())
+			i := int(x &^ baseBit)
+			if i < len(b.src.arrs) {
+				return b.src.arrs[i].Depth
+			}
+			return 0
+		}
+		if int(x) < len(s.arrs) {
+			return s.arrs[int(x)].Depth
+		}
+		return 0
+	case Obj:
+		if x&baseBit != 0 {
+			b := unsafe(s.base.Raw())
+			i := int(x &^ baseBit)
+			if i < len(b.src.objs) {
+				return b.src.objs[i].Depth
+			}
+			return 0
+		}
+		if int(x) < len(s.objs) {
+			return s.objs[int(x)].Depth
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+// StrEqual reports whether two stored strings have equal bytes.
+func (s *const Store) StrEqual(a, b Str) bool {
+	if a.Len != b.Len {
+		return false
+	}
+	if a.Off == b.Off {
+		return true
+	}
+	return bytesEqual(s.Bytes(a), s.Bytes(b))
+}
+
+func hasFourByte(b []const byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] >= 0xF0 {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeWTF8(b []const byte, i int) (rune, int) {
+	if i >= len(b) {
+		return utf8.RuneError, 0
+	}
+	if b[i] < utf8.RuneSelf {
+		return rune(b[i]), 1
+	}
+	if b[i] == 0xED && i+2 < len(b) && 0xA0 <= b[i+1] && b[i+1] <= 0xBF && b[i+2]&0xC0 == 0x80 {
+		r := (int(b[i])&0x0F)<<12 | (int(b[i+1])&0x3F)<<6 | int(b[i+2]&0x3F)
+		return rune(r), 3
+	}
+	r, size := utf8.DecodeRune(b[i:])
+	if r == utf8.RuneError && size == 1 {
+		return utf8.RuneError, 1
+	}
+	return r, size
+}
+
+func appendUTF16(out *Vec[uint16], b []const byte) {
+	i := 0
+	for i < len(b) {
+		r, size := decodeWTF8(b, i)
+		if size == 0 {
+			size = 1
+		}
+		i += size
+		if r >= 0x10000 {
+			u := int(r) - 0x10000
+			*out = append(*out, uint16(0xD800+(u>>10)), uint16(0xDC00+(u&0x3FF)))
+		} else if r < 0 {
+			*out = append(*out, uint16(0xFFFD))
+		} else {
+			*out = append(*out, uint16(r))
+		}
+	}
+}
+
+func cmpBytes(a, b []const byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	if len(a) < len(b) {
+		return -1
+	}
+	if len(a) > len(b) {
+		return 1
+	}
+	return 0
+}
+
+// StrCompare compares two stored strings by UTF-16 code unit order, as
+// JavaScript's < does. Text without supplementary characters takes the byte
+// order fast path.
+func (s *const Store) StrCompare(a, b Str) int {
+	ab := s.Bytes(a)
+	bb := s.Bytes(b)
+	if !hasFourByte(ab) && !hasFourByte(bb) {
+		return cmpBytes(ab, bb)
+	}
+	var au Vec[uint16]
+	var bu Vec[uint16]
+	appendUTF16(&au, ab)
+	appendUTF16(&bu, bb)
+	n := len(au)
+	if len(bu) < n {
+		n = len(bu)
+	}
+	for i := 0; i < n; i++ {
+		if au[i] < bu[i] {
+			return -1
+		}
+		if au[i] > bu[i] {
+			return 1
+		}
+	}
+	if len(au) < len(bu) {
+		return -1
+	}
+	if len(au) > len(bu) {
+		return 1
+	}
+	return 0
+}
+
+// PutArr stores an array of elements with flags. Depth is 1 + maximum child
+// depth; values deeper than 1000 are rejected with U1003.
+func (s *Store) PutArr(vals []const Val, flags ArrFlags) (Val, error) {
+	var maxChild uint32
+	for i := 0; i < len(vals); i++ {
+		d := s.Depth(vals[i])
+		if d > maxChild {
+			maxChild = d
+		}
+	}
+	depth := maxChild + 1
+	if depth > maxValueDepth {
+		return Val.Undef, depthError()
+	}
+	cost := int64(len(vals))*valSize + arrRecSize
+	if err := s.reserve(cost); err != nil {
+		return Val.Undef, err
+	}
+	off := len(s.vals)
+	s.vals = append(s.vals, vals...)
+	idx := len(s.arrs)
+	s.arrs = append(s.arrs, ArrRec{Off: uint32(off), Len: uint32(len(vals)), Flags: flags, Depth: depth})
+	return Val.Arr(uint32(idx)), nil
+}
+
+func arrIndex(v Val) (uint32, bool) {
+	switch x := v.(type) {
+	case Arr:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func objIndex(v Val) (uint32, bool) {
+	switch x := v.(type) {
+	case Obj:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+// ArrLen returns the number of elements of an array value, 0 otherwise.
+func (s *const Store) ArrLen(v Val) int {
+	idx, ok := arrIndex(v)
+	if !ok {
+		return 0
+	}
+	return s.ArrLenAt(idx)
+}
+
+// ArrLenAt returns the number of elements of array record idx.
+func (s *const Store) ArrLenAt(idx uint32) int {
+	if idx&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		i := int(idx &^ baseBit)
+		if i >= len(b.src.arrs) {
+			return 0
+		}
+		return int(b.src.arrs[i].Len)
+	}
+	if int(idx) >= len(s.arrs) {
+		return 0
+	}
+	return int(s.arrs[int(idx)].Len)
+}
+
+// ArrAt returns element i of array record idx, or Undef out of range.
+func (s *const Store) ArrAt(idx uint32, i int) Val {
+	if idx&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		k := int(idx &^ baseBit)
+		if k >= len(b.src.arrs) {
+			return Val.Undef
+		}
+		r := b.src.arrs[k]
+		if i < 0 || i >= int(r.Len) {
+			return Val.Undef
+		}
+		return b.src.vals[int(r.Off)+i]
+	}
+	if int(idx) >= len(s.arrs) {
+		return Val.Undef
+	}
+	r := s.arrs[int(idx)]
+	if i < 0 || i >= int(r.Len) {
+		return Val.Undef
+	}
+	return s.vals[int(r.Off)+i]
+}
+
+// ArrGet returns element i of an array value, or Undef if v is not an array
+// or i is out of range.
+func (s *const Store) ArrGet(v Val, i int) Val {
+	idx, ok := arrIndex(v)
+	if !ok {
+		return Val.Undef
+	}
+	return s.ArrAt(idx, i)
+}
+
+// ArrFlags returns the flags of an array value, 0 otherwise.
+func (s *const Store) ArrFlags(v Val) ArrFlags {
+	idx, ok := arrIndex(v)
+	if !ok {
+		return 0
+	}
+	return s.ArrFlagsAt(idx)
+}
+
+// ArrFlagsAt returns the flags of array record idx.
+func (s *const Store) ArrFlagsAt(idx uint32) ArrFlags {
+	if idx&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		i := int(idx &^ baseBit)
+		if i >= len(b.src.arrs) {
+			return 0
+		}
+		return b.src.arrs[i].Flags
+	}
+	if int(idx) >= len(s.arrs) {
+		return 0
+	}
+	return s.arrs[int(idx)].Flags
+}
+
+// SetArrFlags sets the flags of an array value. It returns false if v is not
+// an array.
+func (s *Store) SetArrFlags(v Val, flags ArrFlags) bool {
+	idx, ok := arrIndex(v)
+	if !ok {
+		return false
+	}
+	return s.SetArrFlagsAt(idx, flags)
+}
+
+// SetArrFlagsAt sets the flags of array record idx.
+func (s *Store) SetArrFlagsAt(idx uint32, flags ArrFlags) bool {
+	if idx&baseBit != 0 || int(idx) >= len(s.arrs) {
+		return false
+	}
+	s.arrs[int(idx)].Flags = flags
+	return true
+}
+
+// AddArrFlags ORs flags into an existing dynamic array value.
+func (s *Store) AddArrFlags(v Val, flags ArrFlags) bool {
+	idx, ok := arrIndex(v)
+	if !ok || idx&baseBit != 0 || int(idx) >= len(s.arrs) {
+		return false
+	}
+	s.arrs[int(idx)].Flags |= flags
+	return true
+}
+
+// AddArrFlagsVal returns v with flags added. Base arrays are copied into the
+// dynamic store so immutable shared tables are never mutated.
+func (s *Store) AddArrFlagsVal(v Val, flags ArrFlags) Val {
+	idx, ok := arrIndex(v)
+	if !ok {
+		return v
+	}
+	if idx&baseBit == 0 {
+		if int(idx) >= len(s.arrs) {
+			return v
+		}
+		s.arrs[int(idx)].Flags |= flags
+		return v
+	}
+	n := s.ArrLenAt(idx)
+	maxDepth := s.ArrFlagsAt(idx)
+	_ = maxDepth
+	var tmp Vec[Val]
+	for i := 0; i < n; i++ {
+		tmp = append(tmp, s.ArrAt(idx, i))
+	}
+	rv, err := s.PutArr(tmp[:], s.ArrFlagsAt(idx)|flags)
+	if err != nil {
+		return v
+	}
+	return rv
+}
+
+// StoreMark is a snapshot of a Store's allocation cursors.
+type StoreMark struct {
+	Bytes   int
+	Vals    int
+	Arrs    int
+	Entries int
+	Objs    int
+	Index   int
+	Used    int64
+}
+
+// Mark records the current allocation state of the store.
+func (s *const Store) Mark() StoreMark {
+	return StoreMark{
+		Bytes:   len(s.bytes),
+		Vals:    len(s.vals),
+		Arrs:    len(s.arrs),
+		Entries: len(s.entries),
+		Objs:    len(s.objs),
+		Index:   len(s.index),
+		Used:    s.used,
+	}
+}
+
+// SetPoison enables a test-only mode in which Rollback overwrites the
+// truncated storage with recognizable garbage before truncating.
+func (s *Store) SetPoison(on bool) {
+	s.poison = on
+}
+
+// Rollback releases everything allocated since m. Callers must ensure no live
+// handle points into the truncated region.
+func (s *Store) Rollback(m StoreMark) {
+	if m.Bytes < 0 || m.Bytes > len(s.bytes) || m.Vals < 0 || m.Vals > len(s.vals) ||
+		m.Arrs < 0 || m.Arrs > len(s.arrs) || m.Entries < 0 || m.Entries > len(s.entries) ||
+		m.Objs < 0 || m.Objs > len(s.objs) || m.Index < 0 || m.Index > len(s.index) {
+		return
+	}
+	if s.poison {
+		for i := m.Bytes; i < len(s.bytes); i++ {
+			s.bytes[i] = 0xAA
+		}
+		poisonVal := Val.Func(uint32(0xFFFFFFFF))
+		for i := m.Vals; i < len(s.vals); i++ {
+			s.vals[i] = poisonVal
+		}
+		for i := m.Arrs; i < len(s.arrs); i++ {
+			s.arrs[i] = ArrRec{Off: 0xFFFFFFFF, Len: 0xFFFFFFFF, Flags: 0xFFFFFFFF, Depth: 0xFFFFFFFF}
+		}
+		for i := m.Entries; i < len(s.entries); i++ {
+			s.entries[i] = Entry{Key: Str{Off: 0xFFFFFFFF, Len: 0xFFFFFFFF}, Hash: 0xFFFFFFFF, Val: poisonVal}
+		}
+		for i := m.Objs; i < len(s.objs); i++ {
+			s.objs[i] = ObjRec{Off: 0xFFFFFFFF, Len: 0xFFFFFFFF, Depth: 0xFFFFFFFF, IdxOff: 0xFFFFFFFF, IdxLen: 0xFFFFFFFF}
+		}
+		for i := m.Index; i < len(s.index); i++ {
+			s.index[i] = -1
+		}
+	}
+	s.bytes.Truncate(m.Bytes)
+	s.vals.Truncate(m.Vals)
+	s.arrs.Truncate(m.Arrs)
+	s.entries.Truncate(m.Entries)
+	s.objs.Truncate(m.Objs)
+	s.index.Truncate(m.Index)
+	s.used = m.Used
+}
+
+// Charge accounts n bytes of memory held outside the store's own buffers
+// (for example compiled $eval programs). It does not append to any buffer.
+func (s *Store) Charge(n int64) error {
+	return s.reserve(n)
+}
+
+// AppendArrSuffix builds an array from prefix (which must be an array) followed
+// by suffix. If prefix's element range ends at the end of Store.vals, the
+// suffix is appended in place and a new record shares the prefix.
+func (s *Store) AppendArrSuffix(prefix Val, suffix []const Val) (Val, error) {
+	idx, ok := arrIndex(prefix)
+	if !ok {
+		return s.PutArr(suffix, 0)
+	}
+	var r ArrRec
+	isBase := idx&baseBit != 0
+	if isBase {
+		b := unsafe(s.base.Raw())
+		k := int(idx &^ baseBit)
+		if k >= len(b.src.arrs) {
+			return s.PutArr(suffix, 0)
+		}
+		r = b.src.arrs[k]
+	} else {
+		if int(idx) >= len(s.arrs) {
+			return s.PutArr(suffix, 0)
+		}
+		r = s.arrs[int(idx)]
+	}
+	off := int(r.Off)
+	oldLen := int(r.Len)
+	if !isBase && off >= 0 && oldLen >= 0 && off+oldLen == len(s.vals) && off+oldLen <= len(s.vals) {
+		maxDepth := r.Depth
+		for i := 0; i < len(suffix); i++ {
+			nd := s.Depth(suffix[i]) + 1
+			if nd > maxDepth {
+				maxDepth = nd
+			}
+		}
+		if maxDepth > maxValueDepth {
+			return Val.Undef, depthError()
+		}
+		cost := int64(len(suffix))*valSize + arrRecSize
+		if err := s.reserve(cost); err != nil {
+			return Val.Undef, err
+		}
+		s.vals = append(s.vals, suffix...)
+		nidx := len(s.arrs)
+		s.arrs = append(s.arrs, ArrRec{Off: uint32(off), Len: uint32(oldLen + len(suffix)), Flags: 0, Depth: maxDepth})
+		return Val.Arr(uint32(nidx)), nil
+	}
+	// Not at the end: copy prefix + suffix into a fresh contiguous range.
+	maxDepth := uint32(1)
+	if oldLen > 0 {
+		maxDepth = r.Depth
+	}
+	for i := 0; i < len(suffix); i++ {
+		nd := s.Depth(suffix[i]) + 1
+		if nd > maxDepth {
+			maxDepth = nd
+		}
+	}
+	if maxDepth > maxValueDepth {
+		return Val.Undef, depthError()
+	}
+	cost := int64(oldLen+len(suffix))*valSize + arrRecSize
+	if err := s.reserve(cost); err != nil {
+		return Val.Undef, err
+	}
+	newoff := len(s.vals)
+	for i := 0; i < oldLen; i++ {
+		s.vals = append(s.vals, s.ArrAt(idx, i))
+	}
+	s.vals = append(s.vals, suffix...)
+	nidx := len(s.arrs)
+	s.arrs = append(s.arrs, ArrRec{Off: uint32(newoff), Len: uint32(oldLen + len(suffix)), Flags: 0, Depth: maxDepth})
+	return Val.Arr(uint32(nidx)), nil
+}
+
+// AppendArrVal appends suffix (an array value or a scalar) to prefix (which
+// must be an array), sharing and extending prefix's element storage when it
+// lies at the end of Store.vals.
+func (s *Store) AppendArrVal(prefix, suffix Val) (Val, error) {
+	idx, ok := arrIndex(prefix)
+	if !ok {
+		return s.PutArr([]const Val{suffix}, 0)
+	}
+	var r ArrRec
+	isBase := idx&baseBit != 0
+	if isBase {
+		b := unsafe(s.base.Raw())
+		k := int(idx &^ baseBit)
+		if k >= len(b.src.arrs) {
+			return s.PutArr([]const Val{suffix}, 0)
+		}
+		r = b.src.arrs[k]
+	} else {
+		if int(idx) >= len(s.arrs) {
+			return s.PutArr([]const Val{suffix}, 0)
+		}
+		r = s.arrs[int(idx)]
+	}
+	off := int(r.Off)
+	oldLen := int(r.Len)
+	sIdx, sIsArr := arrIndex(suffix)
+	slen := 1
+	if sIsArr {
+		slen = s.ArrLenAt(sIdx)
+	}
+	var tmp Vec[Val]
+	if sIsArr {
+		for i := 0; i < slen; i++ {
+			tmp = append(tmp, s.ArrAt(sIdx, i))
+		}
+	} else {
+		tmp = append(tmp, suffix)
+	}
+	atEnd := !isBase && off >= 0 && oldLen >= 0 && off+oldLen == len(s.vals) && off+oldLen <= len(s.vals)
+	maxDepth := r.Depth
+	if !atEnd {
+		maxDepth = 1
+		if oldLen > 0 {
+			maxDepth = r.Depth
+		}
+	}
+	for i := 0; i < len(tmp); i++ {
+		nd := s.Depth(tmp[i]) + 1
+		if nd > maxDepth {
+			maxDepth = nd
+		}
+	}
+	if maxDepth > maxValueDepth {
+		return Val.Undef, depthError()
+	}
+	if atEnd {
+		cost := int64(len(tmp))*valSize + arrRecSize
+		if err := s.reserve(cost); err != nil {
+			return Val.Undef, err
+		}
+		s.vals = append(s.vals, tmp...)
+		nidx := len(s.arrs)
+		s.arrs = append(s.arrs, ArrRec{Off: uint32(off), Len: uint32(oldLen + len(tmp)), Flags: 0, Depth: maxDepth})
+		return Val.Arr(uint32(nidx)), nil
+	}
+	cost := int64(oldLen+len(tmp))*valSize + arrRecSize
+	if err := s.reserve(cost); err != nil {
+		return Val.Undef, err
+	}
+	newoff := len(s.vals)
+	for i := 0; i < oldLen; i++ {
+		s.vals = append(s.vals, s.ArrAt(idx, i))
+	}
+	s.vals = append(s.vals, tmp...)
+	nidx := len(s.arrs)
+	s.arrs = append(s.arrs, ArrRec{Off: uint32(newoff), Len: uint32(oldLen + len(tmp)), Flags: 0, Depth: maxDepth})
+	return Val.Arr(uint32(nidx)), nil
+}
+
+// ConcatStr concatenates two stored strings. If a lies at the end of
+// Store.bytes, the result extends it in place and a new handle shares the
+// prefix.
+func (s *Store) appendStrBytesRaw(r Str) {
+	n := int(r.Len)
+	if r.Off&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		off := int(r.Off &^ baseBit)
+		s.bytes = append(s.bytes, b.src.bytes[off:off+n]...)
+		return
+	}
+	off := int(r.Off)
+	for i := 0; i < n; i++ {
+		s.bytes = append(s.bytes, s.bytes[off+i])
+	}
+}
+
+func (s *Store) ConcatStr(a, b Str) (Str, error) {
+	if a.Len == 0 {
+		return b, nil
+	}
+	if b.Len == 0 {
+		return a, nil
+	}
+	total := int(a.Len) + int(b.Len)
+	if a.Off&baseBit == 0 && uint64(a.Off)+uint64(a.Len) == uint64(len(s.bytes)) {
+		if err := s.reserve(int64(b.Len)); err != nil {
+			return Str{}, err
+		}
+		s.ensureBytesRoom(total)
+		s.appendStrBytesRaw(b)
+		return Str{Off: a.Off, Len: a.Len + b.Len}, nil
+	}
+	if err := s.reserve(int64(total)); err != nil {
+		return Str{}, err
+	}
+	s.ensureBytesRoom(total)
+	newoff := len(s.bytes)
+	s.appendStrBytesRaw(a)
+	s.appendStrBytesRaw(b)
+	return Str{Off: uint32(newoff), Len: uint32(total)}, nil
+}
+
+// ensureBytesRoom ensures len+extra fits without reallocating during a
+// subsequent append. It may allocate once when capacity grows.
+func (s *Store) ensureBytesRoom(extra int) {
+	need := len(s.bytes) + extra
+	if cap(s.bytes) >= need {
+		return
+	}
+	newCap := cap(s.bytes) * 2
+	if newCap < need {
+		newCap = need
+	}
+	if newCap < 64 {
+		newCap = 64
+	}
+	nb := make(Vec[byte], 0, newCap)
+	nb = append(nb, s.bytes...)
+	s.bytes = move nb
+}
+
+// ---- Object hash index -------------------------------------------------------
+
+func objIndexCap(n int) int {
+	c := 32
+	want := n * 2
+	for c < want {
+		c *= 2
+	}
+	return c
+}
+
+func newObjIndex(cap int) Vec[int32] {
+	idx := make(Vec[int32], cap)
+	for i := 0; i < cap; i++ {
+		idx[i] = -1
+	}
+	return move idx
+}
+
+func insertIndexHash(entries []const Entry, index []int32, rel int) {
+	mask := len(index) - 1
+	slot := int(entries[rel].Hash) & mask
+	for index[slot] != -1 {
+		slot = (slot + 1) & mask
+	}
+	index[slot] = int32(rel)
+}
+
+func buildObjIndex(entries []const Entry) Vec[int32] {
+	idx := newObjIndex(objIndexCap(len(entries)))
+	for i := 0; i < len(entries); i++ {
+		insertIndexHash(entries, idx[:], i)
+	}
+	return move idx
+}
+
+func growObjIndex(entries []const Entry, newCap int) Vec[int32] {
+	idx := newObjIndex(newCap)
+	for i := 0; i < len(entries); i++ {
+		insertIndexHash(entries, idx[:], i)
+	}
+	return move idx
+}
+
+func lookupLinearBytes(s *const Store, entries []const Entry, hash uint32, key []const byte) (int, bool) {
+	for i := 0; i < len(entries); i++ {
+		e := entries[i]
+		if e.Hash != hash || int(e.Key.Len) != len(key) {
+			continue
+		}
+		if bytesEqual(s.Bytes(e.Key), key) {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func lookupIndexBytes(s *const Store, entries []const Entry, index []const int32, hash uint32, key []const byte) (int, bool) {
+	if len(index) == 0 {
+		return -1, false
+	}
+	mask := len(index) - 1
+	slot := int(hash) & mask
+	for steps := 0; steps < len(index); steps++ {
+		rel := index[slot]
+		if rel < 0 {
+			return -1, false
+		}
+		e := entries[int(rel)]
+		if e.Hash == hash && int(e.Key.Len) == len(key) && bytesEqual(s.Bytes(e.Key), key) {
+			return int(rel), true
+		}
+		slot = (slot + 1) & mask
+	}
+	return -1, false
+}
+
+func rebuildObjIndex(entries []const Entry, index *Vec[int32], capSize int) {
+	index.Truncate(0)
+	for i := 0; i < capSize; i++ {
+		*index = append(*index, -1)
+	}
+	mask := capSize - 1
+	for i := 0; i < len(entries); i++ {
+		slot := int(entries[i].Hash) & mask
+		for (*index)[slot] != -1 {
+			slot = (slot + 1) & mask
+		}
+		(*index)[slot] = int32(i)
+	}
+}
+
+func appendIndexedEntry(entries *Vec[Entry], base int, index *Vec[int32], e Entry) {
+	*entries = append(*entries, e)
+	n := len(*entries) - base
+	if len(*index) == 0 {
+		if n > objLinearMax {
+			rebuildObjIndex((*entries)[base:], index, objIndexCap(n))
+		}
+		return
+	}
+	if n*2 > len(*index) {
+		rebuildObjIndex((*entries)[base:], index, len(*index)*2)
+		return
+	}
+	insertIndexHash((*entries)[base:], (*index)[:], n-1)
+}
+
+// ---- Objects -----------------------------------------------------------------
+
+// ObjBuilder collects object members. Duplicate keys keep their first
+// position and take the last value. The members live on the Store's build
+// stack, so builders that nest need no allocation of their own; a builder that
+// gets a member while a later builder is still open moves its members off the
+// stack. More than objLinearMax members get a hash index.
+type ObjBuilder struct {
+	base  int
+	n     int
+	own   Vec[Entry]
+	moved bool
+	index Vec[int32]
+}
+
+// NewObj returns an empty object builder. Finish it with PutObj.
+func (s *Store) NewObj() ObjBuilder {
+	return ObjBuilder{base: len(s.build)}
+}
+
+func (b *const ObjBuilder) members(s *const Store) []const Entry from s, b {
+	if b.moved {
+		return b.own[:]
+	}
+	return s.build[b.base : b.base+b.n]
+}
+
+func (b *const ObjBuilder) find(s *const Store, hash uint32, key []const byte) (int, bool) {
+	if len(b.index) != 0 {
+		return lookupIndexBytes(s, b.members(s), b.index[:], hash, key)
+	}
+	return lookupLinearBytes(s, b.members(s), hash, key)
+}
+
+func (b *ObjBuilder) setVal(s *Store, idx int, v Val) {
+	if b.moved {
+		b.own[idx].Val = v
+	} else {
+		s.build[b.base+idx].Val = v
+	}
+}
+
+func (b *ObjBuilder) pushEntry(s *Store, e Entry) {
+	if !b.moved && len(s.build) != b.base+b.n {
+		b.own = append(b.own, s.build[b.base:b.base+b.n]...)
+		b.moved = true
+	}
+	if b.moved {
+		b.own = append(b.own, e)
+	} else {
+		s.build = append(s.build, e)
+	}
+	b.n++
+	if b.n <= objLinearMax {
+		return
+	}
+	index := mem.Take(&b.index)
+	if len(index) == 0 {
+		if n := len(s.idxPool); n > 0 {
+			index = mem.Take(&s.idxPool[n-1])
+			s.idxPool.Truncate(n - 1)
+		}
+		rebuildObjIndex(b.members(s), &index, objIndexCap(b.n))
+	} else if b.n*2 > len(index) {
+		rebuildObjIndex(b.members(s), &index, len(index)*2)
+	} else {
+		insertIndexHash(b.members(s), index[:], b.n-1)
+	}
+	b.index = move index
+}
+
+// Add adds a member, replacing the value of an existing key in place.
+func (b *ObjBuilder) Add(s *Store, key []const byte, v Val) error {
+	hash := hashBytes(key)
+	if idx, found := b.find(s, hash, key); found {
+		b.setVal(s, idx, v)
+		return nil
+	}
+	r, err := s.PutBytes(key)
+	if err != nil {
+		return err
+	}
+	b.pushEntry(s, Entry{Key: r, Hash: hash, Val: v})
+	return nil
+}
+
+// AddStr adds a member whose key bytes are already in the store. On a
+// duplicate the caller's key bytes remain in the store (wasted), and the
+// existing entry is updated in place.
+func (b *ObjBuilder) AddStr(s *Store, key Str, v Val) error {
+	kb := s.Bytes(key)
+	hash := hashBytes(kb)
+	if idx, found := b.find(s, hash, kb); found {
+		b.setVal(s, idx, v)
+		return nil
+	}
+	b.pushEntry(s, Entry{Key: key, Hash: hash, Val: v})
+	return nil
+}
+
+// AddNew adds a member whose key the caller knows to be new, with its hash
+// from HashBytes.
+func (b *ObjBuilder) AddNew(s *Store, key Str, hash uint32, v Val) {
+	b.pushEntry(s, Entry{Key: key, Hash: hash, Val: v})
+}
+
+// AddString adds a member whose key is a string.
+func (b *ObjBuilder) AddString(s *Store, key string, v Val) error {
+	return b.Add(s, []const byte(key), v)
+}
+
+// Len returns the number of distinct keys in the builder.
+func (b *const ObjBuilder) Len() int {
+	return b.n
+}
+
+// PutObj commits a builder into the store as an object value and empties it.
+func (s *Store) PutObj(b *ObjBuilder) (Val, error) {
+	var v Val
+	var err error
+	if b.moved {
+		v, err = s.putObjEntries(b.own[:], b.index[:])
+		b.own.Truncate(0)
+		b.moved = false
+	} else {
+		members := mem.Take(&s.build)
+		v, err = s.putObjEntries(members[b.base:b.base+b.n], b.index[:])
+		if len(members) == b.base+b.n {
+			members.Truncate(b.base)
+		}
+		s.build = move members
+	}
+	if cap(b.index) != 0 {
+		if len(s.idxPool) < idxPoolMax && cap(b.index) <= idxPoolCap {
+			b.index.Truncate(0)
+			s.idxPool = append(s.idxPool, mem.Take(&b.index))
+		} else {
+			b.index = Vec[int32]{}
+		}
+	}
+	b.n = 0
+	b.base = len(s.build)
+	return v, err
+}
+
+func (s *Store) putObjEntries(entries []const Entry, index []const int32) (Val, error) {
+	var maxChild uint32
+	for i := 0; i < len(entries); i++ {
+		d := s.Depth(entries[i].Val)
+		if d > maxChild {
+			maxChild = d
+		}
+	}
+	depth := maxChild + 1
+	if depth > maxValueDepth {
+		return Val.Undef, depthError()
+	}
+	cost := int64(len(entries))*entrySize + objRecSize + int64(len(index))*indexSlotSize
+	if err := s.reserve(cost); err != nil {
+		return Val.Undef, err
+	}
+	off := len(s.entries)
+	s.entries = append(s.entries, entries...)
+	var idxOff uint32
+	var idxLen uint32
+	if len(index) > 0 {
+		idxOff = uint32(len(s.index))
+		idxLen = uint32(len(index))
+		s.index = append(s.index, index...)
+	}
+	idx := len(s.objs)
+	s.objs = append(s.objs, ObjRec{
+		Off:    uint32(off),
+		Len:    uint32(len(entries)),
+		Depth:  depth,
+		IdxOff: idxOff,
+		IdxLen: idxLen,
+	})
+	return Val.Obj(uint32(idx)), nil
+}
+
+// ObjLen returns the number of members of an object value, 0 otherwise.
+func (s *const Store) ObjLen(v Val) int {
+	idx, ok := objIndex(v)
+	if !ok {
+		return 0
+	}
+	return s.ObjLenAt(idx)
+}
+
+// ObjLenAt returns the number of members of object record idx.
+func (s *const Store) ObjLenAt(idx uint32) int {
+	if idx&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		i := int(idx &^ baseBit)
+		if i >= len(b.src.objs) {
+			return 0
+		}
+		return int(b.src.objs[i].Len)
+	}
+	if int(idx) >= len(s.objs) {
+		return 0
+	}
+	return int(s.objs[int(idx)].Len)
+}
+
+// ObjEntryAt returns member i of object record idx.
+func (s *const Store) ObjEntryAt(idx uint32, i int) Entry {
+	if idx&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		k := int(idx &^ baseBit)
+		if k >= len(b.src.objs) {
+			return Entry{}
+		}
+		r := b.src.objs[k]
+		if i < 0 || i >= int(r.Len) {
+			return Entry{}
+		}
+		return b.src.entries[int(r.Off)+i]
+	}
+	if int(idx) >= len(s.objs) {
+		return Entry{}
+	}
+	r := s.objs[int(idx)]
+	if i < 0 || i >= int(r.Len) {
+		return Entry{}
+	}
+	return s.entries[int(r.Off)+i]
+}
+
+// ObjKey returns member i's key of an object value.
+func (s *const Store) ObjKey(v Val, i int) Str {
+	idx, ok := objIndex(v)
+	if !ok {
+		return Str{}
+	}
+	return s.ObjEntryAt(idx, i).Key
+}
+
+// ObjKeyAt returns member i's key of object record idx.
+func (s *const Store) ObjKeyAt(idx uint32, i int) Str {
+	return s.ObjEntryAt(idx, i).Key
+}
+
+// ObjVal returns member i's value of an object value.
+func (s *const Store) ObjVal(v Val, i int) Val {
+	idx, ok := objIndex(v)
+	if !ok {
+		return Val.Undef
+	}
+	return s.ObjEntryAt(idx, i).Val
+}
+
+// ObjValAt returns member i's value of object record idx.
+func (s *const Store) ObjValAt(idx uint32, i int) Val {
+	return s.ObjEntryAt(idx, i).Val
+}
+
+func (s *const Store) objLookupAt(idx uint32, hash uint32, key []const byte) (Val, bool) {
+	if idx&baseBit != 0 {
+		b := unsafe(s.base.Raw())
+		k := int(idx &^ baseBit)
+		if k >= len(b.src.objs) {
+			return Val.Undef, false
+		}
+		r := b.src.objs[k]
+		start := int(r.Off)
+		n := int(r.Len)
+		if r.IdxLen == 0 {
+			entries := b.src.entries[start : start+n]
+			rel, found := lookupLinearBytes(s, entries, hash, key)
+			if !found {
+				return Val.Undef, false
+			}
+			return entries[rel].Val, true
+		}
+		entries := b.src.entries[start : start+n]
+		idxStart := int(r.IdxOff)
+		index := b.src.index[idxStart : idxStart+int(r.IdxLen)]
+		rel, found := lookupIndexBytes(s, entries, index, hash, key)
+		if !found {
+			return Val.Undef, false
+		}
+		return entries[rel].Val, true
+	}
+	if int(idx) >= len(s.objs) {
+		return Val.Undef, false
+	}
+	r := s.objs[int(idx)]
+	start := int(r.Off)
+	n := int(r.Len)
+	if r.IdxLen == 0 {
+		entries := s.entries[start : start+n]
+		rel, found := lookupLinearBytes(s, entries, hash, key)
+		if !found {
+			return Val.Undef, false
+		}
+		return entries[rel].Val, true
+	}
+	entries := s.entries[start : start+n]
+	idxStart := int(r.IdxOff)
+	index := s.index[idxStart : idxStart+int(r.IdxLen)]
+	rel, found := lookupIndexBytes(s, entries, index, hash, key)
+	if !found {
+		return Val.Undef, false
+	}
+	return entries[rel].Val, true
+}
+
+// ObjGet looks up key in an object value.
+func (s *const Store) ObjGet(v Val, key []const byte) (Val, bool) {
+	idx, ok := objIndex(v)
+	if !ok {
+		return Val.Undef, false
+	}
+	return s.ObjGetAt(idx, key)
+}
+
+// ObjGetAt looks up key in object record idx.
+func (s *const Store) ObjGetAt(idx uint32, key []const byte) (Val, bool) {
+	return s.objLookupAt(idx, hashBytes(key), key)
+}
+
+// ObjGetStr looks up a stored string key in an object value.
+func (s *const Store) ObjGetStr(v Val, key Str) (Val, bool) {
+	idx, ok := objIndex(v)
+	if !ok {
+		return Val.Undef, false
+	}
+	return s.ObjGetStrAt(idx, key)
+}
+
+// ObjGetStrAt looks up a stored string key in object record idx.
+func (s *const Store) ObjGetStrAt(idx uint32, key Str) (Val, bool) {
+	kb := s.Bytes(key)
+	return s.objLookupAt(idx, hashBytes(kb), kb)
+}
+
+// Snapshot is an immutable value table shared read-only by Sessions. Its
+// handles carry baseBit and index into the snapshot's own buffers.
+type Snapshot struct {
+	src   Store
+	roots Vec[Val]
+}
+
+func tagBaseStr(r Str) Str {
+	return Str{Off: r.Off | baseBit, Len: r.Len}
+}
+
+func tagBaseVal(v Val) Val {
+	switch x := v.(type) {
+	case Str:
+		return Val.Str(tagBaseStr(x))
+	case Big:
+		return Val.Big(tagBaseStr(x))
+	case Arr:
+		return Val.Arr(x | baseBit)
+	case Obj:
+		return Val.Obj(x | baseBit)
+	default:
+		return v
+	}
+}
+
+// MakeSnapshot takes ownership of store and roots and returns an immutable
+// snapshot. All stored handles are retagged into snapshot storage.
+func MakeSnapshot(move store Store, roots []const Val) Box[Snapshot] {
+	for i := 0; i < len(store.vals); i++ {
+		store.vals[i] = tagBaseVal(store.vals[i])
+	}
+	for i := 0; i < len(store.entries); i++ {
+		e := store.entries[i]
+		e.Key = tagBaseStr(e.Key)
+		e.Val = tagBaseVal(e.Val)
+		store.entries[i] = e
+	}
+	var tagged Vec[Val]
+	for i := 0; i < len(roots); i++ {
+		tagged = append(tagged, tagBaseVal(roots[i]))
+	}
+	var snap Snapshot
+	snap.src = move store
+	snap.roots = move tagged
+	return new(snap)
+}
+
+// SnapshotRoot returns tagged root i of the snapshot at raw pointer p.
+func SnapshotRoot(p unsafe.Ptr[Snapshot], i int) Val {
+	s := unsafe(p.Raw())
+	if i < 0 || i >= len(s.roots) {
+		return Val.Undef
+	}
+	return s.roots[i]
+}
+
+// UseSnapshot installs snap as the read-only base for base-tagged handles.
+func (s *Store) UseSnapshot(snap unsafe.Ptr[Snapshot]) {
+	s.base = snap
+}

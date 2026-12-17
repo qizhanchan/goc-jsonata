@@ -1,0 +1,392 @@
+package jsonata
+
+import (
+	"errors"
+	"queue"
+	"testing"
+	"thread"
+
+	"github.com/qizhanchan/goc-jsonata/eval"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func evalString(t *testing.T, expr, data string, opts Options) (string, bool, error) {
+	t.Helper()
+	out, defined, err := EvalJSON([]const byte(expr), []const byte(data), []const Binding{}, opts)
+	return string(out[:]), defined, err
+}
+
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if e := errors.As[eval.Error](err); e != nil {
+		return e.Code
+	}
+	if e := errors.As[parser.Error](err); e != nil {
+		return e.Code
+	}
+	if e := errors.As[value.Error](err); e != nil {
+		return e.Code
+	}
+	return err.Error()
+}
+
+func TestCompileAndEvaluate(t *testing.T) {
+	expr, err := Compile([]const byte("($x := a * 2; $uppercase(name) & ':' & $string($x))"))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	store := value.NewStore(0)
+	input, derr := value.Decode(&store, []const byte(`{"a":21,"name":"bob"}`))
+	if derr != nil {
+		t.Fatalf("Decode: %v", derr)
+	}
+	res, err := expr.Evaluate(&store, input, []const Binding{}, Options{})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	var out Vec[byte]
+	value.Encode(&store, res, &out)
+	if string(out[:]) != `"BOB:42"` {
+		t.Fatalf("got %s", string(out[:]))
+	}
+	// EvaluateJSON convenience: empty input is undefined.
+	e, err := Compile([]const byte("$"))
+	if err != nil {
+		t.Fatalf("Compile $: %v", err)
+	}
+	_, defined, err := e.EvaluateJSON([]const byte(""), []const Binding{}, Options{})
+	if err != nil || defined {
+		t.Fatalf("empty input: defined=%v err=%v", defined, err)
+	}
+	got, defined, err := evalString(t, "$sum(nums)", `{"nums":[1,2,3,4]}`, Options{})
+	if err != nil || !defined || got != "10" {
+		t.Fatalf("EvalJSON: got %q defined=%v err=%v", got, defined, err)
+	}
+}
+
+func TestErrorFieldsAndMessage(t *testing.T) {
+	_, err := Compile([]const byte("1 +"))
+	if err == nil {
+		t.Fatalf("compile bad expression accepted")
+	}
+	if errorCode(err) != "S0207" {
+		t.Fatalf("parse error code = %s", errorCode(err))
+	}
+	_, _, err = evalString(t, `"s" - 1`, `{}`, Options{})
+	if errorCode(err) != "T2001" {
+		t.Fatalf("eval error code = %s", errorCode(err))
+	}
+	if ee := errors.As[eval.Error](err); ee != nil {
+		if ee.Code != "T2001" || !ee.HasPosition || !ee.HasToken || ee.Token != "-" {
+			t.Fatalf("eval error fields = %+v", ee)
+		}
+		if ee.Message == "" || ee.Message == ee.Code {
+			t.Fatalf("message not filled: %q", ee.Message)
+		}
+	} else {
+		t.Fatalf("not an eval.Error: %v", err)
+	}
+}
+
+func TestConcurrentSharedExpr(t *testing.T) {
+	expr, err := Compile([]const byte("($f := function($n) { $n <= 1 ? 1 : $n * $f($n - 1) }; $f(a) + $sum([1, 2, 3]))"))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	q := queue.New[string](256)
+	thread.Parallel(4, func(i int) {
+		for round := 0; round < 20; round++ {
+			store := value.NewStore(0)
+			input, derr := value.Decode(&store, []const byte(`{"a":8}`))
+			if derr != nil {
+				q.Send("decode error")
+				continue
+			}
+			res, eerr := expr.Evaluate(&store, input, []const Binding{}, Options{})
+			if eerr != nil {
+				q.Send("eval error: " + eerr.Error())
+				continue
+			}
+			var out Vec[byte]
+			value.Encode(&store, res, &out)
+			q.Send(string(out[:]))
+		}
+	})
+	expect := "40326"
+	for i := 0; i < 80; i++ {
+		opt := q.Recv()
+		if opt == nil {
+			t.Fatalf("queue closed after %d results", i)
+		}
+		if opt != expect {
+			t.Fatalf("thread result %q, want %q", opt, expect)
+		}
+	}
+}
+
+func TestLimitsAndHostileExpressions(t *testing.T) {
+	// MaxDepth -> D1011.
+	_, _, err := evalString(t, `($g := function($n) { $n = 0 ? 0 : 1 + $g($n - 1) }; $g(100))`,
+		`{}`, Options{MaxDepth: 20})
+	if errorCode(err) != "D1011" {
+		t.Fatalf("MaxDepth error = %v (code %s)", err, errorCode(err))
+	}
+	// Infinite non-tail recursion hits the default depth guard, not a crash.
+	_, _, err = evalString(t, `($g := function() { 1 + $g() }; $g())`, `{}`, Options{})
+	if errorCode(err) != "D1011" {
+		t.Fatalf("infinite recursion error = %v", errorCode(err))
+	}
+	// Infinite tail recursion hits the time limit D1012.
+	_, _, err = evalString(t, `($g := function($n) { $g($n + 1) }; $g(0))`, `{}`,
+		Options{TimeLimitMs: 50})
+	if errorCode(err) != "D1012" {
+		t.Fatalf("tail recursion time limit error = %v", errorCode(err))
+	}
+	// Also verify an expression with a large configured MaxDepth cannot
+	// overflow the stack (hard cap).
+	_, _, err = evalString(t, `($g := function($n) { $n = 0 ? 0 : 1 + $g($n - 1) }; $g(700))`,
+		`{}`, Options{MaxDepth: 100000})
+	if errorCode(err) != "D1011" {
+		t.Fatalf("hard depth cap error = %s", errorCode(err))
+	}
+	// $reduce building deep nesting -> U1003.
+	_, _, err = evalString(t, `$reduce([1..1100], function($a, $b) { {"a": $a} }, 0)`, `{}`, Options{})
+	if errorCode(err) != "U1003" {
+		t.Fatalf("deep nesting error = %v (%s)", err, errorCode(err))
+	}
+	// Huge $pad -> D2016.
+	_, _, err = evalString(t, `$pad("x", 20000000)`, `{}`, Options{})
+	if errorCode(err) != "D2016" {
+		t.Fatalf("huge pad error = %v (%s)", err, errorCode(err))
+	}
+	// Huge range -> D2014.
+	_, _, err = evalString(t, `[1..10000001]`, `{}`, Options{})
+	if errorCode(err) != "D2014" {
+		t.Fatalf("huge range error = %v (%s)", err, errorCode(err))
+	}
+	// Catastrophic loops with a time limit -> D1012.
+	_, _, err = evalString(t, `$reduce([1..1000000], function($a, $b) { $a + $b }, 0)`, `{}`,
+		Options{TimeLimitMs: 30})
+	if errorCode(err) != "D1012" {
+		t.Fatalf("reduce time limit error = %v (%s)", err, errorCode(err))
+	}
+	_, _, err = evalString(t, `$sum([1..10000000])`, `{}`, Options{TimeLimitMs: 30})
+	if errorCode(err) != "D1012" {
+		t.Fatalf("sum time limit error = %v (%s)", err, errorCode(err))
+	}
+	// Store memory limit -> U1002.
+	_, _, err = evalString(t, `$pad("x", 10000)`, `{}`, Options{MemoryLimit: 1000})
+	if errorCode(err) != "U1002" {
+		t.Fatalf("memory limit error = %v (%s)", err, errorCode(err))
+	}
+	// Options.MemoryLimit also applies to a caller-provided store.
+	store := value.NewStore(0)
+	input, _ := value.Decode(&store, []const byte(`{}`))
+	expr, cerr := Compile([]const byte(`$pad("x", 10000)`))
+	if cerr != nil {
+		t.Fatalf("compile: %v", cerr)
+	}
+	_, err = expr.Evaluate(&store, input, []const Binding{}, Options{MemoryLimit: 1000})
+	if errorCode(err) != "U1002" {
+		t.Fatalf("store memory limit error = %v (%s)", err, errorCode(err))
+	}
+	// Value nesting on input decode -> U1003.
+	var deep Vec[byte]
+	for i := 0; i < 1002; i++ {
+		deep = append(deep, '[')
+	}
+	deep = append(deep, '1')
+	for i := 0; i < 1002; i++ {
+		deep = append(deep, ']')
+	}
+	_, _, err = evalString(t, `$`, string(deep[:]), Options{})
+	if errorCode(err) != "U1003" {
+		t.Fatalf("deep input error = %v (%s)", err, errorCode(err))
+	}
+}
+
+func TestOptionsNowAndBindings(t *testing.T) {
+	got, defined, err := evalString(t, `$string($millis()) & ":" & $millis()`, `{}`,
+		Options{NowMillis: 1700000000123})
+	if err != nil || !defined || got != `"1700000000123:1700000000123"` {
+		t.Fatalf("millis: %q defined=%v err=%v", got, defined, err)
+	}
+	store := value.NewStore(0)
+	input, _ := value.Decode(&store, []const byte(`{}`))
+	tv, _ := store.PutBytes([]const byte("world"))
+	expr, _ := Compile([]const byte(`"hello " & $name`))
+	res, err := expr.Evaluate(&store, input, []const Binding{{Name: "name", Value: value.Val.Str(tv)}}, Options{})
+	if err != nil {
+		t.Fatalf("binding eval: %v", err)
+	}
+	var out Vec[byte]
+	value.Encode(&store, res, &out)
+	if string(out[:]) != `"hello world"` {
+		t.Fatalf("binding result = %s", string(out[:]))
+	}
+}
+
+func TestStackGuardThroughBuiltins(t *testing.T) {
+	exprs := []const string{
+		`($f := function($n) { 1 + $f($n + 1) }; $f(1))`,
+		`($f := function($n) { $map([1], $f) }; $f(1))`,
+		`($f := function($n) { $filter([1], $f) }; $f(1))`,
+		`($f := function($a, $b) { $count($sort([2, 1], $f)) > 0 }; $sort([2, 1], $f))`,
+		`($f := function($n) { $each({"a": 1}, $f) }; $f(1))`,
+		`($f := function($n) { $sift({"a": 1}, $f) }; $f(1))`,
+		`($f := function($n) { $single([1], $f) }; $f(1))`,
+		`($f := function($a, $b) { $reduce([1, 2], $f) }; $reduce([1, 2], $f))`,
+		`($f := function($m) { $replace("a", /a/, $f) }; $replace("a", /a/, $f))`,
+		`($e := "$eval($e)"; $eval($e))`,
+		`($f := function($n) { [1][$f(1)] }; $f(1))`,
+		`($f := function($n) { 1 + ($f($n) ? 1 : 2) }; $f(1))`,
+		`($f := function($n) { $sort([2, 1], function($a, $b) { 1 + $f($n) }) }; $f(1))`,
+	}
+	for i := 0; i < len(exprs); i++ {
+		_, _, err := evalString(t, exprs[i], `{}`, Options{MaxDepth: 1000000, TimeLimitMs: 1000})
+		if errorCode(err) != "D1011" {
+			t.Fatalf("recursion route %d (%s): error %v code %s, want D1011",
+				i, exprs[i], err, errorCode(err))
+		}
+	}
+}
+
+func TestEvalEnvironmentAndLimits(t *testing.T) {
+	got, defined, err := evalString(t, `(function($x) { $eval("$x + 1") })(5)`, `{}`, Options{})
+	if err != nil || !defined || got != "6" {
+		t.Fatalf("$eval lambda env: got %q defined=%v err=%v", got, defined, err)
+	}
+	got, defined, err = evalString(t, `$map([1, 2, 3], function($v) { $eval("$v + 1") })`, `{}`, Options{})
+	if err != nil || !defined || got != "[2,3,4]" {
+		t.Fatalf("$eval in map: got %q defined=%v err=%v", got, defined, err)
+	}
+	_, _, err = evalString(t, `$eval("$reduce([1..1000000], function($a, $b) { $a + $b }, 0)")`,
+		``, Options{TimeLimitMs: 20})
+	if errorCode(err) != "D1012" {
+		t.Fatalf("$eval time limit error = %v code %s", err, errorCode(err))
+	}
+	_, _, err = evalString(t, `$eval("1 + 2")`, ``, Options{MemoryLimit: 1})
+	if errorCode(err) != "U1002" {
+		t.Fatalf("$eval memory limit error = %v code %s", err, errorCode(err))
+	}
+}
+
+func TestTopLevelFunctionResultUndefined(t *testing.T) {
+	for _, expr := range []const string{`$sum`, `function($x) { $x }`} {
+		out, defined, err := EvalJSON([]const byte(expr), []const byte(`{}`), []const Binding{}, Options{})
+		if err != nil {
+			t.Fatalf("%s: %v", expr, err)
+		}
+		if defined || len(out) != 0 {
+			t.Fatalf("%s: defined=%v out=%q, want undefined", expr, defined, string(out[:]))
+		}
+	}
+}
+
+func TestEdgeValuesFollowup(t *testing.T) {
+	cases := []const struct {
+		expr string
+		data string
+		want string
+	}{
+		{`$round(1.5, 1e9)`, `{}`, "1.5"},
+		{`$round(1.5, 400)`, `{}`, "1.5"},
+		{`$round(1.5, 0.5)`, `{}`, "2"},
+		{`$round(123.456, -2)`, `{}`, "100"},
+		{`$formatBase(1e21, 10)`, `{}`, `"1000000000000000000000"`},
+		{`$formatBase(1e21, 16)`, `{}`, `"3635c9adc5dea00000"`},
+		{`$length($formatBase(1e300, 2))`, `{}`, "997"},
+		{`$base64encode("é😀")`, `{}`, `"6T0A"`},
+		{`$uppercase("straße")`, `{}`, `"STRASSE"`},
+		{`$uppercase("ﬁ")`, `{}`, `"FI"`},
+		{`$lowercase("İ")`, `{}`, `"i̇"`},
+		{`$lowercase("ΟΣ")`, `{}`, `"ος"`},
+		{`$clone()`, `[1,2]`, `[1,2]`},
+		{`$clone() ~> $string()`, `[1,2]`, `"[1,2]"`},
+		{`$sift(/l+/)`, `{"x":null,"s":"héllo"}`, `{"x":null,"s":"héllo"}`},
+		{`$spread([[]])`, `{}`, `[]`},
+	}
+	for i := 0; i < len(cases); i++ {
+		got, defined, err := evalString(t, cases[i].expr, cases[i].data, Options{})
+		if err != nil || !defined || got != cases[i].want {
+			t.Errorf("%s: got %q defined=%v err=%v, want %s",
+				cases[i].expr, got, defined, err, cases[i].want)
+		}
+	}
+	_, _, err := evalString(t, `$formatBase(5, 1)`, `{}`, Options{})
+	if errorCode(err) != "D3100" {
+		t.Fatalf("$formatBase radix error = %v (%s)", err, errorCode(err))
+	}
+}
+
+func TestStringFunctionsLinear(t *testing.T) {
+	cases := []const struct {
+		expr string
+		want string
+	}{
+		{`$count($split($pad("", 20000, "ab"), ""))`, "20000"},
+		{`$count($split($pad("", 20000, "a,"), ","))`, "10001"},
+		{`$length($replace($pad("", 20000, "a,"), ",", "-"))`, "20000"},
+		{`$count($match($pad("", 20000, "ab,"), /(a|b)+/))`, "6667"},
+	}
+	for i := 0; i < len(cases); i++ {
+		got, defined, err := evalString(t, cases[i].expr, `{}`, Options{TimeLimitMs: 2000})
+		if err != nil || !defined || got != cases[i].want {
+			t.Errorf("%s: got %q defined=%v err=%v, want %s",
+				cases[i].expr, got, defined, err, cases[i].want)
+		}
+	}
+}
+
+func TestRollbackMemoryAndPoison(t *testing.T) {
+	got, defined, err := evalString(t, `$count([1..2000][$ in [1..1000]])`, `{}`,
+		Options{MemoryLimit: 1 << 20})
+	if err != nil || !defined || got != "1000" {
+		t.Fatalf("predicate rollback: got %q defined=%v err=%v", got, defined, err)
+	}
+	got, defined, err = evalString(t, `$count($reduce([1..20000], $append))`, `{}`,
+		Options{MemoryLimit: 4 << 20})
+	if err != nil || !defined || got != "20000" {
+		t.Fatalf("append reduce linear: got %q defined=%v err=%v", got, defined, err)
+	}
+	got, defined, err = evalString(t, `$length($reduce([1..20000], function($a, $b) { $a & $b }, ""))`, `{}`,
+		Options{MemoryLimit: 4 << 20})
+	if err != nil || !defined || got != "88894" {
+		t.Fatalf("string concat reduce linear: got %q defined=%v err=%v", got, defined, err)
+	}
+	// Poisoned rollback overwrites truncated storage so dangling handles
+	// become visible; evaluation must produce the same results.
+	exprs := []const string{
+		`$count([1..2000][$ in [1..1000]])`,
+		`$filter([1, 2, 3, 4], function($v) { $v > 2 })`,
+		`$sift({"a": 1, "b": 2}, function($v) { $v > 1 })`,
+		`$sort([3, 1, 2], function($a, $b) { $a > $b })`,
+		`$single([1, 2, 3], function($v) { $v = 2 })`,
+		`1 = 1 ? "yes" : "no"`,
+	}
+	wants := []const string{`1000`, `[3,4]`, `{"b":2}`, `[1,2,3]`, `2`, `"yes"`}
+	for i := 0; i < len(exprs); i++ {
+		store := value.NewStore(0)
+		store.SetPoison(true)
+		input, derr := value.Decode(&store, []const byte(`{}`))
+		if derr != nil {
+			t.Fatalf("decode: %v", derr)
+		}
+		compiled, cerr := Compile([]const byte(exprs[i]))
+		if cerr != nil {
+			t.Fatalf("compile %s: %v", exprs[i], cerr)
+		}
+		res, eerr := compiled.Evaluate(&store, input, []const Binding{}, Options{})
+		if eerr != nil {
+			t.Fatalf("poison eval %s: %v", exprs[i], eerr)
+		}
+		var out Vec[byte]
+		value.Encode(&store, res, &out)
+		if string(out[:]) != wants[i] {
+			t.Fatalf("poison eval %s = %s, want %s", exprs[i], string(out[:]), wants[i])
+		}
+	}
+}

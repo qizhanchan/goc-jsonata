@@ -1,0 +1,399 @@
+package eval
+
+import (
+	"errors"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/errs"
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Error is an evaluation error with the reference JSONata fields.
+type Error struct {
+	Code string
+
+	Message string
+
+	Position    int
+	HasPosition bool
+
+	Token    string
+	HasToken bool
+
+	Value    value.Val
+	HasValue bool
+
+	Value2    value.Val
+	HasValue2 bool
+
+	Index    int
+	HasIndex bool
+
+	Type    string
+	HasType bool
+
+	Exp    value.Val
+	HasExp bool
+
+	FunctionName    string
+	HasFunctionName bool
+
+	RawMessage    string
+	HasRawMessage bool
+}
+
+func (e *const Error) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return e.Code
+}
+
+func asEvalErr(err error) ?*const Error from err {
+	return errors.As[Error](err)
+}
+
+func copyError(e *const Error) Error {
+	return Error{
+		Code:            e.Code,
+		Message:         e.Message,
+		Position:        e.Position,
+		HasPosition:     e.HasPosition,
+		Token:           e.Token,
+		HasToken:        e.HasToken,
+		Value:           e.Value,
+		HasValue:        e.HasValue,
+		Value2:          e.Value2,
+		HasValue2:       e.HasValue2,
+		Index:           e.Index,
+		HasIndex:        e.HasIndex,
+		Type:            e.Type,
+		HasType:         e.HasType,
+		Exp:             e.Exp,
+		HasExp:          e.HasExp,
+		FunctionName:    e.FunctionName,
+		HasFunctionName: e.HasFunctionName,
+		RawMessage:      e.RawMessage,
+		HasRawMessage:   e.HasRawMessage,
+	}
+}
+
+// withInfo returns err with missing position/token filled (or overwritten).
+func (it *Interp) withInfo(err error, pos int, hasPos bool, tok string, hasTok bool, overwrite bool) error {
+	e := asEvalErr(err)
+	if e == nil {
+		return err
+	}
+	ne := copyError(e)
+	if hasPos && (overwrite || !ne.HasPosition) {
+		ne.Position = pos
+		ne.HasPosition = true
+	}
+	if hasTok && (overwrite || !ne.HasToken) {
+		ne.Token = tok
+		ne.HasToken = true
+	}
+	return new(ne)
+}
+
+func (it *Interp) withInfoFlags(err error, pos int, hasPos bool, owPos bool, tok string, hasTok bool, owTok bool) error {
+	e := asEvalErr(err)
+	if e == nil {
+		return err
+	}
+	ne := copyError(e)
+	if hasPos && (owPos || !ne.HasPosition) {
+		ne.Position = pos
+		ne.HasPosition = true
+	}
+	if hasTok && (owTok || !ne.HasToken) {
+		ne.Token = tok
+		ne.HasToken = true
+	}
+	return new(ne)
+}
+
+// fieldText returns the replacement text for a template field.
+func (it *Interp) fieldText(e *const Error, field string, raw bool) string {
+	switch field {
+	case "code":
+		return e.Code
+	case "message":
+		m := e.Message
+		if e.HasRawMessage {
+			m = e.RawMessage
+		}
+		return m
+	case "token":
+		if !e.HasToken {
+			return "undefined"
+		}
+		if raw {
+			return e.Token
+		}
+		return jsonQuote(e.Token)
+	case "type":
+		if !e.HasType {
+			return "undefined"
+		}
+		if raw {
+			return e.Type
+		}
+		return jsonQuote(e.Type)
+	case "functionName":
+		if !e.HasFunctionName {
+			return "undefined"
+		}
+		if raw {
+			return e.FunctionName
+		}
+		return jsonQuote(e.FunctionName)
+	case "index":
+		if !e.HasIndex {
+			return "undefined"
+		}
+		return strconv.Itoa(e.Index)
+	case "value":
+		if !e.HasValue {
+			return "undefined"
+		}
+		return it.valFieldText(e.Value, raw)
+	case "value2":
+		if !e.HasValue2 {
+			return "undefined"
+		}
+		return it.valFieldText(e.Value2, raw)
+	case "exp":
+		if !e.HasExp {
+			return "undefined"
+		}
+		return it.valFieldText(e.Exp, raw)
+	}
+	return "undefined"
+}
+
+func jsonQuote(s string) string {
+	var out Vec[byte]
+	value.EncodeString(&out, []const byte(s))
+	return string(out[:])
+}
+
+func (it *Interp) valFieldText(v value.Val, raw bool) string {
+	switch x := v.(type) {
+	case value.Undef:
+		return "undefined"
+	case value.Func:
+		return "undefined"
+	case value.Str:
+		if raw {
+			b := it.store.Bytes(x)
+			return string(b)
+		}
+		var out Vec[byte]
+		value.Encode(it.store, v, &out)
+		return string(out[:])
+	default:
+		var out Vec[byte]
+		value.Encode(it.store, v, &out)
+		return string(out[:])
+	}
+}
+
+// messageFor substitutes the reference error template without mutating e.
+func (it *Interp) messageFor(e *const Error) string {
+	tmpl, ok := errs.Lookup(e.Code)
+	if !ok {
+		return e.Message
+	}
+	if e.Code == "D3137" || e.Code == "D3141" {
+		if e.HasRawMessage {
+			return e.RawMessage
+		}
+		return errs.Message(e.Code)
+	}
+	var out Vec[byte]
+	i := 0
+	for i < len(tmpl) {
+		if i+2 < len(tmpl) && tmpl[i] == '{' && tmpl[i+1] == '{' && tmpl[i+2] == '{' {
+			end := i + 3
+			for end+2 < len(tmpl) && !(tmpl[end] == '}' && tmpl[end+1] == '}' && tmpl[end+2] == '}') {
+				end++
+			}
+			if end+2 < len(tmpl) {
+				field := tmpl[i+3 : end]
+				s := it.fieldText(e, field, true)
+				out = append(out, []const byte(s)...)
+				i = end + 3
+				continue
+			}
+		}
+		if i+1 < len(tmpl) && tmpl[i] == '{' && tmpl[i+1] == '{' {
+			end := i + 2
+			for end+1 < len(tmpl) && !(tmpl[end] == '}' && tmpl[end+1] == '}') {
+				end++
+			}
+			if end+1 < len(tmpl) {
+				field := tmpl[i+2 : end]
+				s := it.fieldText(e, field, false)
+				out = append(out, []const byte(s)...)
+				i = end + 2
+				continue
+			}
+		}
+		out = append(out, tmpl[i])
+		i++
+	}
+	return string(out[:])
+}
+
+// withMessage returns a copy of err with Message populated from errs.
+func (it *Interp) withMessage(err error) error {
+	e := asEvalErr(err)
+	if e == nil {
+		return err
+	}
+	msg := it.messageFor(e)
+	if msg == e.Message {
+		return err
+	}
+	ne := copyError(e)
+	ne.Message = msg
+	return new(ne)
+}
+
+func (it *const Interp) memError() error {
+	return new(Error{Code: "U1002", Message: errs.Message("U1002")})
+}
+
+func (it *const Interp) checkBudget(extra int64) error {
+	if extra < 0 {
+		extra = 0
+	}
+	if it.store.UsedBytes() > it.store.Limit() || extra > it.store.Limit()-it.store.UsedBytes() {
+		return it.memError()
+	}
+	return nil
+}
+
+func appendCheckedRaw(out *Vec[byte], data []const byte, limit, used int64) error {
+	if len(data) == 0 {
+		return nil
+	}
+	extra := int64(len(*out)) + int64(len(data))
+	if used > limit || extra > limit-used {
+		return new(Error{Code: "U1002", Message: errs.Message("U1002")})
+	}
+	*out = append(*out, data...)
+	return nil
+}
+
+func (it *const Interp) appendChecked(out *Vec[byte], data []const byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	return appendCheckedRaw(out, data, it.store.Limit(), it.store.UsedBytes())
+}
+// wrapStoreError converts a value.Store error into an evaluation error.
+func (it *const Interp) wrapStoreError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if e := asEvalErr(err); e != nil {
+		return err
+	}
+	if ve := errors.As[value.Error](err); ve != nil {
+		if ve.Code == value.CodeLimit || ve.Code == value.CodeDepth {
+			return new(Error{Code: ve.Code, Message: errs.Message(ve.Code)})
+		}
+		return new(Error{Code: ve.Code, Message: ve.Message})
+	}
+	return err
+}
+
+func errValueJSON(v parser.ErrValue) string {
+	switch v.Kind {
+	case 1:
+		return jsonQuote(v.Str)
+	case 2:
+		var st value.Store = value.NewStore(1)
+		var out Vec[byte]
+		value.AppendNumber(&st, value.FromFloat(v.Num), &out)
+		return string(out[:])
+	case 3:
+		if v.Bool {
+			return "true"
+		}
+		return "false"
+	case 4:
+		return "null"
+	case 5:
+		return "{}"
+	default:
+		return "undefined"
+	}
+}
+
+func errValueRaw(v parser.ErrValue) string {
+	if v.Kind == 1 {
+		return v.Str
+	}
+	if v.Kind == 0 {
+		return "undefined"
+	}
+	return errValueJSON(v)
+}
+
+// parserErrMessage fills a parser error's reference message template.
+func parserErrMessage(pe *const parser.Error) string {
+	tmpl, ok := errs.Lookup(pe.Code)
+	if !ok {
+		return pe.Code
+	}
+	var out Vec[byte]
+	i := 0
+	for i < len(tmpl) {
+		if i+2 < len(tmpl) && tmpl[i] == '{' && tmpl[i+1] == '{' && tmpl[i+2] == '{' {
+			end := i + 3
+			for end+2 < len(tmpl) && !(tmpl[end] == '}' && tmpl[end+1] == '}' && tmpl[end+2] == '}') {
+				end++
+			}
+			if end+2 < len(tmpl) {
+				field := tmpl[i+3 : end]
+				var s string
+				if field == "token" {
+					s = errValueRaw(pe.Token)
+				} else if field == "value" {
+					s = errValueRaw(pe.Value)
+				}
+				out = append(out, []const byte(s)...)
+				i = end + 3
+				continue
+			}
+		}
+		if i+1 < len(tmpl) && tmpl[i] == '{' && tmpl[i+1] == '{' {
+			end := i + 2
+			for end+1 < len(tmpl) && !(tmpl[end] == '}' && tmpl[end+1] == '}') {
+				end++
+			}
+			if end+1 < len(tmpl) {
+				field := tmpl[i+2 : end]
+				var s string
+				if field == "token" {
+					s = errValueJSON(pe.Token)
+				} else if field == "value" {
+					s = errValueJSON(pe.Value)
+				}
+				out = append(out, []const byte(s)...)
+				i = end + 2
+				continue
+			}
+		}
+		out = append(out, tmpl[i])
+		i++
+	}
+	if len(out) == 0 {
+		return pe.Code
+	}
+	return string(out[:])
+}

@@ -1,0 +1,144 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// tupleCopy starts a builder containing a shallow copy of tuple's members.
+func (it *Interp) tupleCopy(src value.Val) (value.ObjBuilder, error) {
+	b := it.store.NewObj()
+	switch x := src.(type) {
+	case value.Obj:
+		n := it.store.ObjLenAt(x)
+		for i := 0; i < n; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			if err := b.AddStr(it.store, e.Key, e.Val); err != nil {
+				return move b, it.wrapStoreError(err)
+			}
+		}
+	default:
+	}
+	return move b, nil
+}
+
+func (it *Interp) tupleSet(b *value.ObjBuilder, key string, val value.Val) error {
+	if err := b.Add(it.store, []const byte(key), val); err != nil {
+		return it.wrapStoreError(err)
+	}
+	return nil
+}
+
+func (it *Interp) tupleSetBytes(b *value.ObjBuilder, key []const byte, val value.Val) error {
+	if err := b.Add(it.store, key, val); err != nil {
+		return it.wrapStoreError(err)
+	}
+	return nil
+}
+
+// tupleSetAt sets the "@" member without storing the key again.
+func (it *Interp) tupleSetAt(b *value.ObjBuilder, val value.Val) error {
+	if err := b.AddStr(it.store, it.atKey, val); err != nil {
+		return it.wrapStoreError(err)
+	}
+	return nil
+}
+
+func (it *Interp) tupleGet(v value.Val, key string) (value.Val, bool) {
+	return it.store.ObjGet(v, []const byte(key))
+}
+
+// frameFromTuple creates a frame parent containing a binding for each tuple
+// property. Tuple keys are variable names or labels.
+func (it *Interp) frameFromTuple(parent uint32, tuple value.Val) uint32 {
+	fr := it.newFrame(parent)
+	switch x := tuple.(type) {
+	case value.Obj:
+		n := it.store.ObjLenAt(x)
+		for i := 0; i < n; i++ {
+			e := it.store.ObjEntryAt(x, i)
+			sym := it.internSymStr(e.Key)
+			it.bindSym(fr, sym, e.Val)
+		}
+	default:
+	}
+	return fr
+}
+
+// copyTupleBuild copies all entries of src into a fresh builder; returns an
+// empty builder when src is not an object.
+func (it *Interp) tupleBuilder(src value.Val) (value.ObjBuilder, error) {
+	return it.tupleCopy(src)
+}
+
+// putTuple commits a tuple builder.
+func (it *Interp) putTuple(b *value.ObjBuilder) (value.Val, error) {
+	v, err := it.store.PutObj(b)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return v, nil
+}
+
+// makeTupleOne creates a tuple object {"@": item} optionally with index.
+func (it *Interp) makeTupleOne(item value.Val) (value.Val, error) {
+	b := it.store.NewObj()
+	if err := it.tupleSetAt(&b, item); err != nil {
+		return value.Val.Undef, err
+	}
+	return it.putTuple(&b)
+}
+
+// copyVal deep clones a value (for $clone/transform), preserving exact
+// numbers and object key order.
+func (it *Interp) cloneVal(v value.Val) (value.Val, error) {
+	switch x := v.(type) {
+	case value.Arr:
+		n := it.store.ArrLenAt(x)
+		var vals Vec[value.Val]
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			c, err := it.cloneVal(it.store.ArrAt(x, i))
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			vals = append(vals, c)
+		}
+		r, err := it.store.PutArr(vals[:], 0)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return r, nil
+	case value.Obj:
+		b := it.store.NewObj()
+		n := it.store.ObjLenAt(x)
+		for i := 0; i < n; i++ {
+			if i&0xFFF == 0 {
+				if err := it.checkTime(); err != nil {
+					return value.Val.Undef, err
+				}
+			}
+			e := it.store.ObjEntryAt(x, i)
+			c, err := it.cloneVal(e.Val)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if err := b.AddStr(it.store, e.Key, c); err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+		}
+		r, err := it.store.PutObj(&b)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		return r, nil
+	default:
+		if m, ok := it.momentOf(v); ok {
+			return it.momentToMaterialized(m)
+		}
+		return v, nil
+	}
+}

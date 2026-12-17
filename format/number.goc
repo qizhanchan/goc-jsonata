@@ -1,0 +1,808 @@
+package format
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+type numProps struct {
+	decSep     Vec[rune]
+	decSepR    rune
+	groupSep   Vec[rune]
+	groupSepR  rune
+	expSep     Vec[rune]
+	expSepR    rune
+	infinity   Vec[rune]
+	minus      Vec[rune]
+	minusR     rune
+	nan        Vec[rune]
+	percent    Vec[rune]
+	percentR   rune
+	perMille   Vec[rune]
+	perMilleR  rune
+	zeroDigit  Vec[rune]
+	zeroR      rune
+	digit      Vec[rune]
+	digitR     rune
+	patSep     Vec[rune]
+	patSepR    rune
+}
+
+func optRunes(field string, def string) Vec[rune] {
+	s := field
+	if s == "" {
+		s = def
+	}
+	return bytesToRunes([]const byte(s))
+}
+
+func firstRune(rs []const rune) rune {
+	if len(rs) == 0 {
+		return 0
+	}
+	return rs[0]
+}
+
+func buildNumProps(opts *const NumberOptions) numProps {
+	o := *opts
+	var p numProps
+	p.decSep = optRunes(o.DecimalSeparator, ".")
+	p.decSepR = firstRune(p.decSep[:])
+	p.groupSep = optRunes(o.GroupingSeparator, ",")
+	p.groupSepR = firstRune(p.groupSep[:])
+	p.expSep = optRunes(o.ExponentSeparator, "e")
+	p.expSepR = firstRune(p.expSep[:])
+	p.infinity = optRunes(o.Infinity, "Infinity")
+	p.minus = optRunes(o.MinusSign, "-")
+	p.minusR = firstRune(p.minus[:])
+	p.nan = optRunes(o.NaN, "NaN")
+	p.percent = optRunes(o.Percent, "%")
+	p.percentR = firstRune(p.percent[:])
+	p.perMille = optRunes(o.PerMille, "\u2030")
+	p.perMilleR = firstRune(p.perMille[:])
+	p.zeroDigit = optRunes(o.ZeroDigit, "0")
+	p.zeroR = firstRune(p.zeroDigit[:])
+	p.digit = optRunes(o.Digit, "#")
+	p.digitR = firstRune(p.digit[:])
+	p.patSep = optRunes(o.PatternSeparator, ";")
+	p.patSepR = firstRune(p.patSep[:])
+	return p
+}
+
+func isDigitFamily(r rune, zeroR rune) bool {
+	return r >= zeroR && r <= zeroR+9
+}
+
+func isActiveNumChar(r rune, pr *const numProps) bool {
+	if isDigitFamily(r, pr.zeroR) {
+		return true
+	}
+	return r == pr.decSepR || r == pr.expSepR || r == pr.groupSepR || r == pr.digitR || r == pr.patSepR
+}
+
+type NumPart struct {
+	prefix         Vec[rune]
+	suffix         Vec[rune]
+	activePart     Vec[rune]
+	mantissaPart   Vec[rune]
+	exponentPart   Vec[rune]
+	integerPart    Vec[rune]
+	fractionalPart Vec[rune]
+	subpicture     Vec[rune]
+	hasExponent    bool
+}
+
+type SplitSlice struct {
+	off int
+	n   int
+}
+
+func splitPicture(pic []const rune, sep rune) Vec[SplitSlice] {
+	var out Vec[SplitSlice]
+	start := 0
+	for i := 0; i < len(pic); i++ {
+		if pic[i] == sep {
+			out = append(out, SplitSlice{off: start, n: i - start})
+			start = i + 1
+		}
+	}
+	out = append(out, SplitSlice{off: start, n: len(pic) - start})
+	return out
+}
+
+func splitParts(sub []const rune, pr *const numProps) NumPart {
+	var parts NumPart
+	parts.subpicture = copyRunes(sub)
+	prefixEnd := 0
+	found := false
+	for i := 0; i < len(sub); i++ {
+		if isActiveNumChar(sub[i], pr) && sub[i] != pr.expSepR {
+			prefixEnd = i
+			found = true
+			break
+		}
+	}
+	if !found {
+		prefixEnd = len(sub)
+	}
+	// Reference returns "" when no active character is found; prefix loop
+	// returns substring(0, ii) at the first active char, else "".
+	if !found {
+		prefixEnd = 0
+	}
+	prefix := sub[0:prefixEnd]
+	suffixStart := len(sub)
+	foundSuffix := false
+	for i := len(sub) - 1; i >= 0; i-- {
+		if isActiveNumChar(sub[i], pr) && sub[i] != pr.expSepR {
+			suffixStart = i + 1
+			foundSuffix = true
+			break
+		}
+	}
+	if !foundSuffix {
+		suffixStart = len(sub)
+	}
+	suffix := sub[suffixStart:len(sub)]
+	activePart := sub[prefixEnd : len(sub)-len(suffix)]
+	parts.prefix = copyRunes(prefix)
+	parts.suffix = copyRunes(suffix)
+	parts.activePart = copyRunes(activePart)
+
+	expPos := indexRuneFrom(sub, pr.expSepR, len(prefix))
+	var mantissa []const rune
+	var exponent []const rune
+	if expPos == -1 || expPos > len(sub)-len(suffix) {
+		parts.hasExponent = false
+		mantissa = activePart
+	} else {
+		parts.hasExponent = true
+		// Ported literally from the reference: exponentPosition is an index in
+		// the whole subpicture, applied with substring's clamping to activePart.
+		mantissa = subClamped(activePart, 0, expPos)
+		exponent = subClamped(activePart, expPos+1, len(activePart))
+	}
+	parts.mantissaPart = copyRunes(mantissa)
+	parts.exponentPart = copyRunes(exponent)
+	decPos := indexRune(mantissa, pr.decSepR)
+	if decPos == -1 {
+		parts.integerPart = copyRunes(mantissa)
+		parts.fractionalPart = copyRunes(suffix)
+	} else {
+		parts.integerPart = copyRunes(subClamped(mantissa, 0, decPos))
+		parts.fractionalPart = copyRunes(subClamped(mantissa, decPos+1, len(mantissa)))
+	}
+	return parts
+}
+
+func countDigitFamily(s []const rune, zeroR rune) int {
+	c := 0
+	for i := 0; i < len(s); i++ {
+		if isDigitFamily(s[i], zeroR) {
+			c++
+		}
+	}
+	return c
+}
+
+func validateParts(parts *const NumPart, pr *const numProps) string {
+	err := ""
+	sub := parts.subpicture[:]
+	decSep := pr.decSepR
+	decPos := indexRune(sub, decSep)
+	if decPos != lastIndexRune(sub, decSep) {
+		err = "D3081"
+	}
+	if indexSeq(sub, pr.percent[:]) != lastIndexSeq(sub, pr.percent[:]) {
+		err = "D3082"
+	}
+	if indexSeq(sub, pr.perMille[:]) != lastIndexSeq(sub, pr.perMille[:]) {
+		err = "D3083"
+	}
+	if indexSeq(sub, pr.percent[:]) != -1 && indexSeq(sub, pr.perMille[:]) != -1 {
+		err = "D3084"
+	}
+	valid := false
+	for i := 0; i < len(parts.mantissaPart); i++ {
+		ch := parts.mantissaPart[i]
+		if isDigitFamily(ch, pr.zeroR) || ch == pr.digitR {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		err = "D3085"
+	}
+	// Every character of activePart must be an active character.
+	badActive := false
+	for i := 0; i < len(parts.activePart); i++ {
+		if !isActiveNumChar(parts.activePart[i], pr) {
+			badActive = true
+			break
+		}
+	}
+	if badActive {
+		err = "D3086"
+	}
+	if decPos != -1 {
+		before := false
+		after := false
+		if decPos-1 >= 0 && decPos-1 < len(sub) && sub[decPos-1] == pr.groupSepR {
+			before = true
+		}
+		if decPos+1 < len(sub) && sub[decPos+1] == pr.groupSepR {
+			after = true
+		}
+		if before || after {
+			err = "D3087"
+		}
+	} else if len(parts.integerPart) > 0 && parts.integerPart[len(parts.integerPart)-1] == pr.groupSepR {
+		err = "D3088"
+	}
+	// grouping-separator grouping-separator
+	doubleGroup := false
+	for i := 0; i+1 < len(sub); i++ {
+		if sub[i] == pr.groupSepR && sub[i+1] == pr.groupSepR {
+			doubleGroup = true
+			break
+		}
+	}
+	if doubleGroup {
+		err = "D3089"
+	}
+	optPos := indexRune(parts.integerPart[:], pr.digitR)
+	if optPos != -1 {
+		if countDigitFamily(parts.integerPart[0:optPos], pr.zeroR) > 0 {
+			err = "D3090"
+		}
+	}
+	optPos = lastIndexRune(parts.fractionalPart[:], pr.digitR)
+	if optPos != -1 {
+		if countDigitFamily(parts.fractionalPart[optPos:], pr.zeroR) > 0 {
+			err = "D3091"
+		}
+	}
+	expExists := parts.hasExponent
+	if expExists && len(parts.exponentPart) > 0 && (indexSeq(sub, pr.percent[:]) != -1 || indexSeq(sub, pr.perMille[:]) != -1) {
+		err = "D3092"
+	}
+	if expExists {
+		badExp := len(parts.exponentPart) == 0
+		if !badExp {
+			for i := 0; i < len(parts.exponentPart); i++ {
+				if !isDigitFamily(parts.exponentPart[i], pr.zeroR) {
+					badExp = true
+					break
+				}
+			}
+		}
+		if badExp {
+			err = "D3093"
+		}
+	}
+	return err
+}
+
+type NumPic struct {
+	intGroups       Vec[int]
+	regularGrouping int
+	minInt          int
+	scalingFactor   int
+	prefix          Vec[rune]
+	fracGroups      Vec[int]
+	minFrac         int
+	maxFrac         int
+	minExp          int
+	suffix          Vec[rune]
+	picture         Vec[rune]
+}
+
+func copyInts(s []const int) Vec[int] {
+	var out Vec[int]
+	out = append(out, s...)
+	return out
+}
+
+func cloneNumPic(p *const NumPic) NumPic {
+	var q NumPic
+	q.intGroups = copyInts(p.intGroups[:])
+	q.regularGrouping = p.regularGrouping
+	q.minInt = p.minInt
+	q.scalingFactor = p.scalingFactor
+	q.prefix = copyRunes(p.prefix[:])
+	q.fracGroups = copyInts(p.fracGroups[:])
+	q.minFrac = p.minFrac
+	q.maxFrac = p.maxFrac
+	q.minExp = p.minExp
+	q.suffix = copyRunes(p.suffix[:])
+	q.picture = copyRunes(p.picture[:])
+	return q
+}
+
+func gcdInt(a, b int) int {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	if a < 0 {
+		a = -a
+	}
+	return a
+}
+
+func containsInt(s []const int, v int) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == v {
+			return true
+		}
+	}
+	return false
+}
+
+func regularRepeat(indexes []const int) int {
+	if len(indexes) == 0 {
+		return 0
+	}
+	factor := indexes[0]
+	maxPos := indexes[0]
+	for i := 1; i < len(indexes); i++ {
+		factor = gcdInt(factor, indexes[i])
+		if indexes[i] > maxPos {
+			maxPos = indexes[i]
+		}
+	}
+	if factor <= 0 {
+		return 0
+	}
+	present := make(Vec[byte], maxPos+1)
+	for i := 0; i < len(indexes); i++ {
+		if indexes[i] >= 0 && indexes[i] <= maxPos {
+			present[indexes[i]] = 1
+		}
+	}
+	for i := 1; i <= len(indexes); i++ {
+		if i > maxPos/factor {
+			return 0
+		}
+		pos := i * factor
+		if present[pos] == 0 {
+			return 0
+		}
+	}
+	return factor
+}
+
+func groupingPositionsReal(parts *const NumPart, part []const rune, toLeft bool, pr *const numProps) Vec[int] {
+	var positions Vec[int]
+	// Prefix counts make every substring count O(1); the reference's repeated
+	// substring scans are quadratic on long pictures.
+	prefix := make(Vec[int], len(part)+1)
+	acc := 0
+	for i := 0; i < len(part); i++ {
+		if isDigitFamily(part[i], pr.zeroR) || part[i] == pr.digitR {
+			acc++
+		}
+		prefix[i+1] = acc
+	}
+	total := acc
+	gp := indexRune(part, pr.groupSepR)
+	for gp != -1 {
+		// The reference reuses indexes found in integerPart on the fractional
+		// part; JavaScript's slice clamps out-of-range indexes, so clamp too.
+		idx := gp
+		if idx < 0 {
+			idx = 0
+		}
+		if idx > len(part) {
+			idx = len(part)
+		}
+		count := 0
+		if toLeft {
+			count = prefix[idx]
+		} else {
+			count = total - prefix[idx]
+		}
+		positions = append(positions, count)
+		gp = indexRuneFrom(parts.integerPart[:], pr.groupSepR, gp+1)
+	}
+	return positions
+}
+
+func analyseParts(parts *const NumPart, pr *const numProps) NumPic {
+	var pic NumPic
+	pic.prefix = copyRunes(parts.prefix[:])
+	pic.suffix = copyRunes(parts.suffix[:])
+	pic.picture = copyRunes(parts.subpicture[:])
+	intGroupPositions := groupingPositionsReal(parts, parts.integerPart[:], false, pr)
+	pic.intGroups = move intGroupPositions
+	pic.regularGrouping = regularRepeat(pic.intGroups[:])
+	fracGroupPositions := groupingPositionsReal(parts, parts.fractionalPart[:], true, pr)
+	pic.fracGroups = move fracGroupPositions
+
+	minInt := countDigitFamily(parts.integerPart[:], pr.zeroR)
+	pic.scalingFactor = minInt
+	minFrac := countDigitFamily(parts.fractionalPart[:], pr.zeroR)
+	maxFrac := minFrac
+	for i := 0; i < len(parts.fractionalPart); i++ {
+		if parts.fractionalPart[i] == pr.digitR {
+			maxFrac++
+		}
+	}
+	exponentPresent := parts.hasExponent
+	if minInt == 0 && maxFrac == 0 {
+		if exponentPresent {
+			minFrac = 1
+			maxFrac = 1
+		} else {
+			minInt = 1
+		}
+	}
+	if exponentPresent && minInt == 0 && containsRune(parts.integerPart[:], pr.digitR) {
+		minInt = 1
+	}
+	if minInt == 0 && minFrac == 0 {
+		minFrac = 1
+	}
+	minExp := 0
+	if exponentPresent {
+		minExp = countDigitFamily(parts.exponentPart[:], pr.zeroR)
+	}
+	pic.minInt = minInt
+	pic.minFrac = minFrac
+	pic.maxFrac = maxFrac
+	pic.minExp = minExp
+	return pic
+}
+
+func appendRuneRepeat(dst *Vec[rune], r rune, n int) bool {
+	if n <= 0 {
+		return true
+	}
+	if n > maxFormatChars {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		*dst = append(*dst, r)
+	}
+	return true
+}
+
+func mapDigitsToFamily(ascii []const byte, zeroR rune) Vec[rune] {
+	var out Vec[rune]
+	out = make(Vec[rune], 0, len(ascii))
+	for i := 0; i < len(ascii); i++ {
+		c := ascii[i]
+		if c >= '0' && c <= '9' {
+			out = append(out, zeroR+rune(c-'0'))
+		} else {
+			out = append(out, rune(c))
+		}
+	}
+	return out
+}
+
+func replaceFirstRune(s []const rune, target rune, repl []const rune) Vec[rune] {
+	pos := indexRune(s, target)
+	var out Vec[rune]
+	if pos == -1 {
+		out = append(out, s...)
+		return out
+	}
+	out = append(out, s[0:pos]...)
+	out = append(out, repl...)
+	out = append(out, s[pos+1:]...)
+	return out
+}
+
+// FormatNumber implements XPath F&O fn:format-number (JSONata
+// $formatNumber). opts may be nil for the defaults.
+func FormatNumber(s *const value.Store, v value.Val, picture []const byte, opts *const NumberOptions) (Vec[byte], error) {
+	var empty Vec[byte]
+	pr := buildNumProps(opts)
+	picRunes := bytesToRunes(picture)
+	subs := splitPicture(picRunes[:], pr.patSepR)
+	if len(subs) > 2 {
+		return move empty, errCode("D3080")
+	}
+	var parts Vec[NumPart]
+	for i := 0; i < len(subs); i++ {
+		sl := subs[i]
+		sub := picRunes[sl.off : sl.off+sl.n]
+		parts = append(parts, splitParts(sub, &pr))
+	}
+	for i := 0; i < len(parts); i++ {
+		code := validateParts(&parts[i], &pr)
+		if code != "" {
+			return move empty, errCode(code)
+		}
+	}
+	var variables Vec[NumPic]
+	for i := 0; i < len(parts); i++ {
+		variables = append(variables, analyseParts(&parts[i], &pr))
+	}
+	if len(variables) == 1 {
+		clone := cloneNumPic(&variables[0])
+		// prefix = minus_sign + prefix
+		var np Vec[rune]
+		np = append(np, pr.minus[:]...)
+		np = append(np, clone.prefix[:]...)
+		clone.prefix = move np
+		variables = append(variables, move clone)
+	}
+
+	dv := decFromVal(s, v)
+	if !dv.ok {
+		return move empty, errCode("D3030")
+	}
+	// Bullet 1: NaN.
+	if dv.nan {
+		out := runesToBytes(pr.nan[:])
+		return move out, nil
+	}
+	// Bullet 2: choose the sub-picture by sign.
+	picIdx := 0
+	if dv.neg {
+		picIdx = 1
+	}
+	// Bullet 3: percent / per-mille scaling.
+	hasPercent := indexSeq(variables[picIdx].picture[:], pr.percent[:]) != -1
+	hasPerMille := indexSeq(variables[picIdx].picture[:], pr.perMille[:]) != -1
+	scaleKind := 0
+	if hasPercent {
+		scaleKind = 100
+	} else if hasPerMille {
+		scaleKind = 1000
+	}
+	var adjusted DecVal
+	switch x := v.(type) {
+	case value.Num:
+		adj := x
+		if scaleKind == 100 {
+			adj = x * 100
+		} else if scaleKind == 1000 {
+			adj = x * 1000
+		}
+		// Bullet 4: non-finite after adjustment.
+		if math.IsInf(adj, 0) || math.IsNaN(adj) {
+			var outR Vec[rune]
+			outR = append(outR, variables[picIdx].prefix[:]...)
+			outR = append(outR, pr.infinity[:]...)
+			outR = append(outR, variables[picIdx].suffix[:]...)
+			out := runesToBytes(outR[:])
+			return move out, nil
+		}
+		adjusted = decFromFloat(adj)
+		if !adjusted.ok {
+			return move empty, errCode("D1001")
+		}
+	case value.Int, value.Big:
+		if dv.inf != 0 {
+			var outR Vec[rune]
+			outR = append(outR, variables[picIdx].prefix[:]...)
+			outR = append(outR, pr.infinity[:]...)
+			outR = append(outR, variables[picIdx].suffix[:]...)
+			out := runesToBytes(outR[:])
+			return move out, nil
+		}
+		power := int64(0)
+		if scaleKind == 100 {
+			power = 2
+		} else if scaleKind == 1000 {
+			power = 3
+		}
+		sc, ok := decScale(dv.dec, power)
+		if !ok {
+			return move empty, errCode("D1001")
+		}
+		adjusted.dec = move sc
+		adjusted.ok = true
+		adjusted.zero = adjusted.dec.digits[0] == '0'
+	default:
+		return move empty, errCode("D3030")
+	}
+	if dv.inf != 0 {
+		var outR Vec[rune]
+		outR = append(outR, variables[picIdx].prefix[:]...)
+		outR = append(outR, pr.infinity[:]...)
+		outR = append(outR, variables[picIdx].suffix[:]...)
+		out := runesToBytes(outR[:])
+		return move out, nil
+	}
+	// Bullet 5: mantissa and exponent.
+	mantissa := copyDec(adjusted.dec)
+	hasExp := variables[picIdx].minExp != 0
+	var exponent int64 = 0
+	if hasExp {
+		if mantissa.digits[0] == '0' {
+			exponent = 0
+		} else {
+			// len(digits) + exponent - scalingFactor, with overflow guard.
+			if mantissa.exponent > 3000000000000000000 {
+				return move empty, errCode("D1001")
+			}
+			exponent = int64(len(mantissa.digits)) + mantissa.exponent - int64(variables[picIdx].scalingFactor)
+		}
+		mantissa.exponent -= exponent
+	}
+	// Bullet 6: round.
+	rounded, roundOK := roundDec(mantissa, int64(variables[picIdx].maxFrac))
+	if !roundOK {
+		return move empty, errCode("D1001")
+	}
+	if hasExp && rounded.digits[0] != '0' && int64(len(rounded.digits))+rounded.exponent > int64(variables[picIdx].scalingFactor) {
+		reDec := copyDec(rounded)
+		reDec.exponent -= 1
+		rounded2, ok2 := roundDec(reDec, int64(variables[picIdx].maxFrac))
+		if !ok2 {
+			return move empty, errCode("D1001")
+		}
+		rounded = move rounded2
+		if exponent >= 3000000000000000000 {
+			return move empty, errCode("D1001")
+		}
+		exponent += 1
+	}
+	// Bullet 7: make string.
+	var ascii Vec[byte]
+	if !decToString(rounded, int64(variables[picIdx].maxFrac), &ascii) {
+		return move empty, errCode("D1001")
+	}
+	stringValue := mapDigitsToFamily(ascii[:], pr.zeroR)
+	decPosSep := indexRune(stringValue[:], '.')
+	if decPosSep == -1 {
+		stringValue = append(stringValue, pr.decSep[:]...)
+	} else {
+		// Replace the first '.' with the decimal separator.
+		var nv Vec[rune]
+		nv = append(nv, stringValue[0:decPosSep]...)
+		nv = append(nv, pr.decSep[:]...)
+		nv = append(nv, stringValue[decPosSep+1:]...)
+		stringValue = move nv
+	}
+	// Trim leading and trailing zero digits.
+	tStart := 0
+	tEnd := len(stringValue)
+	for tStart < tEnd && stringValue[tStart] == pr.zeroR {
+		tStart++
+	}
+	for tEnd > tStart && stringValue[tEnd-1] == pr.zeroR {
+		tEnd--
+	}
+	if tStart > 0 || tEnd < len(stringValue) {
+		var tv Vec[rune]
+		tv = append(tv, stringValue[tStart:tEnd]...)
+		stringValue = move tv
+	}
+	// Bullets 8 & 9: pad.
+	decPos := indexRune(stringValue[:], pr.decSepR)
+	padLeft := variables[picIdx].minInt - decPos
+	padRight := variables[picIdx].minFrac - (len(stringValue) - decPos - 1)
+	if padLeft > 0 {
+		var padded Vec[rune]
+		if !appendRuneRepeat(&padded, pr.zeroR, padLeft) {
+			return move empty, errCode("D1001")
+		}
+		padded = append(padded, stringValue[:]...)
+		stringValue = move padded
+	}
+	if padRight > 0 {
+		if !appendRuneRepeat(&stringValue, pr.zeroR, padRight) {
+			return move empty, errCode("D1001")
+		}
+	}
+	decPos = indexRune(stringValue[:], pr.decSepR)
+	// Bullet 10: grouping separators in the integer part.
+	if variables[picIdx].regularGrouping > 0 {
+		step := variables[picIdx].regularGrouping
+		if decPos > 1 && step > 0 {
+			var grouped Vec[rune]
+			for i := 0; i < len(stringValue); i++ {
+				if i > 0 && i < decPos && (decPos-i)%step == 0 {
+					grouped = append(grouped, pr.groupSep[:]...)
+				}
+				grouped = append(grouped, stringValue[i])
+			}
+			stringValue = move grouped
+		}
+	} else {
+		positions := variables[picIdx].intGroups[:]
+		simDec := decPos
+		usedLinear := false
+		if len(pr.groupSep) == 1 {
+			var cuts Vec[int]
+			valid := true
+			for i := 0; i < len(positions); i++ {
+				pos := positions[i]
+				if simDec > pos {
+					cut := simDec - pos
+					if cut < len(cuts) || cut > len(stringValue)+len(cuts) {
+						valid = false
+						break
+					}
+					if len(cuts) > 0 && cut <= cuts[len(cuts)-1] {
+						valid = false
+						break
+					}
+					cuts = append(cuts, cut)
+					simDec++
+				}
+			}
+			if valid {
+				var grouped Vec[rune]
+				origIdx := 0
+				origLen := len(stringValue)
+				for j := 0; j < len(cuts); j++ {
+					target := cuts[j] - j
+					if target < origIdx || target > origLen {
+						valid = false
+						break
+					}
+					if target > origIdx {
+						grouped = append(grouped, stringValue[origIdx:target]...)
+						origIdx = target
+					}
+					grouped = append(grouped, pr.groupSep[0])
+				}
+				if valid {
+					if origIdx < origLen {
+						grouped = append(grouped, stringValue[origIdx:]...)
+					}
+					stringValue = move grouped
+					usedLinear = true
+				}
+			}
+		}
+		if !usedLinear {
+			for i := 0; i < len(positions); i++ {
+				pos := positions[i]
+				if decPos > pos {
+					insertRunes(&stringValue, decPos-pos, pr.groupSep[:])
+					decPos++
+				}
+			}
+		}
+	}
+	// Bullet 11: grouping separators in the fractional part.
+	decPos = indexRune(stringValue[:], pr.decSepR)
+	for i := 0; i < len(variables[picIdx].fracGroups); i++ {
+		pos := variables[picIdx].fracGroups[i]
+		insertRunes(&stringValue, pos+decPos+1, pr.groupSep[:])
+	}
+	// Bullet 12: remove a trailing decimal separator.
+	decPos = indexRune(stringValue[:], pr.decSepR)
+	if decPos >= 0 && decPos == len(stringValue)-1 {
+		stringValue.Truncate(len(stringValue) - 1)
+	}
+	// Bullet 13: exponent.
+	if hasExp {
+		absExp := exponent
+		if absExp < 0 {
+			absExp = -absExp
+		}
+		var eb Vec[byte]
+		eb = strconv.AppendInt(eb, absExp, 10)
+		stringExponent := mapDigitsToFamily(eb[:], pr.zeroR)
+		padLeftExp := variables[picIdx].minExp - len(stringExponent)
+		if padLeftExp > 0 {
+			var padded Vec[rune]
+			if !appendRuneRepeat(&padded, pr.zeroR, padLeftExp) {
+				return move empty, errCode("D1001")
+			}
+			padded = append(padded, stringExponent[:]...)
+			stringExponent = move padded
+		}
+		stringValue = append(stringValue, pr.expSep[:]...)
+		if exponent < 0 {
+			stringValue = append(stringValue, pr.minus[:]...)
+		}
+		stringValue = append(stringValue, stringExponent[:]...)
+	}
+	// Bullet 14: prefix and suffix.
+	var outR Vec[rune]
+	outR = append(outR, variables[picIdx].prefix[:]...)
+	outR = append(outR, stringValue[:]...)
+	outR = append(outR, variables[picIdx].suffix[:]...)
+	out := runesToBytes(outR[:])
+	return move out, nil
+}

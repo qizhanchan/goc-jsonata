@@ -1,0 +1,94 @@
+package parser
+
+import "github.com/qizhanchan/goc-jsonata/value"
+
+// ErrValue is a JSON value used in parser error fields (token / value).
+// Kind: 0 absent, 1 string, 2 number, 3 bool, 4 null.
+type ErrValue struct {
+	Kind uint8
+	Str  string
+	Num  float64
+	Bool bool
+}
+
+func noVal() ErrValue {
+	return ErrValue{Kind: 0}
+}
+
+func strVal(s string) ErrValue {
+	return ErrValue{Kind: 1, Str: s}
+}
+
+func numVal(f float64) ErrValue {
+	return ErrValue{Kind: 2, Num: f}
+}
+
+func boolVal(b bool) ErrValue {
+	return ErrValue{Kind: 3, Bool: b}
+}
+
+func nullVal() ErrValue {
+	return ErrValue{Kind: 4}
+}
+
+// Error is the parser error shape from docs/design.md:
+// {code, position, token, value}. Position/token/value may be absent.
+type Error struct {
+	Code        string
+	Position    int
+	HasPosition bool
+	Token       ErrValue
+	Value       ErrValue
+	Offset      int
+}
+
+func (e *const Error) Error() string {
+	s := e.Code
+	if e.Token.Kind == 1 {
+		s += ": token " + e.Token.Str
+	}
+	return s
+}
+
+func newError(code string, pos int, hasPos bool, tok ErrValue, val ErrValue) error {
+	return new(Error{Code: code, Position: pos, HasPosition: hasPos, Token: tok, Value: val})
+}
+
+func (p *const Parser) nodeErrValue(id NodeId) ErrValue {
+	if id == NoNode || int(id) >= len(p.Prog.Nodes) {
+		return noVal()
+	}
+	n := p.Prog.Nodes[int(id)]
+	switch n.Kind() {
+	case TName, TVariable, TString, TOperator, TBinary, TUnary,
+		TTemplate, TWildcard, TDescendant, TFunction, TPartial:
+		return strVal(p.Prog.StrText(n.Value))
+	case TNumber:
+		return numVal(value.ToFloat(&p.Prog.Text, p.Prog.NumValue(&n)))
+	case TValue:
+		switch n.ValKind() {
+		case 1:
+			return boolVal(false)
+		case 2:
+			return boolVal(true)
+		default:
+			return nullVal()
+		}
+	case TRegex:
+		return ErrValue{Kind: 5}
+	case TEnd:
+		return strVal("(end)")
+	default:
+		if n.Value.Len > 0 {
+			return strVal(p.Prog.StrText(n.Value))
+		}
+		return noVal()
+	}
+}
+
+func (p *Parser) failCode(code string, pos int, hasPos bool, tok ErrValue, val ErrValue) NodeId {
+	if p.Err == nil {
+		p.Err = newError(code, pos, hasPos, tok, val)
+	}
+	return NoNode
+}

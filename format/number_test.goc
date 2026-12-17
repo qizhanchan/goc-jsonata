@@ -1,0 +1,233 @@
+package format
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+type numberGolden struct {
+	K string            `json:"k"`
+	V string            `json:"v"`
+	P string            `json:"p"`
+	S string            `json:"s"`
+	O map[string]string `json:"o"`
+	R string            `json:"r"`
+	E string            `json:"e"`
+	U bool              `json:"u"`
+}
+
+func parseGoldenVal(t *testing.T, s *value.Store, text string) value.Val {
+	t.Helper()
+	if text == "NaN" {
+		return value.Val.Num(math.NaN())
+	}
+	if text == "Infinity" {
+		return value.Val.Num(math.Inf(1))
+	}
+	if text == "-Infinity" {
+		return value.Val.Num(math.Inf(-1))
+	}
+	v, err, ok := value.ParseNumberWithError(s, []const byte(text))
+	if err != nil || !ok {
+		t.Fatalf("ParseNumber(%q) failed: %v", text, err)
+	}
+	return v
+}
+
+func goldenValString(t *testing.T, s *const value.Store, v value.Val) string {
+	t.Helper()
+	switch x := v.(type) {
+	case value.Num:
+		if math.IsNaN(x) {
+			return "NaN"
+		}
+		if math.IsInf(x, 1) {
+			return "Infinity"
+		}
+		if math.IsInf(x, -1) {
+			return "-Infinity"
+		}
+	case value.Int:
+		return strconv.FormatInt(x, 10)
+	case value.Big:
+		return string(s.Bytes(x))
+	case value.Str:
+		return string(s.Bytes(x))
+	default:
+	}
+	var out Vec[byte]
+	value.AppendNumber(s, v, &out)
+	return string(out[:])
+}
+
+func TestNumberGoldenJSONL(t *testing.T) {
+	data, err := os.ReadFileString("testdata/numbers.jsonl")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	lines := strings.Split(data, "\n")
+	total := 0
+	counts := map[string]int{}
+	failures := 0
+	for ln, line := range lines {
+		if len(line) == 0 {
+			continue
+		}
+		var tc numberGolden
+		if jerr := json.Unmarshal([]const byte(line), &tc); jerr != nil {
+			t.Fatalf("line %d: bad JSON: %v", ln+1, jerr)
+		}
+		total++
+		counts[tc.K]++
+		var s value.Store
+		s = value.NewStore(0)
+		switch tc.K {
+		case "fn":
+			v := parseGoldenVal(t, &s, tc.V)
+			opts := DefaultNumberOptions()
+			for key := range tc.O {
+				val := tc.O[key]
+				switch key {
+				case "decimal-separator":
+					opts.DecimalSeparator = val
+				case "grouping-separator":
+					opts.GroupingSeparator = val
+				case "exponent-separator":
+					opts.ExponentSeparator = val
+				case "infinity":
+					opts.Infinity = val
+				case "minus-sign":
+					opts.MinusSign = val
+				case "NaN":
+					opts.NaN = val
+				case "percent":
+					opts.Percent = val
+				case "per-mille":
+					opts.PerMille = val
+				case "zero-digit":
+					opts.ZeroDigit = val
+				case "digit":
+					opts.Digit = val
+				case "pattern-separator":
+					opts.PatternSeparator = val
+				}
+			}
+			res, ferr := FormatNumber(&s, v, []const byte(tc.P), &opts)
+			if tc.E != "" {
+				if ferr == nil {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: formatNumber(%s, %q): got %q, want error %s", ln+1, tc.V, tc.P, string(res[:]), tc.E)
+					}
+				} else {
+					e := errorCode(ferr)
+					if e != tc.E {
+						failures++
+						if failures <= 40 {
+							t.Errorf("line %d: formatNumber(%s, %q): error %s, want %s", ln+1, tc.V, tc.P, e, tc.E)
+						}
+					}
+				}
+				continue
+			}
+			if ferr != nil {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: formatNumber(%s, %q): error %v, want %q", ln+1, tc.V, tc.P, ferr, tc.R)
+				}
+				continue
+			}
+			if string(res[:]) != tc.R {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: formatNumber(%s, %q, opts=%v): got %q, want %q", ln+1, tc.V, tc.P, tc.O, string(res[:]), tc.R)
+				}
+			}
+		case "fi":
+			v := parseGoldenVal(t, &s, tc.V)
+			res, ferr := FormatInteger(&s, v, []const byte(tc.P))
+			if tc.E != "" {
+				if ferr == nil {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: formatInteger(%s, %q): got %q, want error %s", ln+1, tc.V, tc.P, string(res[:]), tc.E)
+					}
+				} else if errorCode(ferr) != tc.E {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: formatInteger(%s, %q): error %s, want %s", ln+1, tc.V, tc.P, errorCode(ferr), tc.E)
+					}
+				}
+				continue
+			}
+			if ferr != nil {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: formatInteger(%s, %q): error %v, want %q", ln+1, tc.V, tc.P, ferr, tc.R)
+				}
+				continue
+			}
+			if string(res[:]) != tc.R {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: formatInteger(%s, %q): got %q, want %q", ln+1, tc.V, tc.P, string(res[:]), tc.R)
+				}
+			}
+		case "pi":
+			v, ferr := ParseInteger(&s, []const byte(tc.S), []const byte(tc.P))
+			if tc.E != "" {
+				if ferr == nil {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: parseInteger(%q, %q): got %v, want error %s", ln+1, tc.S, tc.P, v, tc.E)
+					}
+				} else if errorCode(ferr) != tc.E {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: parseInteger(%q, %q): error %s, want %s", ln+1, tc.S, tc.P, errorCode(ferr), tc.E)
+					}
+				}
+				continue
+			}
+			if ferr != nil {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: parseInteger(%q, %q): error %v, want %q", ln+1, tc.S, tc.P, ferr, tc.R)
+				}
+				continue
+			}
+			got := goldenValString(t, &s, v)
+			if got != tc.R {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: parseInteger(%q, %q): got %q, want %q", ln+1, tc.S, tc.P, got, tc.R)
+				}
+			}
+		}
+	}
+	t.Logf("number golden: total %d, fn=%d fi=%d pi=%d failures=%d", total, counts["fn"], counts["fi"], counts["pi"], failures)
+	if counts["fn"] < 3000 {
+		t.Errorf("formatNumber golden has only %d cases", counts["fn"])
+	}
+	if failures > 40 {
+		t.Errorf("... and %d more failures", failures-40)
+	}
+}
+
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	e := errors.As[Error](err)
+	if e != nil {
+		return e.Code
+	}
+	return err.Error()
+}

@@ -1,0 +1,1127 @@
+package parser
+
+import (
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// OpId identifies a parser symbol from the reference parser's symbol_table.
+type OpId uint32
+
+const (
+	OpNone OpId = iota
+	OpEnd
+	OpNameSym
+	OpLiteral
+	OpRegexSym
+	OpTemplateSym
+	OpTemplateTextSym
+	OpTemplateEndSym
+	OpTemplate
+	OpTemplateText
+	OpTemplateEnd
+	OpDot
+	OpLBracket
+	OpRBracket
+	OpLBrace
+	OpRBrace
+	OpLParen
+	OpRParen
+	OpComma
+	OpAt
+	OpHash
+	OpSemi
+	OpColon
+	OpQuestion
+	OpPlus
+	OpMinus
+	OpStar
+	OpSlash
+	OpPercent
+	OpPipe
+	OpEq
+	OpLt
+	OpGt
+	OpCaret
+	OpStarStar
+	OpDotDot
+	OpColonEq
+	OpNotEq
+	OpLtEq
+	OpGtEq
+	OpTildeGt
+	OpQuestionColon
+	OpQuestionQuestion
+	OpAnd
+	OpOr
+	OpIn
+	OpAmp
+)
+
+// MaxExprDepth bounds parser recursion; deeper expressions fail with U1003.
+const MaxExprDepth = 1000
+
+// CurToken is the current lexical token and its raw AST node.
+type CurToken struct {
+	Sym     OpId
+	Node    NodeId
+	Pos     int
+	Value   value.Str
+	Num     value.Val
+	ValKind uint8
+}
+
+// Parser holds one parse's mutable state.
+type Parser struct {
+	Prog  Program
+	Err   error
+	End   value.Str
+	Depth int
+	ProcDepth int
+
+	LexSrc       Vec[uint16]
+	LexPos       int
+	LexTemplates Vec[LexTemplate]
+	Cur          CurToken
+
+	SymMap map[string]uint32
+
+	AncestorLabel int
+	AncestorIndex int
+	Ancestry     Vec[NodeId]
+}
+
+func opFromName(s string) OpId {
+	switch s {
+	case ".":
+		return OpDot
+	case "[":
+		return OpLBracket
+	case "]":
+		return OpRBracket
+	case "{":
+		return OpLBrace
+	case "}":
+		return OpRBrace
+	case "(":
+		return OpLParen
+	case ")":
+		return OpRParen
+	case ",":
+		return OpComma
+	case "@":
+		return OpAt
+	case "#":
+		return OpHash
+	case ";":
+		return OpSemi
+	case ":":
+		return OpColon
+	case "?":
+		return OpQuestion
+	case "+":
+		return OpPlus
+	case "-":
+		return OpMinus
+	case "*":
+		return OpStar
+	case "/":
+		return OpSlash
+	case "%":
+		return OpPercent
+	case "|":
+		return OpPipe
+	case "=":
+		return OpEq
+	case "<":
+		return OpLt
+	case ">":
+		return OpGt
+	case "^":
+		return OpCaret
+	case "**":
+		return OpStarStar
+	case "..":
+		return OpDotDot
+	case ":=":
+		return OpColonEq
+	case "!=":
+		return OpNotEq
+	case "<=":
+		return OpLtEq
+	case ">=":
+		return OpGtEq
+	case "~>":
+		return OpTildeGt
+	case "?:":
+		return OpQuestionColon
+	case "??":
+		return OpQuestionQuestion
+	case "&":
+		return OpAmp
+	case "and":
+		return OpAnd
+	case "or":
+		return OpOr
+	case "in":
+		return OpIn
+	default:
+		return OpNone
+	}
+}
+
+func opDisplay(sym OpId) string {
+	switch sym {
+	case OpEnd:
+		return "(end)"
+	case OpNameSym:
+		return "(name)"
+	case OpLiteral:
+		return "(literal)"
+	case OpRegexSym:
+		return "(regex)"
+	case OpRParen:
+		return ")"
+	case OpRBracket:
+		return "]"
+	case OpRBrace:
+		return "}"
+	case OpComma:
+		return ","
+	case OpSemi:
+		return ";"
+	case OpColon:
+		return ":"
+	case OpLParen:
+		return "("
+	case OpPipe:
+		return "|"
+	default:
+		return ""
+	}
+}
+
+func opLbp(sym OpId) int {
+	switch sym {
+	case OpDot:
+		return 75
+	case OpLBracket, OpLParen, OpAt, OpHash:
+		return 80
+	case OpLBrace:
+		return 70
+	case OpPlus, OpMinus:
+		return 50
+	case OpAmp:
+		return 50
+	case OpStar, OpSlash, OpPercent:
+		return 60
+	case OpEq, OpLt, OpGt, OpNotEq, OpLtEq, OpGtEq, OpTildeGt, OpIn:
+		return 40
+	case OpAnd:
+		return 30
+	case OpOr:
+		return 25
+	case OpQuestionColon, OpQuestionQuestion, OpCaret:
+		return 40
+	case OpQuestion:
+		return 20
+	case OpColonEq:
+		return 10
+	default:
+		return 0
+	}
+}
+
+func isStartsOperand(s string) bool {
+	return s == "-" || s == "(" || s == "[" || s == "{" || s == "|"
+}
+
+func (p *Parser) addLiteralText(s string) value.Str {
+	h, ok := p.addTextBytes([]const byte(s))
+	if !ok {
+		return value.Str{}
+	}
+	return h
+}
+
+func (p *Parser) currentNode() Node {
+	return p.Prog.node(p.Cur.Node)
+}
+
+func (p *Parser) failAdvanceMatch(expected OpId) NodeId {
+	if p.Err != nil {
+		return NoNode
+	}
+	code := "S0202"
+	val := strVal(opDisplay(expected))
+	if p.Cur.Sym == OpEnd {
+		code = "S0203"
+	}
+	tok := p.nodeErrValue(p.Cur.Node)
+	pos := p.Cur.Pos
+	return p.failCode(code, pos, true, tok, val)
+}
+
+func (p *Parser) advance(expect OpId, infix bool) NodeId {
+	if p.Err != nil {
+		return NoNode
+	}
+	if expect != OpNone && p.Cur.Sym != expect {
+		return p.failAdvanceMatch(expect)
+	}
+	tok, ok := p.lexNext(infix)
+	if p.Err != nil {
+		return NoNode
+	}
+	if !ok {
+		// End of input.
+		n := newNode(TEnd, len(p.LexSrc))
+		n.Value = p.End
+		id := p.Prog.addNode(n)
+		p.Cur = CurToken{Sym: OpEnd, Node: id, Pos: len(p.LexSrc), Value: p.End}
+		return id
+	}
+	sym := OpNone
+	nodeType := TError
+	switch tok.Kind {
+	case TkName:
+		sym = OpNameSym
+		nodeType = TName
+	case TkVariable:
+		sym = OpNameSym
+		nodeType = TVariable
+	case TkOperator:
+		sym = opFromName(p.Prog.StrText(tok.Value))
+		if sym == OpNone {
+			return p.failCode("S0204", tok.Pos, true, strVal(p.Prog.StrText(tok.Value)), noVal())
+		}
+		nodeType = TOperator
+	case TkString:
+		sym = OpLiteral
+		nodeType = TString
+	case TkNumber:
+		sym = OpLiteral
+		nodeType = TNumber
+	case TkValue:
+		sym = OpLiteral
+		nodeType = TValue
+	case TkRegex:
+		sym = OpRegexSym
+		nodeType = TRegex
+	case TkTemplate:
+		sym = OpTemplate
+		nodeType = TTemplate
+	case TkTemplateText:
+		sym = OpTemplateText
+		nodeType = TTemplateText
+	case TkTemplateEnd:
+		sym = OpTemplateEnd
+		nodeType = TTemplateEnd
+	default:
+		return p.failCode("S0205", tok.Pos, true, strVal(p.Prog.StrText(tok.Value)), noVal())
+	}
+	n := newNode(nodeType, tok.Pos)
+	n.Value = tok.Value
+	if nodeType == TNumber {
+		p.Prog.SetNumValue(&n, tok.Num)
+	}
+	n.SetValKind(tok.ValKind)
+	if tok.Kind == TkRegex && tok.Flags.Len != 0 {
+		p.Prog.SetNodeRegexFlags(&n, tok.Flags)
+	}
+	id := p.Prog.addNode(n)
+	p.Cur = CurToken{Sym: sym, Node: id, Pos: tok.Pos, Value: tok.Value, Num: tok.Num, ValKind: tok.ValKind}
+	return id
+}
+
+func (p *Parser) expression(rbp int) NodeId {
+	if p.Err != nil {
+		return NoNode
+	}
+	if p.Depth >= MaxExprDepth {
+		pos := p.Cur.Pos
+		return p.failCode("U1003", pos, true, noVal(), noVal())
+	}
+	p.Depth++
+	res := p.expressionBody(rbp)
+	p.Depth--
+	return res
+}
+
+func (p *Parser) expressionBody(rbp int) NodeId {
+	if p.Err != nil {
+		return NoNode
+	}
+	t := p.Cur
+	tn := p.Prog.node(t.Node)
+	starts := false
+	if tn.Kind() == TOperator {
+		starts = isStartsOperand(p.Prog.StrText(tn.Value))
+	}
+	p.advance(OpNone, !starts)
+	if p.Err != nil {
+		return NoNode
+	}
+	left := p.nud(t)
+	if p.Err != nil {
+		return NoNode
+	}
+	for rbp < opLbp(p.Cur.Sym) {
+		t = p.Cur
+		p.advance(OpNone, false)
+		if p.Err != nil {
+			return NoNode
+		}
+		left = p.led(t, left)
+		if p.Err != nil {
+			return NoNode
+		}
+	}
+	return left
+}
+
+func (p *Parser) baseNudError(node NodeId) NodeId {
+	n := p.Prog.node(node)
+	tok := p.nodeErrValue(node)
+	return p.failCode("S0211", int(n.Position()), n.Position() != NoPos, tok, noVal())
+}
+
+func (p *Parser) nud(t CurToken) NodeId {
+	node := t.Node
+	switch t.Sym {
+	case OpNameSym, OpLiteral, OpRegexSym, OpEnd:
+		return node
+	case OpAnd, OpOr, OpIn:
+		// Terminal use of a keyword as a field name.
+		return node
+	case OpMinus:
+		n := p.Prog.node(node)
+		n.SetKind(TUnary)
+		p.Prog.setNode(node, n)
+		expr := p.expression(70)
+		if p.Err != nil {
+			return NoNode
+		}
+		n = p.Prog.node(node)
+		n.Child0 = expr
+		p.Prog.setNode(node, n)
+		return node
+	case OpLParen:
+		return p.parseBlockParen(node)
+	case OpLBracket:
+		return p.parseArrayCtor(node)
+	case OpLBrace:
+		return p.objectParser(node, false, NoNode)
+	case OpPipe:
+		return p.parseTransform(node)
+	case OpStar:
+		return p.parseWildcardPrefix(node)
+	case OpStarStar:
+		return p.parseDescendantPrefix(node)
+	case OpPercent:
+		return p.parseParentPrefix(node)
+	case OpTemplate:
+		return p.parseTemplate(node)
+	default:
+		return p.baseNudError(node)
+	}
+}
+
+func (p *Parser) led(t CurToken, left NodeId) NodeId {
+	node := t.Node
+	switch t.Sym {
+	case OpDot:
+		return p.binaryDefault(node, left, opLbp(OpDot))
+	case OpPlus:
+		return p.binaryDefault(node, left, opLbp(OpPlus))
+	case OpMinus:
+		return p.binaryDefault(node, left, opLbp(OpMinus))
+	case OpStar:
+		return p.binaryDefault(node, left, opLbp(OpStar))
+	case OpSlash:
+		return p.binaryDefault(node, left, opLbp(OpSlash))
+	case OpPercent:
+		return p.binaryDefault(node, left, opLbp(OpPercent))
+	case OpEq:
+		return p.binaryDefault(node, left, opLbp(OpEq))
+	case OpLt:
+		return p.binaryDefault(node, left, opLbp(OpLt))
+	case OpGt:
+		return p.binaryDefault(node, left, opLbp(OpGt))
+	case OpNotEq:
+		return p.binaryDefault(node, left, opLbp(OpNotEq))
+	case OpLtEq:
+		return p.binaryDefault(node, left, opLbp(OpLtEq))
+	case OpGtEq:
+		return p.binaryDefault(node, left, opLbp(OpGtEq))
+	case OpAmp:
+		return p.binaryDefault(node, left, 50)
+	case OpAnd:
+		return p.binaryDefault(node, left, opLbp(OpAnd))
+	case OpOr:
+		return p.binaryDefault(node, left, opLbp(OpOr))
+	case OpIn:
+		return p.binaryDefault(node, left, opLbp(OpIn))
+	case OpTildeGt:
+		return p.binaryDefault(node, left, opLbp(OpTildeGt))
+	case OpQuestionColon:
+		return p.parseElvisLed(node, left)
+	case OpQuestionQuestion:
+		return p.parseCoalesceLed(node, left)
+	case OpLParen:
+		return p.parseCallLed(node, left)
+	case OpLBracket:
+		return p.parseFilterLed(node, left)
+	case OpLBrace:
+		return p.objectParser(node, true, left)
+	case OpCaret:
+		return p.parseOrderByLed(node, left)
+	case OpColonEq:
+		return p.parseBindLed(node, left)
+	case OpAt:
+		return p.parseAtLed(node, left)
+	case OpHash:
+		return p.parseHashLed(node, left)
+	case OpQuestion:
+		return p.parseTernaryLed(node, left)
+	default:
+		return p.baseLedError(node)
+	}
+}
+
+func (p *Parser) baseLedError(node NodeId) NodeId {
+	n := p.Prog.node(node)
+	return p.failCode("S0211", int(n.Position()), n.Position() != NoPos, p.nodeErrValue(node), noVal())
+}
+
+func (p *Parser) binaryDefault(node NodeId, left NodeId, bp int) NodeId {
+	n := p.Prog.node(node)
+	n.Child0 = left
+	n.SetKind(TBinary)
+	p.Prog.setNode(node, n)
+	rhs := p.expression(bp)
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.Child1 = rhs
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseBlockParen(node NodeId) NodeId {
+	var exprs Vec[NodeId]
+	for p.Cur.Sym != OpRParen {
+		if p.Err != nil {
+			return NoNode
+		}
+		e := p.expression(0)
+		if p.Err != nil {
+			return NoNode
+		}
+		exprs = append(exprs, e)
+		if p.Cur.Sym != OpSemi {
+			break
+		}
+		p.advance(OpSemi, false)
+	}
+	p.advance(OpRParen, true)
+	if p.Err != nil {
+		return NoNode
+	}
+	n := p.Prog.node(node)
+	n.SetKind(TBlock)
+	n.List = p.Prog.addIdList(exprs[:])
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseArrayCtor(node NodeId) NodeId {
+	var a Vec[NodeId]
+	if p.Cur.Sym != OpRBracket {
+		for {
+			if p.Err != nil {
+				return NoNode
+			}
+			item := p.expression(0)
+			if p.Err != nil {
+				return NoNode
+			}
+			if p.Cur.Sym == OpDotDot {
+				cur := p.Cur
+				rangeNode := newNode(TBinary, cur.Pos)
+				rangeNode.Value = cur.Value
+				rangeNode.Child0 = item
+				rid := p.Prog.addNode(rangeNode)
+				p.advance(OpDotDot, false)
+				if p.Err != nil {
+					return NoNode
+				}
+				rhs := p.expression(0)
+				if p.Err != nil {
+					return NoNode
+				}
+				rn := p.Prog.node(rid)
+				rn.Child1 = rhs
+				p.Prog.setNode(rid, rn)
+				item = rid
+			}
+			a = append(a, item)
+			if p.Cur.Sym != OpComma {
+				break
+			}
+			p.advance(OpComma, false)
+		}
+	}
+	p.advance(OpRBracket, true)
+	if p.Err != nil {
+		return NoNode
+	}
+	n := p.Prog.node(node)
+	n.SetKind(TUnary)
+	n.List = p.Prog.addIdList(a[:])
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseTemplate(node NodeId) NodeId {
+	var parts Vec[Part]
+	for {
+		if p.Err != nil {
+			return NoNode
+		}
+		if p.Cur.Sym == OpTemplateText {
+			parts = append(parts, Part{IsText: true, Text: p.Cur.Value, Pos: NoPos})
+			p.advance(OpNone, false)
+		} else if p.Cur.Sym == OpLBrace {
+			bracePos := p.Cur.Pos
+			p.advance(OpNone, false)
+			if p.Err != nil {
+				return NoNode
+			}
+			if p.Cur.Sym != OpRBrace {
+				e := p.expression(0)
+				if p.Err != nil {
+					return NoNode
+				}
+				parts = append(parts, Part{IsText: false, Expr: e, Pos: int32(bracePos)})
+			}
+			p.advance(OpRBrace, false)
+		} else if p.Cur.Sym == OpTemplateEnd {
+			p.advance(OpNone, true)
+			if p.Err != nil {
+				return NoNode
+			}
+			n := p.Prog.node(node)
+			n.SetKind(TTemplate)
+			n.List = p.Prog.addPartList(parts[:])
+			p.Prog.setNode(node, n)
+			return node
+		} else if p.Cur.Sym == OpEnd {
+			// Unterminated template string.
+			n := p.Prog.node(node)
+			closing := "»"
+			if p.Prog.StrText(n.Value) == "<<" {
+				closing = ">>"
+			}
+			pos := p.Cur.Pos
+			return p.failCode("S0107", pos, true, noVal(), strVal(closing))
+		} else {
+			// Recover mode only; without recovery this is unreachable.
+			n := p.Prog.node(node)
+			n.SetKind(TTemplate)
+			n.List = p.Prog.addPartList(parts[:])
+			p.Prog.setNode(node, n)
+			return node
+		}
+	}
+}
+
+func (p *Parser) parseWildcardPrefix(node NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.SetKind(TWildcard)
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseDescendantPrefix(node NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.SetKind(TDescendant)
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseParentPrefix(node NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.SetKind(TParent)
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseTransform(node NodeId) NodeId {
+	pat := p.expression(0)
+	if p.Err != nil {
+		return NoNode
+	}
+	p.advance(OpPipe, false)
+	if p.Err != nil {
+		return NoNode
+	}
+	upd := p.expression(0)
+	if p.Err != nil {
+		return NoNode
+	}
+	del := NoNode
+	if p.Cur.Sym == OpComma {
+		p.advance(OpComma, false)
+		if p.Err != nil {
+			return NoNode
+		}
+		del = p.expression(0)
+		if p.Err != nil {
+			return NoNode
+		}
+	}
+	p.advance(OpPipe, false)
+	if p.Err != nil {
+		return NoNode
+	}
+	n := p.Prog.node(node)
+	n.SetKind(TTransform)
+	n.Child0 = pat
+	n.Child1 = upd
+	n.Child2 = del
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) objectParser(node NodeId, hasLeft bool, left NodeId) NodeId {
+	var pairs Vec[Pair]
+	if p.Cur.Sym != OpRBrace {
+		for {
+			if p.Err != nil {
+				return NoNode
+			}
+			k := p.expression(0)
+			if p.Err != nil {
+				return NoNode
+			}
+			p.advance(OpColon, false)
+			if p.Err != nil {
+				return NoNode
+			}
+			v := p.expression(0)
+			if p.Err != nil {
+				return NoNode
+			}
+			pairs = append(pairs, Pair{Key: k, Val: v})
+			if p.Cur.Sym != OpComma {
+				break
+			}
+			p.advance(OpComma, false)
+		}
+	}
+	p.advance(OpRBrace, true)
+	if p.Err != nil {
+		return NoNode
+	}
+	n := p.Prog.node(node)
+	n.List = p.Prog.addPairList(pairs[:])
+	if !hasLeft {
+		n.SetKind(TUnary)
+	} else {
+		n.SetKind(TBinary)
+		n.Child0 = left
+	}
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseElvisLed(node NodeId, left NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.SetKind(TCondition)
+	n.Child0 = left
+	n.Child1 = left
+	p.Prog.setNode(node, n)
+	els := p.expression(0)
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.Child2 = els
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseCoalesceLed(node NodeId, left NodeId) NodeId {
+	// condition = $exists(left), then = left, else = expression(0)
+	fn := newNode(TFunction, int(NoPos))
+	openP := p.addLiteralText("(")
+	fn.Value = openP
+	var args Vec[NodeId]
+	args = append(args, left)
+	fn.List = p.Prog.addIdList(args[:])
+	proc := newNode(TVariable, int(NoPos))
+	proc.Value = p.addLiteralText("exists")
+	procId := p.Prog.addNode(proc)
+	fn.Child0 = procId
+	fnId := p.Prog.addNode(fn)
+	n := p.Prog.node(node)
+	n.SetKind(TCondition)
+	n.Child0 = fnId
+	n.Child1 = left
+	p.Prog.setNode(node, n)
+	els := p.expression(0)
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.Child2 = els
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseTernaryLed(node NodeId, left NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.SetKind(TCondition)
+	n.Child0 = left
+	p.Prog.setNode(node, n)
+	then := p.expression(0)
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.Child1 = then
+	p.Prog.setNode(node, n)
+	if p.Cur.Sym == OpColon {
+		p.advance(OpColon, false)
+		if p.Err != nil {
+			return NoNode
+		}
+		els := p.expression(0)
+		if p.Err != nil {
+			return NoNode
+		}
+		n = p.Prog.node(node)
+		n.Child2 = els
+		p.Prog.setNode(node, n)
+	}
+	return node
+}
+
+func (p *Parser) parseFilterLed(node NodeId, left NodeId) NodeId {
+	if p.Cur.Sym == OpRBracket {
+		step := left
+		for {
+			sn := p.Prog.node(step)
+			if sn.Kind() == TBinary && p.Prog.StrText(sn.Value) == "[" {
+				step = sn.Child0
+			} else {
+				break
+			}
+		}
+		sn := p.Prog.node(step)
+		sn.Flags |= FlagKeepArray
+		p.Prog.setNode(step, sn)
+		p.advance(OpRBracket, false)
+		return left
+	}
+	n := p.Prog.node(node)
+	n.Child0 = left
+	n.SetKind(TBinary)
+	p.Prog.setNode(node, n)
+	rhs := p.expression(opLbp(OpRBracket))
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.Child1 = rhs
+	p.Prog.setNode(node, n)
+	p.advance(OpRBracket, true)
+	if p.Err != nil {
+		return NoNode
+	}
+	return node
+}
+
+func (p *Parser) parseOrderByLed(node NodeId, left NodeId) NodeId {
+	p.advance(OpLParen, false)
+	if p.Err != nil {
+		return NoNode
+	}
+	var terms Vec[Term]
+	for {
+		if p.Err != nil {
+			return NoNode
+		}
+		desc := false
+		if p.Cur.Sym == OpLt {
+			p.advance(OpLt, false)
+		} else if p.Cur.Sym == OpGt {
+			desc = true
+			p.advance(OpGt, false)
+		}
+		if p.Err != nil {
+			return NoNode
+		}
+		e := p.expression(0)
+		if p.Err != nil {
+			return NoNode
+		}
+		terms = append(terms, Term{Descending: desc, Expr: e})
+		if p.Cur.Sym != OpComma {
+			break
+		}
+		p.advance(OpComma, false)
+	}
+	p.advance(OpRParen, false)
+	if p.Err != nil {
+		return NoNode
+	}
+	n := p.Prog.node(node)
+	n.Child0 = left
+	n.List = p.Prog.addTermList(terms[:])
+	n.SetKind(TBinary)
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseCallLed(node NodeId, left NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.SetKind(TFunction)
+	n.Child0 = left
+	p.Prog.setNode(node, n)
+	var args Vec[NodeId]
+	if p.Cur.Sym != OpRParen {
+		for {
+			if p.Err != nil {
+				return NoNode
+			}
+			cur := p.Prog.node(p.Cur.Node)
+			if cur.Kind() == TOperator && p.Cur.Sym == OpQuestion {
+				n = p.Prog.node(node)
+				n.SetKind(TPartial)
+				p.Prog.setNode(node, n)
+				args = append(args, p.Cur.Node)
+				p.advance(OpQuestion, false)
+			} else {
+				a := p.expression(0)
+				if p.Err != nil {
+					return NoNode
+				}
+				args = append(args, a)
+			}
+			if p.Cur.Sym != OpComma {
+				break
+			}
+			p.advance(OpComma, false)
+		}
+	}
+	p.advance(OpRParen, true)
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.List = p.Prog.addIdList(args[:])
+	p.Prog.setNode(node, n)
+	// Lambda function definition when procedure is name "function" or λ.
+	ln := p.Prog.node(left)
+	isFn := false
+	if ln.Kind() == TName {
+		lv := p.Prog.StrText(ln.Value)
+		isFn = lv == "function" || lv == "λ"
+	}
+	if isFn {
+		alcnt := p.Prog.idListLen(n.List)
+		for i := 0; i < alcnt; i++ {
+			argId := p.Prog.idListAt(n.List, i)
+			an := p.Prog.node(argId)
+			if an.Kind() != TVariable {
+				pos := int(an.Position())
+				return p.failCode("S0208", pos, an.Position() != NoPos, p.nodeErrValue(argId), numVal(float64(i+1)))
+			}
+		}
+		n = p.Prog.node(node)
+		n.SetKind(TLambda)
+		p.Prog.setNode(node, n)
+		if p.Cur.Sym == OpLt {
+			sigPos := p.Cur.Pos
+			var sig Vec[byte]
+			sig = append(sig, '<')
+			depth := 1
+			for depth > 0 && p.Cur.Sym != OpLBrace && p.Cur.Sym != OpEnd {
+				if p.Err != nil {
+					return NoNode
+				}
+				p.advance(OpNone, false)
+				if p.Err != nil {
+					return NoNode
+				}
+				tok := p.Cur
+				if tok.Sym == OpGt {
+					depth--
+				} else if tok.Sym == OpLt {
+					depth++
+				}
+				tn := p.Prog.node(tok.Node)
+				switch tn.Kind() {
+				case TNumber:
+					value.AppendNumber(&p.Prog.Text, tok.Num, &sig)
+				case TValue:
+					switch tok.ValKind {
+					case 1:
+						sig = append(sig, "false"...)
+					case 2:
+						sig = append(sig, "true"...)
+					default:
+						sig = append(sig, "null"...)
+					}
+				case TRegex:
+					sig = append(sig, '/')
+					sig = append(sig, p.Prog.strBytes(tok.Value)...)
+					sig = append(sig, '/')
+					sig = append(sig, p.Prog.strBytes(p.Prog.NodeRegexFlags(&tn))...)
+				default:
+					b := p.Prog.strBytes(tok.Value)
+					for bi := 0; bi < len(b); bi++ {
+						sig = append(sig, b[bi])
+					}
+				}
+			}
+			p.advance(OpGt, false)
+			if p.Err != nil {
+				return NoNode
+			}
+			sigDef, serr, sigOk := parseSignature(sig[:])
+			if !sigOk {
+				p.Err = newError(serr.Code, sigPos+serr.Offset, true, noVal(), strVal(serr.Value))
+				return NoNode
+			}
+			sigStr, ok := p.addTextBytes(sig[:])
+			if !ok {
+				return NoNode
+			}
+			sigId := uint32(len(p.Prog.Sigs))
+			p.Prog.Sigs = append(p.Prog.Sigs, move sigDef)
+			n = p.Prog.node(node)
+			n.Flags |= FlagHasSig
+			p.Prog.SetNodeSig(&n, sigStr)
+			p.Prog.SetNodeSigId(&n, sigId)
+			p.Prog.setNode(node, n)
+		}
+		p.advance(OpLBrace, false)
+		if p.Err != nil {
+			return NoNode
+		}
+		body := p.expression(0)
+		if p.Err != nil {
+			return NoNode
+		}
+		p.advance(OpRBrace, false)
+		if p.Err != nil {
+			return NoNode
+		}
+		n = p.Prog.node(node)
+		n.Child0 = body
+		p.Prog.setNode(node, n)
+	}
+	return node
+}
+
+func (p *Parser) parseBindLed(node NodeId, left NodeId) NodeId {
+	ln := p.Prog.node(left)
+	if ln.Kind() != TVariable {
+		return p.failCode("S0212", int(ln.Position()), ln.Position() != NoPos, p.nodeErrValue(left), noVal())
+	}
+	n := p.Prog.node(node)
+	n.Child0 = left
+	n.SetKind(TBinary)
+	p.Prog.setNode(node, n)
+	rhs := p.expression(opLbp(OpColonEq) - 1)
+	if p.Err != nil {
+		return NoNode
+	}
+	n = p.Prog.node(node)
+	n.Child1 = rhs
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseAtLed(node NodeId, left NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.Child0 = left
+	p.Prog.setNode(node, n)
+	rhs := p.expression(80)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(rhs)
+	if rn.Kind() != TVariable {
+		return p.failCode("S0214", int(rn.Position()), rn.Position() != NoPos, strVal("@"), noVal())
+	}
+	n = p.Prog.node(node)
+	n.Child1 = rhs
+	n.SetKind(TBinary)
+	p.Prog.setNode(node, n)
+	return node
+}
+
+func (p *Parser) parseHashLed(node NodeId, left NodeId) NodeId {
+	n := p.Prog.node(node)
+	n.Child0 = left
+	p.Prog.setNode(node, n)
+	rhs := p.expression(80)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(rhs)
+	if rn.Kind() != TVariable {
+		return p.failCode("S0214", int(rn.Position()), rn.Position() != NoPos, strVal("#"), noVal())
+	}
+	n = p.Prog.node(node)
+	n.Child1 = rhs
+	n.SetKind(TBinary)
+	p.Prog.setNode(node, n)
+	return node
+}
+
+// Parse compiles one JSONata expression to its processed AST.
+func Parse(src []const byte) (Program, error) {
+	var p Parser
+	p.Prog.Text = value.NewStore(0)
+	p.SymMap = make(map[string]uint32)
+	p.LexSrc = sourceToUTF16(src)
+	endText, endOk := p.addTextBytes([]const byte("(end)"))
+	if !endOk {
+		return move p.Prog, p.Err
+	}
+	p.End = endText
+	// advance() at the start: node is not yet defined, but there is no id check.
+	p.Cur = CurToken{Sym: OpNone, Node: NoNode, Pos: 0}
+	p.advance(OpNone, false)
+	if p.Err != nil {
+		return move p.Prog, p.Err
+	}
+	root := p.expression(0)
+	if p.Err != nil {
+		return move p.Prog, p.Err
+	}
+	if p.Cur.Sym != OpEnd {
+		curNode := p.Cur.Node
+		p.failCode("S0201", p.Cur.Pos, true, p.nodeErrValue(curNode), noVal())
+		return move p.Prog, p.Err
+	}
+	final := p.processAST(root)
+	if p.Err != nil {
+		return move p.Prog, p.Err
+	}
+	fn := p.Prog.node(final)
+	if fn.Kind() == TParent || p.Prog.NodeSeeking(&fn) != NoList {
+		code := "S0217"
+		typ := nodeTypeName(fn.Kind())
+		pos := int(fn.Position())
+		p.failCode(code, pos, fn.Position() != NoPos, strVal(typ), noVal())
+		return move p.Prog, p.Err
+	}
+	p.Prog.Root = final
+	return move p.Prog, nil
+}

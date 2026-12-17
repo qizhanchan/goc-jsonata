@@ -1,0 +1,42 @@
+package format
+
+import "testing"
+
+// markLiteral finds the same places as comparing at every position, for texts
+// with much repetition.
+func TestMarkLiteral(t *testing.T) {
+	x := uint64(88172645463325252)
+	next := func(n int) int {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		return int(x % uint64(n))
+	}
+	found := 0
+	for round := 0; round < 20000; round++ {
+		var text, literal Vec[rune]
+		n, m := 1+next(40), 1+next(8)
+		period := 1 + next(4)
+		for i := 0; i < n; i++ {
+			text = append(text, rune('a'+(i%period+next(6)/5)%3))
+		}
+		at := next(n)
+		for i := 0; i < m; i++ {
+			literal = append(literal, text[(at+i)%n])
+		}
+		flags := make(Vec[byte], n+1)
+		markLiteral(literal[:], text[:], flags[:])
+		for pos := 0; pos <= n; pos++ {
+			want := startsWithRunes(text[:], pos, literal[:])
+			if want {
+				found++
+			}
+			if (flags[pos] == memoLiteral) != want {
+				t.Fatalf("%s in %s at %d", string(literal[:]), string(text[:]), pos)
+			}
+		}
+	}
+	if found < 10000 {
+		t.Errorf("only %d matches tested", found)
+	}
+}

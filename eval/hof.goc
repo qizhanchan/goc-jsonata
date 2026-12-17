@@ -1,0 +1,298 @@
+package eval
+
+import "github.com/qizhanchan/goc-jsonata/value"
+
+func (it *Interp) hofFuncArgs(fn value.Val, a1, a2, a3 value.Val, dst *smallVals) {
+	dst.reset()
+	dst.add(a1)
+	arity := it.getArity(fn)
+	if arity >= 2 {
+		dst.add(a2)
+	}
+	if arity >= 3 {
+		dst.add(a3)
+	}
+}
+
+func (it *Interp) hofApply(fn value.Val, args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	return it.apply(fn, args, input, env, "", false, 0, false)
+}
+
+func (it *Interp) fnMap(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	arr := argAt(args, 0)
+	if isUndef(arr) {
+		return value.Val.Undef, nil
+	}
+	fn := argAt(args, 1)
+	base := len(it.vals)
+	var fa smallVals
+	cnt := it.store.ArrLen(arr)
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		entry := it.store.ArrGet(arr, i)
+		it.hofFuncArgs(fn, entry, value.Val.Int(int64(i)), arr, &fa)
+		res, err := it.hofApply(fn, fa.slice(), input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !isUndef(res) {
+			it.pushVal(res)
+		}
+	}
+	return it.putVals(base, value.FlagSequence)
+}
+
+func (it *Interp) fnFilter(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	arr := argAt(args, 0)
+	if isUndef(arr) {
+		return value.Val.Undef, nil
+	}
+	fn := argAt(args, 1)
+	base := len(it.vals)
+	var fa smallVals
+	cnt := it.store.ArrLen(arr)
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		entry := it.store.ArrGet(arr, i)
+		it.hofFuncArgs(fn, entry, value.Val.Int(int64(i)), arr, &fa)
+		rb := it.beginRollback()
+		res, err := it.hofApply(fn, fa.slice(), input, env)
+		if err != nil {
+			it.endRollback(rb, false)
+			return value.Val.Undef, err
+		}
+		truth, err := it.booleanValue(res)
+		if err != nil {
+			it.endRollback(rb, false)
+			return value.Val.Undef, err
+		}
+		it.endRollback(rb, true)
+		if truth {
+			it.pushVal(entry)
+		}
+	}
+	return it.putVals(base, value.FlagSequence)
+}
+
+func (it *Interp) fnSingle(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	arr := argAt(args, 0)
+	if isUndef(arr) {
+		return value.Val.Undef, nil
+	}
+	fn := argAt(args, 1)
+	hasFound := false
+	result := value.Val.Undef
+	cnt := it.store.ArrLen(arr)
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		entry := it.store.ArrGet(arr, i)
+		positive := true
+		if !isUndef(fn) {
+			var fa smallVals
+			it.hofFuncArgs(fn, entry, value.Val.Int(int64(i)), arr, &fa)
+			rb := it.beginRollback()
+			res, err := it.hofApply(fn, fa.slice(), input, env)
+			if err != nil {
+				it.endRollback(rb, false)
+				return value.Val.Undef, err
+			}
+			truth, err := it.booleanValue(res)
+			if err != nil {
+				it.endRollback(rb, false)
+				return value.Val.Undef, err
+			}
+			it.endRollback(rb, true)
+			positive = truth
+		}
+		if positive {
+			if !hasFound {
+				result = entry
+				hasFound = true
+			} else {
+				return value.Val.Undef, new(Error{Code: "D3138", Index: i, HasIndex: true})
+			}
+		}
+	}
+	if !hasFound {
+		return value.Val.Undef, new(Error{Code: "D3139"})
+	}
+	return result, nil
+}
+
+func (it *Interp) fnReduce(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	seq := argAt(args, 0)
+	if isUndef(seq) {
+		return value.Val.Undef, nil
+	}
+	fn := argAt(args, 1)
+	init := argAt(args, 2)
+	arity := it.getArity(fn)
+	if arity < 2 {
+		return value.Val.Undef, new(Error{Code: "D3050", Index: 1, HasIndex: true})
+	}
+	cnt := it.store.ArrLen(seq)
+	result := value.Val.Undef
+	index := 0
+	if isUndef(init) && cnt > 0 {
+		result = it.store.ArrGet(seq, 0)
+		index = 1
+	} else {
+		result = init
+		index = 0
+	}
+	for index < cnt {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		var fargs smallVals
+		fargs.add(result)
+		fargs.add(it.store.ArrGet(seq, index))
+		if arity >= 3 {
+			fargs.add(value.Val.Int(int64(index)))
+		}
+		if arity >= 4 {
+			fargs.add(seq)
+		}
+		res, err := it.hofApply(fn, fargs.slice(), input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		result = res
+		index++
+	}
+	return result, nil
+}
+
+func (it *Interp) fnEach(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	obj := argAt(args, 0)
+	if !isObjVal(obj) {
+		return it.putSeq([]const value.Val{})
+	}
+	fn := argAt(args, 1)
+	base := len(it.vals)
+	var fa smallVals
+	oi, _ := valObjIdxOf(obj)
+	cnt := it.store.ObjLenAt(oi)
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		e := it.store.ObjEntryAt(oi, i)
+		it.hofFuncArgs(fn, e.Val, value.Val.Str(e.Key), obj, &fa)
+		res, err := it.hofApply(fn, fa.slice(), input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !isUndef(res) {
+			it.pushVal(res)
+		}
+	}
+	return it.putVals(base, value.FlagSequence)
+}
+
+func (it *Interp) fnSift(args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	obj := argAt(args, 0)
+	if !isObjVal(obj) {
+		return value.Val.Undef, nil
+	}
+	fn := argAt(args, 1)
+	b := it.store.NewObj()
+	oi, _ := valObjIdxOf(obj)
+	cnt := it.store.ObjLenAt(oi)
+	for i := 0; i < cnt; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		e := it.store.ObjEntryAt(oi, i)
+		var fa smallVals
+		it.hofFuncArgs(fn, e.Val, value.Val.Str(e.Key), obj, &fa)
+		if isUndef(fn) {
+			continue
+		}
+		rb := it.beginRollback()
+		res, err := it.hofApply(fn, fa.slice(), input, env)
+		if err != nil {
+			it.endRollback(rb, false)
+			return value.Val.Undef, err
+		}
+		truth, err := it.booleanValue(res)
+		if err != nil {
+			it.endRollback(rb, false)
+			return value.Val.Undef, err
+		}
+		it.endRollback(rb, true)
+		if truth {
+			if err := b.AddStr(it.store, e.Key, e.Val); err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+		}
+	}
+	if b.Len() == 0 {
+		return value.Val.Undef, nil
+	}
+	rv, err := it.store.PutObj(&b)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}
+
+func (it *Interp) fnZip(args []const value.Val) (value.Val, error) {
+	if len(args) == 0 {
+		return value.Val.Undef, new(Error{Code: "T0410"})
+	}
+	minLen := -1
+	for i := 0; i < len(args); i++ {
+		l := 0
+		if it.isArr(args[i]) {
+			l = it.store.ArrLen(args[i])
+		}
+		if minLen < 0 || l < minLen {
+			minLen = l
+		}
+	}
+	if minLen < 0 {
+		minLen = 0
+	}
+	var result Vec[value.Val]
+	for i := 0; i < minLen; i++ {
+		if i&0xFFF == 0 {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			if err := it.checkBudget(int64(i+1) * 16 * int64(len(args))); err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		var tuple Vec[value.Val]
+		for j := 0; j < len(args); j++ {
+			tuple = append(tuple, it.store.ArrGet(args[j], i))
+		}
+		tv, err := it.store.PutArr(tuple[:], 0)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		result = append(result, tv)
+	}
+	rv, err := it.store.PutArr(result[:], 0)
+	if err != nil {
+		return value.Val.Undef, it.wrapStoreError(err)
+	}
+	return rv, nil
+}

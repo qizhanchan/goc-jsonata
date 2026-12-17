@@ -1,0 +1,19 @@
+package eval
+
+import (
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func TestTrimBuffer(t *testing.T) {
+	small := make(Vec[value.Val], 10)
+	value.TrimBuffer(&small)
+	big := make(Vec[value.Val], 1<<20)
+	value.TrimBuffer(&big)
+	var none Vec[int64]
+	value.TrimBuffer(&none)
+	if len(small) != 0 || cap(small) == 0 || len(big) != 0 || cap(big) != 0 || len(none) != 0 {
+		t.Errorf("small %d/%d big %d/%d", len(small), cap(small), len(big), cap(big))
+	}
+}

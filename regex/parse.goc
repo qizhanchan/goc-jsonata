@@ -1,0 +1,972 @@
+package regex
+
+// AST node kinds.
+const (
+	nkEmpty uint8 = 0
+	nkChar  uint8 = 1
+	nkAny   uint8 = 2
+	nkClass uint8 = 3
+	nkAssert uint8 = 4
+	nkBackref uint8 = 5
+	nkConcat uint8 = 6
+	nkAlt    uint8 = 7
+	nkGroup  uint8 = 8
+	nkLook   uint8 = 9
+	nkQuant  uint8 = 10
+)
+
+// Assertion kinds.
+const (
+	assertStart uint8 = 0
+	assertEnd   uint8 = 1
+	assertWordB uint8 = 2
+	assertNotWordB uint8 = 3
+)
+
+// Class item kinds.
+const (
+	ciRange   uint8 = 0
+	ciDigit   uint8 = 1
+	ciNotDigit uint8 = 2
+	ciSpace   uint8 = 3
+	ciNotSpace uint8 = 4
+	ciWord    uint8 = 5
+	ciNotWord uint8 = 6
+)
+
+type Node struct {
+	kind   uint8
+	r      rune
+	cls    int
+	akind  uint8
+	g      int
+	off    int
+	n      int
+	child  int
+	qmin   int
+	qmax   int // -1 means unbounded
+	greedy bool
+	neg    bool
+	behind bool
+}
+
+type ClassItem struct {
+	kind uint8
+	lo   rune
+	hi   rune
+}
+
+type Class struct {
+	neg   bool
+	items Vec[ClassItem]
+}
+
+type Parser struct {
+	src    Vec[byte]
+	i      int
+	nodes  Vec[Node]
+	kids   Vec[int]
+	classes Vec[Class]
+	ngroups int
+	totalGroups int
+	names  map[string]int
+	depth  int
+	flags  Flags
+	err    error
+	root   int
+}
+
+const maxParseDepth = 200
+
+func (p *Parser) setErr(msg string) {
+	if p.err == nil {
+		p.err = errAt(msg, p.i)
+	}
+}
+
+func (p *Parser) addNode(n Node) int {
+	p.nodes = append(p.nodes, n)
+	return len(p.nodes) - 1
+}
+
+func (p *Parser) peek() byte {
+	if p.i < len(p.src) {
+		return p.src[p.i]
+	}
+	return 0
+}
+
+func (p *Parser) atEnd() bool {
+	return p.i >= len(p.src)
+}
+
+func (p *Parser) nextRune() rune {
+	if p.i >= len(p.src) {
+		return 0xFFFD
+	}
+	r, size := wf8Decode(p.src, p.i)
+	p.i += size
+	return r
+}
+
+func isHexDigit(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+func hexVal(c byte) int {
+	if '0' <= c && c <= '9' {
+		return int(c - '0')
+	}
+	if 'a' <= c && c <= 'f' {
+		return int(c-'a') + 10
+	}
+	return int(c-'A') + 10
+}
+
+func (p *Parser) readHex(n int) (rune, bool) {
+	if p.i+n > len(p.src) {
+		return 0, false
+	}
+	v := 0
+	for k := 0; k < n; k++ {
+		c := p.src[p.i+k]
+		if !isHexDigit(c) {
+			return 0, false
+		}
+		v = v*16 + hexVal(c)
+	}
+	p.i += n
+	return rune(v), true
+}
+
+func isAsciiLetter(c byte) bool {
+	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+}
+
+func isAsciiDigit(c byte) bool {
+	return '0' <= c && c <= '9'
+}
+
+func isWordByte(c byte) bool {
+	return isAsciiLetter(c) || isAsciiDigit(c) || c == '_'
+}
+
+// parseEscapeRune parses the escape after a backslash outside a character
+// class. It returns the code point for a single-character escape, or a
+// negative value for a class escape / assertion / backreference handled by
+// the caller. The special return codes are:
+//   -1: \d  -2: \D  -3: \s  -4: \S  -5: \w  -6: \W
+//   -7: \b  -8: \B  -9: backreference (number in *outNum)
+//   -10: named backreference (\k<name>)
+func (p *Parser) parseEscapeRune(outNum *int, inClass bool) rune {
+	if p.atEnd() {
+		p.setErr("\\ at end of pattern")
+		return 0
+	}
+	c := p.src[p.i]
+	p.i++
+	switch c {
+	case 'd':
+		return -1
+	case 'D':
+		return -2
+	case 's':
+		return -3
+	case 'S':
+		return -4
+	case 'w':
+		return -5
+	case 'W':
+		return -6
+	case 'b':
+		return -7
+	case 'B':
+		return -8
+	case 't':
+		return 0x09
+	case 'n':
+		return 0x0A
+	case 'v':
+		return 0x0B
+	case 'f':
+		return 0x0C
+	case 'r':
+		return 0x0D
+	case 'c':
+		if !p.atEnd() && isAsciiLetter(p.src[p.i]) {
+			ch := p.src[p.i]
+			p.i++
+			if ch >= 'a' && ch <= 'z' {
+				return rune(ch - 'a' + 1)
+			}
+			return rune(ch - 'A' + 1)
+		}
+		// Non-u: identity escape of c.
+		if p.flags.unicode {
+			p.setErr("invalid \\c escape")
+			return 0
+		}
+		return 'c'
+	case 'x':
+		if p.i+2 <= len(p.src) && isHexDigit(p.src[p.i]) && isHexDigit(p.src[p.i+1]) {
+			v := hexVal(p.src[p.i])*16 + hexVal(p.src[p.i+1])
+			p.i += 2
+			return rune(v)
+		}
+		if p.flags.unicode {
+			p.setErr("invalid \\x escape")
+			return 0
+		}
+		return 'x'
+	case 'u':
+		if p.flags.unicode && p.i < len(p.src) && p.src[p.i] == '{' {
+			p.i++
+			v := 0
+			digits := 0
+			for p.i < len(p.src) && p.src[p.i] != '}' {
+				if !isHexDigit(p.src[p.i]) {
+					p.setErr("invalid \\u{} escape")
+					return 0
+				}
+				v = v*16 + hexVal(p.src[p.i])
+				if v > 0x10FFFF {
+					p.setErr("code point out of range in \\u{} escape")
+					return 0
+				}
+				digits++
+				p.i++
+			}
+			if digits == 0 || p.i >= len(p.src) || p.src[p.i] != '}' {
+				p.setErr("invalid \\u{} escape")
+				return 0
+			}
+			p.i++
+			return rune(v)
+		}
+		if p.i+4 <= len(p.src) && isHexDigit(p.src[p.i]) && isHexDigit(p.src[p.i+1]) && isHexDigit(p.src[p.i+2]) && isHexDigit(p.src[p.i+3]) {
+			v := hexVal(p.src[p.i])*4096 + hexVal(p.src[p.i+1])*256 + hexVal(p.src[p.i+2])*16 + hexVal(p.src[p.i+3])
+			p.i += 4
+			// Combine a surrogate pair written with two \\u escapes when not
+			// in unicode mode, matching how JavaScript treats the string.
+			if !p.flags.unicode && v >= 0xD800 && v <= 0xDBFF && p.i+6 <= len(p.src) && p.src[p.i] == '\\' && p.src[p.i+1] == 'u' {
+				save := p.i
+				p.i += 2
+				lo, ok := p.readHex(4)
+				if ok && lo >= 0xDC00 && lo <= 0xDFFF {
+					return rune(0x10000 + (v-0xD800)*0x400 + (int(lo) - 0xDC00))
+				}
+				p.i = save
+			}
+			return rune(v)
+		}
+		if p.flags.unicode {
+			p.setErr("invalid \\u escape")
+			return 0
+		}
+		return 'u'
+	case '0':
+		// NUL. With the u flag a following decimal digit is a syntax error
+		// (\01 is not a valid unicode-mode escape).
+		if p.flags.unicode && p.i < len(p.src) && isAsciiDigit(p.src[p.i]) {
+			p.setErr("invalid decimal escape")
+			return 0
+		}
+		// NUL, possibly followed by legacy octal digits without the u flag.
+		if !p.flags.unicode && p.i < len(p.src) && p.src[p.i] >= '0' && p.src[p.i] <= '7' {
+			v := 0
+			count := 0
+			for p.i < len(p.src) && count < 2 {
+				ch := p.src[p.i]
+				if ch < '0' || ch > '7' {
+					break
+				}
+				nv := v*8 + int(ch-'0')
+				if nv > 31 {
+					break
+				}
+				v = nv
+				p.i++
+				count++
+			}
+			return rune(v)
+		}
+		return 0
+	case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		// Backreference digits (the caller distinguishes unknown numbers for
+		// legacy octal escapes in non-u mode).
+		v := int(c - '0')
+		for p.i < len(p.src) && isAsciiDigit(p.src[p.i]) {
+			nv := v*10 + int(p.src[p.i]-'0')
+			if nv > 1000000 {
+				break
+			}
+			v = nv
+			p.i++
+		}
+		if !p.flags.unicode && v > p.totalGroups && c <= '7' {
+			// Legacy octal escape: rewind and parse up to 3 octal digits.
+			// The leading digit is already consumed.
+			p.i--
+			v2 := 0
+			count := 0
+			for count < 3 && p.i < len(p.src) && p.src[p.i] >= '0' && p.src[p.i] <= '7' {
+				nv := v2*8 + int(p.src[p.i]-'0')
+				if nv > 255 {
+					break
+				}
+				v2 = nv
+				p.i++
+				count++
+			}
+			return rune(v2)
+		}
+		if p.flags.unicode && v > p.totalGroups {
+			p.setErr("invalid backreference in unicode mode")
+			return 0
+		}
+		*outNum = v
+		return -9
+	case 'k':
+		if p.i < len(p.src) && p.src[p.i] == '<' {
+			p.i++
+			start := p.i
+			for p.i < len(p.src) && p.src[p.i] != '>' {
+				p.i++
+			}
+			if p.i >= len(p.src) || p.i == start {
+				p.setErr("invalid named backreference")
+				return 0
+			}
+			name := string(p.src[start:p.i])
+			p.i++
+			g, ok := p.names[name]
+			if !ok {
+				p.setErr("unknown group name in backreference")
+				return 0
+			}
+			*outNum = g
+			return -10
+		}
+		if p.flags.unicode {
+			p.setErr("invalid \\k escape")
+			return 0
+		}
+		return 'k'
+	case 'p', 'P':
+		if p.flags.unicode {
+			p.setErr("unicode property escapes are not supported")
+			return 0
+		}
+		return rune(c)
+	}
+	if p.flags.unicode {
+		// Only syntax characters and '/' may be identity-escaped with u;
+		// '-' and ']' are also allowed inside a character class.
+		ok := false
+		switch c {
+		case '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/':
+			ok = true
+		case '-':
+			ok = inClass
+		}
+		if !ok {
+			p.setErr("invalid identity escape in unicode mode")
+			return 0
+		}
+	}
+	return rune(c)
+}
+
+func (p *Parser) parseEscapeAtom() int {
+	var num int
+	r := p.parseEscapeRune(&num, false)
+	if p.err != nil {
+		return -1
+	}
+	if r == -9 || r == -10 {
+		if num <= 0 || num > p.ngroups {
+			// A forward reference or out-of-range reference is allowed by JS
+			// and matches empty; only reject negative values.
+			if num > 100000 {
+				p.setErr("invalid backreference")
+				return -1
+			}
+		}
+		return p.addNode(Node{kind: nkBackref, g: num})
+	}
+	if r == -7 {
+		return p.addNode(Node{kind: nkAssert, akind: assertWordB})
+	}
+	if r == -8 {
+		return p.addNode(Node{kind: nkAssert, akind: assertNotWordB})
+	}
+	if r <= -1 {
+		var items Vec[ClassItem]
+		switch r {
+		case -1:
+			items = append(items, ClassItem{kind: ciDigit})
+		case -2:
+			items = append(items, ClassItem{kind: ciNotDigit})
+		case -3:
+			items = append(items, ClassItem{kind: ciSpace})
+		case -4:
+			items = append(items, ClassItem{kind: ciNotSpace})
+		case -5:
+			items = append(items, ClassItem{kind: ciWord})
+		case -6:
+			items = append(items, ClassItem{kind: ciNotWord})
+		default:
+		}
+		cls := Class{neg: false}
+		cls.items = move items
+		p.classes = append(p.classes, move cls)
+		return p.addNode(Node{kind: nkClass, cls: len(p.classes) - 1})
+	}
+	return p.addNode(Node{kind: nkChar, r: r})
+}
+
+type ClassAtom struct {
+	isRune bool
+	r      rune
+	item   ClassItem
+}
+
+func (p *Parser) parseClassEscape() ClassAtom {
+	var num int
+	r := p.parseEscapeRune(&num, true)
+	if p.err != nil {
+		return ClassAtom{isRune: true, r: 0}
+	}
+	if r == -9 || r == -10 {
+		// Legacy: a backreference inside a class is not a backreference.
+		if p.flags.unicode {
+			p.setErr("invalid class escape")
+			return ClassAtom{isRune: true, r: 0}
+		}
+		return ClassAtom{isRune: true, r: rune('0' + num)}
+	}
+	if r == -7 {
+		// \b inside a class is backspace.
+		return ClassAtom{isRune: true, r: 0x08}
+	}
+	if r <= -1 {
+		switch r {
+		case -1:
+			return ClassAtom{item: ClassItem{kind: ciDigit}}
+		case -2:
+			return ClassAtom{item: ClassItem{kind: ciNotDigit}}
+		case -3:
+			return ClassAtom{item: ClassItem{kind: ciSpace}}
+		case -4:
+			return ClassAtom{item: ClassItem{kind: ciNotSpace}}
+		case -5:
+			return ClassAtom{item: ClassItem{kind: ciWord}}
+		case -6:
+			return ClassAtom{item: ClassItem{kind: ciNotWord}}
+		}
+	}
+	return ClassAtom{isRune: true, r: r}
+}
+
+func (p *Parser) parseClassAtom() ClassAtom {
+	if p.i < len(p.src) && p.src[p.i] == '\\' {
+		p.i++
+		return p.parseClassEscape()
+	}
+	r := p.nextRune()
+	return ClassAtom{isRune: true, r: r}
+}
+
+func (p *Parser) parseClass() int {
+	// p.i is just after '['.
+	neg := false
+	if p.i < len(p.src) && p.src[p.i] == '^' {
+		neg = true
+		p.i++
+	}
+	var items Vec[ClassItem]
+	for {
+		if p.atEnd() {
+			p.setErr("unterminated character class")
+			return -1
+		}
+		if p.src[p.i] == ']' {
+			p.i++
+			break
+		}
+		a := p.parseClassAtom()
+		if p.err != nil {
+			return -1
+		}
+		if a.isRune && p.i+1 < len(p.src) && p.src[p.i] == '-' && p.src[p.i+1] != ']' {
+			p.i++
+			// If the range's end is missing (end of pattern), treat '-' literally
+			// and report unterminated on the next loop iteration.
+			if p.atEnd() {
+				if p.flags.unicode {
+					p.setErr("unterminated character class")
+					return -1
+				}
+				items = append(items, ClassItem{kind: ciRange, lo: a.r, hi: a.r})
+				items = append(items, ClassItem{kind: ciRange, lo: '-', hi: '-'})
+				continue
+			}
+			b := p.parseClassAtom()
+			if p.err != nil {
+				return -1
+			}
+			if p.flags.unicode && !b.isRune {
+				p.setErr("invalid character class range")
+				return -1
+			}
+			if b.isRune {
+				lo := a.r
+				hi := b.r
+				if lo > hi {
+					p.setErr("range out of order in character class")
+					return -1
+				}
+				items = append(items, ClassItem{kind: ciRange, lo: lo, hi: hi})
+			} else {
+				// Annex B: '-' is literal when one side is a class escape.
+				items = append(items, ClassItem{kind: ciRange, lo: a.r, hi: a.r})
+				items = append(items, ClassItem{kind: ciRange, lo: '-', hi: '-'})
+				items = append(items, b.item)
+			}
+		} else if a.isRune {
+			items = append(items, ClassItem{kind: ciRange, lo: a.r, hi: a.r})
+		} else {
+			if p.flags.unicode && p.i+1 < len(p.src) && p.src[p.i] == '-' && p.src[p.i+1] != ']' {
+				p.setErr("invalid character class")
+				return -1
+			}
+			items = append(items, a.item)
+		}
+	}
+	cls := Class{neg: neg}
+	cls.items = move items
+	p.classes = append(p.classes, move cls)
+	return len(p.classes) - 1
+}
+
+func (p *Parser) parseGroup() int {
+	// p.i is just after '('.
+	kind := uint8(nkGroup)
+	g := 0
+	neg := false
+	behind := false
+	if p.i < len(p.src) && p.src[p.i] == '?' {
+		p.i++
+		if p.i >= len(p.src) {
+			p.setErr("unterminated group")
+			return -1
+		}
+		c := p.src[p.i]
+		if c == ':' {
+			p.i++
+		} else if c == '=' {
+			p.i++
+			kind = nkLook
+		} else if c == '!' {
+			p.i++
+			kind = nkLook
+			neg = true
+		} else if c == '<' {
+			p.i++
+			if p.i >= len(p.src) {
+				p.setErr("unterminated group")
+				return -1
+			}
+			c2 := p.src[p.i]
+			if c2 == '=' {
+				p.i++
+				kind = nkLook
+				behind = true
+			} else if c2 == '!' {
+				p.i++
+				kind = nkLook
+				behind = true
+				neg = true
+			} else {
+				// Named capturing group: read name up to '>'.
+				start := p.i
+				for p.i < len(p.src) && p.src[p.i] != '>' {
+					ch := p.src[p.i]
+					if !(isWordByte(ch) || ch == '$') {
+						p.setErr("invalid group name")
+						return -1
+					}
+					p.i++
+				}
+				if p.i >= len(p.src) || p.i == start {
+					p.setErr("invalid group name")
+					return -1
+				}
+				name := string(p.src[start:p.i])
+				p.i++
+				p.ngroups++
+				g = p.ngroups
+				if len(p.names) > 0 { _, exists := p.names[name]; if exists {
+					p.setErr("duplicate group name")
+					return -1
+				} }
+				p.names[name] = g
+			}
+		} else {
+			p.setErr("invalid group")
+			return -1
+		}
+	} else {
+		p.ngroups++
+		g = p.ngroups
+	}
+	p.depth++
+	if p.depth > maxParseDepth {
+		p.setErr("pattern is too deeply nested")
+		return -1
+	}
+	child := p.parseDisjunction()
+	p.depth--
+	if p.err != nil {
+		return -1
+	}
+	if p.atEnd() || p.src[p.i] != ')' {
+		p.setErr("unterminated group")
+		return -1
+	}
+	p.i++
+	if kind == nkLook {
+		return p.addNode(Node{kind: nkLook, child: child, neg: neg, behind: behind})
+	}
+	return p.addNode(Node{kind: nkGroup, g: g, child: child})
+}
+
+func (p *Parser) parseBraceQuant(minOut *int, maxOut *int) bool {
+	// p.i points at '{'. Returns false if this is not a valid quantifier and
+	// the caller should treat '{' as a literal (non-u mode).
+	save := p.i
+	p.i++
+	if p.i >= len(p.src) || !isAsciiDigit(p.src[p.i]) {
+		p.i = save
+		return false
+	}
+	v := 0
+	for p.i < len(p.src) && isAsciiDigit(p.src[p.i]) {
+		v = v*10 + int(p.src[p.i]-'0')
+		if v > 100000000 {
+			p.setErr("quantifier too large")
+			return true
+		}
+		p.i++
+	}
+	min := v
+	max := v
+	if p.i < len(p.src) && p.src[p.i] == ',' {
+		p.i++
+		if p.i < len(p.src) && p.src[p.i] == '}' {
+			max = -1
+		} else if p.i < len(p.src) && isAsciiDigit(p.src[p.i]) {
+			v2 := 0
+			for p.i < len(p.src) && isAsciiDigit(p.src[p.i]) {
+				v2 = v2*10 + int(p.src[p.i]-'0')
+				if v2 > 100000000 {
+					p.setErr("quantifier too large")
+					return true
+				}
+				p.i++
+			}
+			max = v2
+		} else {
+			p.i = save
+			return false
+		}
+	}
+	if p.i >= len(p.src) || p.src[p.i] != '}' {
+		p.i = save
+		return false
+	}
+	p.i++
+	if max != -1 && max < min {
+		p.setErr("numbers out of order in quantifier")
+		return true
+	}
+	*minOut = min
+	*maxOut = max
+	return true
+}
+
+func (p *Parser) parseTerm() int {
+	if p.atEnd() {
+		return -1
+	}
+	c := p.src[p.i]
+	// Assertions and atoms.
+	var atom int
+	switch c {
+	case '^':
+		p.i++
+		atom = p.addNode(Node{kind: nkAssert, akind: assertStart})
+	case '$':
+		p.i++
+		atom = p.addNode(Node{kind: nkAssert, akind: assertEnd})
+	case '.':
+		p.i++
+		atom = p.addNode(Node{kind: nkAny})
+	case '[':
+		p.i++
+		idx := p.parseClass()
+		if p.err != nil {
+			return -1
+		}
+		atom = p.addNode(Node{kind: nkClass, cls: idx})
+	case '(':
+		p.i++
+		atom = p.parseGroup()
+		if p.err != nil {
+			return -1
+		}
+	case '\\':
+		p.i++
+		atom = p.parseEscapeAtom()
+		if p.err != nil {
+			return -1
+		}
+	case '*', '+', '?':
+		p.setErr("nothing to repeat")
+		return -1
+	case ')', '|':
+		return -1
+	default:
+		if c == '{' {
+			var qmin0 int
+			var qmax0 int
+			if p.flags.unicode {
+				p.setErr("incomplete quantifier")
+				return -1
+			}
+			if p.parseBraceQuant(&qmin0, &qmax0) {
+				p.setErr("nothing to repeat")
+				return -1
+			}
+			r := p.nextRune()
+			atom = p.addNode(Node{kind: nkChar, r: r})
+		} else {
+			r := p.nextRune()
+			atom = p.addNode(Node{kind: nkChar, r: r})
+		}
+	}
+	if p.err != nil {
+		return -1
+	}
+	// Optional quantifier.
+	if !p.atEnd() {
+		qc := p.src[p.i]
+		hasQ := false
+		qmin := 1
+		qmax := 1
+		if qc == '*' {
+			p.i++
+			qmin = 0
+			qmax = -1
+			hasQ = true
+		} else if qc == '+' {
+			p.i++
+			qmin = 1
+			qmax = -1
+			hasQ = true
+		} else if qc == '?' {
+			p.i++
+			qmin = 0
+			qmax = 1
+			hasQ = true
+		} else if qc == '{' {
+			if p.parseBraceQuant(&qmin, &qmax) {
+				if p.err != nil {
+					return -1
+				}
+				hasQ = true
+			} else if p.flags.unicode {
+				p.setErr("incomplete quantifier")
+				return -1
+			}
+		}
+		if hasQ {
+			nk := p.nodes[atom].kind
+			if nk == nkAssert {
+				p.setErr("nothing to repeat")
+				return -1
+			}
+			if nk == nkLook {
+				if p.nodes[atom].behind || p.flags.unicode {
+					p.setErr("invalid quantifier on assertion")
+					return -1
+				}
+			}
+			greedy := true
+			if p.i < len(p.src) && p.src[p.i] == '?' {
+				p.i++
+				greedy = false
+			}
+			// A second quantifier immediately after is an error.
+			if p.i < len(p.src) {
+				nc := p.src[p.i]
+				if nc == '*' || nc == '+' || nc == '?' || nc == '{' {
+					if nc != '{' || p.parseBraceQuant(&qmin, &qmax) {
+						p.setErr("nothing to repeat")
+						return -1
+					}
+				}
+			}
+			atom = p.addNode(Node{kind: nkQuant, child: atom, qmin: qmin, qmax: qmax, greedy: greedy})
+		}
+	}
+	return atom
+}
+
+func (p *Parser) parseAlternative() int {
+	var terms Vec[int]
+	for {
+		if p.err != nil {
+			return -1
+		}
+		if p.atEnd() {
+			break
+		}
+		c := p.src[p.i]
+		if c == '|' || c == ')' {
+			break
+		}
+		t := p.parseTerm()
+		if p.err != nil {
+			return -1
+		}
+		terms = append(terms, t)
+	}
+	if len(terms) == 0 {
+		return p.addNode(Node{kind: nkEmpty})
+	}
+	if len(terms) == 1 {
+		return terms[0]
+	}
+	off := len(p.kids)
+	for k := 0; k < len(terms); k++ {
+		p.kids = append(p.kids, terms[k])
+	}
+	return p.addNode(Node{kind: nkConcat, off: off, n: len(terms)})
+}
+
+func (p *Parser) parseDisjunction() int {
+	var alts Vec[int]
+	for {
+		a := p.parseAlternative()
+		if p.err != nil {
+			return -1
+		}
+		alts = append(alts, a)
+		if !p.atEnd() && p.src[p.i] == '|' {
+			p.i++
+			continue
+		}
+		break
+	}
+	if len(alts) == 1 {
+		return alts[0]
+	}
+	off := len(p.kids)
+	for k := 0; k < len(alts); k++ {
+		p.kids = append(p.kids, alts[k])
+	}
+	return p.addNode(Node{kind: nkAlt, off: off, n: len(alts)})
+}
+
+func parseFlags(flags []const byte) (Flags, error) {
+	var f Flags
+	for i := 0; i < len(flags); i++ {
+		switch flags[i] {
+		case 'i':
+			f.icase = true
+		case 'm':
+			f.multiline = true
+		case 's':
+			f.dotall = true
+		case 'u':
+			f.unicode = true
+		case 'g':
+			// ignored: the caller loops over matches
+		case 'y':
+			f.sticky = true
+		default:
+			return Flags{}, syntaxErr("invalid regular expression flag")
+		}
+	}
+	return f, nil
+}
+
+func countGroups(src []const byte) int {
+	n := 0
+	i := 0
+	for i < len(src) {
+		c := src[i]
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		if c == '[' {
+			i++
+			for i < len(src) {
+				if src[i] == '\\' {
+					i += 2
+					continue
+				}
+				if src[i] == ']' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '(' {
+			if i+1 < len(src) && src[i+1] == '?' {
+				if i+2 < len(src) {
+					c2 := src[i+2]
+					if c2 == '<' {
+						// Named group is capturing; lookbehind is not.
+						if i+3 < len(src) && src[i+3] != '=' && src[i+3] != '!' {
+							n++
+						}
+					} else if c2 != ':' && c2 != '=' && c2 != '!' {
+						n++
+					}
+				}
+			} else {
+				n++
+			}
+		}
+		i++
+	}
+	return n
+}
+
+// ParsePattern parses pattern into a Parser holding its AST. It is used by
+// Compile.
+func parsePattern(pattern []const byte, flags []const byte) (Parser, error) {
+	f, ferr := parseFlags(flags)
+	if ferr != nil {
+		return Parser{}, ferr
+	}
+	var src Vec[byte]
+	src = append(src, pattern...)
+	tg := countGroups(src[:])
+	p := Parser{src: move src, flags: f, totalGroups: tg}
+	root := p.parseDisjunction()
+	if p.err != nil {
+		return Parser{}, p.err
+	}
+	if !p.atEnd() {
+		p.setErr("unmatched ')'")
+		return Parser{}, p.err
+	}
+	p.root = root
+	return move p, nil
+}

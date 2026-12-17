@@ -1,0 +1,194 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"os"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/format"
+	"github.com/qizhanchan/goc-jsonata/regex"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func str(s *const value.Store, o value.Val, k string) Vec[byte] {
+	var b Vec[byte]
+	v, _ := s.ObjGet(o, []const byte(k))
+	switch x := v.(type) {
+	case Str:
+		b = append(b, s.Bytes(x)...)
+	default:
+	}
+	return b
+}
+
+func has(s *const value.Store, o value.Val, k string) bool {
+	_, ok := s.ObjGet(o, []const byte(k))
+	return ok
+}
+
+func jstr(out *Vec[byte], b []const byte) {
+	t := value.NewStore(0)
+	h, err := t.PutBytes(b)
+	if err != nil {
+		return
+	}
+	value.Encode(&t, value.Val.Str(h), out)
+}
+
+func ferr(out *Vec[byte], err error) {
+	e := errors.As[format.Error](err)
+	if e != nil {
+		*out = append(*out, "ERR "...)
+		*out = append(*out, e.Code...)
+		return
+	}
+	*out = append(*out, "ERR ?"...)
+}
+
+func line(in []const byte, out *Vec[byte]) {
+	s := value.NewStore(0)
+	o, err := value.Decode(&s, in)
+	if err != nil {
+		*out = append(*out, "BAD"...)
+		return
+	}
+	op := str(&s, o, "op")
+	a := str(&s, o, "a")
+	b := str(&s, o, "b")
+	n, _ := s.ObjGet(o, []const byte("n"))
+	switch string(op[:]) {
+	case "re":
+		re, err := regex.Compile(a[:], b[:])
+		if err != nil {
+			*out = append(*out, "ERR"...)
+			return
+		}
+		t := str(&s, o, "t")
+		var m regex.Match
+		ok, err := re.Find(t[:], 0, &m)
+		if err != nil {
+			*out = append(*out, "EXPENSIVE"...)
+			return
+		}
+		if !ok {
+			*out = append(*out, "null"...)
+			return
+		}
+		*out = append(*out, '[')
+		jstr(out, t[m.Start:m.End])
+		for i := 0; i < len(m.Groups); i++ {
+			*out = append(*out, ',')
+			g := m.Groups[i]
+			if g.Start < 0 {
+				*out = append(*out, "null"...)
+			} else {
+				jstr(out, t[g.Start:g.End])
+			}
+		}
+		*out = append(*out, ']')
+		*out = strconv.AppendInt(move *out, int64(m.Start), 10)
+	case "rg":
+		re, err := regex.Compile(a[:], b[:])
+		if err != nil {
+			*out = append(*out, "ERR"...)
+			return
+		}
+		t := str(&s, o, "t")
+		var m regex.Match
+		var sc regex.Scratch
+		from := 0
+		c := 0
+		for from <= len(t) {
+			ok, err := re.FindWith(t[:], from, &m, &sc)
+			if err != nil {
+				*out = append(*out, "EXPENSIVE"...)
+				return
+			}
+			if !ok {
+				break
+			}
+			c++
+			from = m.End
+			if m.End == m.Start {
+				from++
+			}
+		}
+		*out = strconv.AppendInt(move *out, int64(c), 10)
+	case "fn":
+		op := format.DefaultNumberOptions()
+		r, err := format.FormatNumber(&s, n, a[:], &op)
+		if err != nil {
+			ferr(out, err)
+			return
+		}
+		jstr(out, r[:])
+	case "fi":
+		r, err := format.FormatInteger(&s, n, a[:])
+		if err != nil {
+			ferr(out, err)
+			return
+		}
+		jstr(out, r[:])
+	case "fd":
+		ms := int64(0)
+		switch x := n.(type) {
+		case Int:
+			ms = x
+		default:
+		}
+		if has(&s, o, "b") {
+			r, err := format.FormatDateTime(ms, a[:], b[:])
+			if err != nil {
+				ferr(out, err)
+				return
+			}
+			jstr(out, r[:])
+		} else {
+			r, err := format.FormatDateTime(ms, a[:], nil)
+			if err != nil {
+				ferr(out, err)
+				return
+			}
+			jstr(out, r[:])
+		}
+	case "pd":
+		if has(&s, o, "b") {
+			ms, ok, err := format.ParseDateTime(a[:], b[:], 1800000000123)
+			if err != nil {
+				ferr(out, err)
+			} else if !ok {
+				*out = append(*out, "undefined"...)
+			} else {
+				*out = strconv.AppendInt(move *out, ms, 10)
+			}
+		} else {
+			ms, ok, err := format.ParseDateTime(a[:], nil, 1800000000123)
+			if err != nil {
+				ferr(out, err)
+			} else if !ok {
+				*out = append(*out, "undefined"...)
+			} else {
+				*out = strconv.AppendInt(move *out, ms, 10)
+			}
+		}
+	}
+}
+
+func main() {
+	in := os.Stdin()
+	r := bufio.NewReader(&in)
+	w := os.Stdout()
+	for {
+		l, err := r.ReadString('\n')
+		if len(l) > 0 {
+			var out Vec[byte]
+			line([]const byte(l), &out)
+			out = append(out, '\n')
+			w.Write(out[:])
+		}
+		if err != nil {
+			break
+		}
+	}
+}

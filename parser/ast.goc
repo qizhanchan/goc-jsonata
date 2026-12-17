@@ -1,0 +1,929 @@
+// Package parser implements the JSONata tokenizer, Pratt parser and
+// post-parse AST processing (processAST from third_party/jsonata-js).
+package parser
+
+import (
+	"strconv"
+	"unicode/utf8"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// NodeId indexes Program.Nodes. NoNode is the absent child sentinel.
+type NodeId uint32
+
+const NoNode NodeId = 0xFFFFFFFF
+
+// List ids index the side tables of Program. NoList is the absent sentinel.
+type ListId uint32
+
+const NoList ListId = 0xFFFFFFFF
+
+// SymId indexes Program.Syms. NoSym is the absent sentinel.
+type SymId uint32
+
+const NoSym SymId = 0xFFFFFFFF
+
+// NoSig marks a node without a parsed signature.
+const NoSig uint32 = 0xFFFFFFFF
+
+// NodeType identifies a token or AST node. The names match the reference
+// parser's node.type strings (plus TEnd/TError for internal tokens).
+type NodeType uint8
+
+const (
+	TEnd NodeType = 0
+	TName NodeType = 1
+	TVariable NodeType = 2
+	TString NodeType = 3
+	TNumber NodeType = 4
+	TValue NodeType = 5
+	TRegex NodeType = 6
+	TOperator NodeType = 7
+	TTemplate NodeType = 8
+	TTemplateText NodeType = 9
+	TTemplateEnd NodeType = 10
+	TBinary NodeType = 11
+	TUnary NodeType = 12
+	TBlock NodeType = 13
+	TFunction NodeType = 14
+	TPartial NodeType = 15
+	TLambda NodeType = 16
+	TCondition NodeType = 17
+	TTransform NodeType = 18
+	TPath NodeType = 19
+	TFilter NodeType = 20
+	TSort NodeType = 21
+	TParent NodeType = 22
+	TWildcard NodeType = 23
+	TDescendant NodeType = 24
+	TError NodeType = 25
+	TBind NodeType = 26
+	TApply NodeType = 27
+)
+
+// Node flags.
+const (
+	FlagKeepArray uint32 = 1 << iota
+	FlagKeepSingletonArray
+	FlagConsArray
+	FlagTuple
+	FlagThunk
+	FlagHasFocus
+	FlagHasIndex
+	FlagHasGroup
+	FlagHasSig
+	FlagHasAncestor
+)
+
+// NoPos marks a node without a position (e.g. parent nodes).
+const NoPos int32 = -1
+
+// Node is one flat AST node. Children are NodeIds stored in three generic
+// slots whose meaning depends on the node type; variable-length lists live in
+// Program side tables referenced by List, and rarely used fields live in
+// Program.Extras. This compact hot layout keeps compiled rules small.
+type Node struct {
+	TypePos uint32 // low 6 bits Type, upper 26 bits position+1 (0 = NoPos)
+	Flags   uint32 // flags and TValue kind (bits 16..17)
+	Value   value.Str // name/variable/string/operator/value text (or Nums index for TNumber)
+	Sym     SymId
+	Child0  NodeId
+	Child1  NodeId
+	Child2  NodeId
+	List    ListId // primary list (id, pair, part or term list depending on type)
+	Extra   uint32 // 0 = none, else 1 + index into Program.Extras
+}
+
+func encodeTypePos(t NodeType, pos int) uint32 {
+	var p uint32
+	if pos >= 0 {
+		if pos > (1<<26)-2 {
+			pos = (1 << 26) - 2
+		}
+		p = uint32(pos) + 1
+	}
+	return p<<6 | uint32(t&0x3F)
+}
+
+func (n *const Node) Kind() NodeType { return NodeType(n.TypePos & 0x3F) }
+func (n *Node) SetKind(t NodeType) { n.TypePos = n.TypePos&^0x3F | uint32(t&0x3F) }
+func (n *const Node) Position() int32 {
+	p := n.TypePos >> 6
+	if p == 0 {
+		return NoPos
+	}
+	return int32(p - 1)
+}
+func (n *Node) SetPosition(pos int) { n.TypePos = encodeTypePos(n.Kind(), pos) }
+
+const valKindShift = 16
+func (n *const Node) ValKind() uint8 { return uint8((n.Flags >> valKindShift) & 3) }
+func (n *Node) SetValKind(k uint8) {
+	n.Flags = n.Flags&^(uint32(3)<<valKindShift) | uint32(k&3)<<valKindShift
+}
+
+// nodeExtra holds rarely used node fields outside the hot Node array.
+type nodeExtra struct {
+	Focus        value.Str
+	FocusSym     SymId
+	Index        value.Str
+	IndexSym     SymId
+	Sig          value.Str
+	SigId        uint32
+	RegexFlags   value.Str
+	Slot         uint32
+	AncestorSlot uint32
+	GroupPos     int32
+	Pred         ListId
+	Stages       ListId
+	Seeking      ListId
+	GroupPairs   ListId
+}
+
+func newExtra() nodeExtra {
+	return nodeExtra{
+		FocusSym: NoSym, IndexSym: NoSym, SigId: NoSig,
+		GroupPos: NoPos, Pred: NoList, Stages: NoList, Seeking: NoList, GroupPairs: NoList,
+	}
+}
+
+func (p *Program) ensureExtra(n *Node) int {
+	if n.Extra == 0 {
+		p.Extras = append(p.Extras, newExtra())
+		n.Extra = uint32(len(p.Extras))
+	}
+	return int(n.Extra - 1)
+}
+
+func (p *const Program) NodeFocus(n *const Node) value.Str {
+	if n.Extra == 0 { return value.Str{} }
+	return p.Extras[int(n.Extra-1)].Focus
+}
+func (p *const Program) NodeIndex(n *const Node) value.Str {
+	if n.Extra == 0 { return value.Str{} }
+	return p.Extras[int(n.Extra-1)].Index
+}
+func (p *const Program) NodeSig(n *const Node) value.Str {
+	if n.Extra == 0 { return value.Str{} }
+	return p.Extras[int(n.Extra-1)].Sig
+}
+func (p *const Program) NodeRegexFlags(n *const Node) value.Str {
+	if n.Extra == 0 { return value.Str{} }
+	return p.Extras[int(n.Extra-1)].RegexFlags
+}
+func (p *const Program) NodeFocusSym(n *const Node) SymId {
+	if n.Extra == 0 { return NoSym }
+	return p.Extras[int(n.Extra-1)].FocusSym
+}
+func (p *const Program) NodeIndexSym(n *const Node) SymId {
+	if n.Extra == 0 { return NoSym }
+	return p.Extras[int(n.Extra-1)].IndexSym
+}
+func (p *const Program) NodeSigId(n *const Node) uint32 {
+	if n.Extra == 0 { return NoSig }
+	return p.Extras[int(n.Extra-1)].SigId
+}
+func (p *const Program) NodeSlot(n *const Node) uint32 {
+	if n.Extra == 0 { return 0 }
+	return p.Extras[int(n.Extra-1)].Slot
+}
+func (p *const Program) NodeAncestorSlot(n *const Node) uint32 {
+	if n.Extra == 0 { return 0 }
+	return p.Extras[int(n.Extra-1)].AncestorSlot
+}
+func (p *const Program) NodeGroupPos(n *const Node) int32 {
+	if n.Extra == 0 { return NoPos }
+	return p.Extras[int(n.Extra-1)].GroupPos
+}
+func (p *const Program) NodePred(n *const Node) ListId {
+	if n.Extra == 0 { return NoList }
+	return p.Extras[int(n.Extra-1)].Pred
+}
+func (p *const Program) NodeStages(n *const Node) ListId {
+	if n.Extra == 0 { return NoList }
+	return p.Extras[int(n.Extra-1)].Stages
+}
+func (p *const Program) NodeSeeking(n *const Node) ListId {
+	if n.Extra == 0 { return NoList }
+	return p.Extras[int(n.Extra-1)].Seeking
+}
+func (p *const Program) NodeGroupPairs(n *const Node) ListId {
+	if n.Extra == 0 { return NoList }
+	return p.Extras[int(n.Extra-1)].GroupPairs
+}
+
+func (p *Program) SetNodeFocus(n *Node, v value.Str) { p.Extras[p.ensureExtra(n)].Focus = v }
+func (p *Program) SetNodeIndex(n *Node, v value.Str) { p.Extras[p.ensureExtra(n)].Index = v }
+func (p *Program) SetNodeSig(n *Node, v value.Str) { p.Extras[p.ensureExtra(n)].Sig = v }
+func (p *Program) SetNodeRegexFlags(n *Node, v value.Str) { p.Extras[p.ensureExtra(n)].RegexFlags = v }
+func (p *Program) SetNodeFocusSym(n *Node, v SymId) { p.Extras[p.ensureExtra(n)].FocusSym = v }
+func (p *Program) SetNodeIndexSym(n *Node, v SymId) { p.Extras[p.ensureExtra(n)].IndexSym = v }
+func (p *Program) SetNodeSigId(n *Node, v uint32) { p.Extras[p.ensureExtra(n)].SigId = v }
+func (p *Program) SetNodeSlot(n *Node, v uint32) { p.Extras[p.ensureExtra(n)].Slot = v }
+func (p *Program) SetNodeAncestorSlot(n *Node, v uint32) { p.Extras[p.ensureExtra(n)].AncestorSlot = v }
+func (p *Program) SetNodeGroupPos(n *Node, v int32) { p.Extras[p.ensureExtra(n)].GroupPos = v }
+func (p *Program) SetNodePred(n *Node, v ListId) { p.Extras[p.ensureExtra(n)].Pred = v }
+func (p *Program) SetNodeStages(n *Node, v ListId) { p.Extras[p.ensureExtra(n)].Stages = v }
+func (p *Program) SetNodeSeeking(n *Node, v ListId) { p.Extras[p.ensureExtra(n)].Seeking = v }
+func (p *Program) SetNodeGroupPairs(n *Node, v ListId) { p.Extras[p.ensureExtra(n)].GroupPairs = v }
+
+// Pair is a key/value expression pair.
+type Pair struct {
+	Key NodeId
+	Val NodeId
+}
+
+// Part is one template string part: literal text or embedded expression.
+type Part struct {
+	IsText bool
+	Text   value.Str
+	Expr   NodeId
+	Pos    int32
+}
+
+// FilterEntry is a predicate/stage entry: either a filter or an index.
+type FilterEntry struct {
+	IsIndex bool
+	Expr    NodeId
+	Value   value.Str
+	Sym     SymId
+	Pos     int32
+}
+
+// Term is one order-by term.
+type Term struct {
+	Descending bool
+	Expr       NodeId
+}
+
+// Slot is the parent-operator ancestry slot.
+type Slot struct {
+	Label value.Str
+	Level int32
+	Index int32
+}
+
+// Symbol is an interned variable/field name.
+type Symbol struct {
+	Name value.Str
+}
+
+// Program is a parsed and processed JSONata expression. It is read-only
+// after Parse and can be shared between threads.
+type Program struct {
+	Root        NodeId
+	Nodes       Vec[Node]
+	IdData      Vec[NodeId]
+	IdLists     Vec[ListSpan]
+	PairData    Vec[Pair]
+	PairLists   Vec[ListSpan]
+	PartData    Vec[Part]
+	PartLists   Vec[ListSpan]
+	FilterData  Vec[FilterEntry]
+	FilterLists Vec[ListSpan]
+	TermData    Vec[Term]
+	TermLists   Vec[ListSpan]
+	SlotData    Vec[uint32]
+	SlotLists   Vec[ListSpan]
+	Slots       Vec[Slot]
+	Syms        Vec[Symbol]
+	Sigs        Vec[Signature]
+	Extras      Vec[nodeExtra]
+	Nums        Vec[value.Val]
+	Text        value.Store
+}
+
+// ListSpan is a range in one of Program's flat side tables.
+type ListSpan struct {
+	Off uint32
+	Len uint32
+}
+
+func newNode(t NodeType, pos int) Node {
+	return Node{
+		TypePos: encodeTypePos(t, pos),
+		Sym:     NoSym,
+		Child0:  NoNode,
+		Child1:  NoNode,
+		Child2:  NoNode,
+		List:    NoList,
+	}
+}
+
+// NumValue returns the number literal value indexed by n.Value.Off for TNumber.
+func (p *const Program) NumValue(n *const Node) value.Val {
+	ix := int(n.Value.Off)
+	if ix < len(p.Nums) {
+		return p.Nums[ix]
+	}
+	return value.Val.Undef
+}
+
+// SetNumValue stores a number literal in Program.Nums and references it from n.
+func (p *Program) SetNumValue(n *Node, v value.Val) {
+	ix := uint32(len(p.Nums))
+	p.Nums = append(p.Nums, v)
+	n.Value = value.Str{Off: ix}
+}
+
+func (p *Program) addNode(n Node) NodeId {
+	id := NodeId(len(p.Nodes))
+	p.Nodes = append(p.Nodes, n)
+	return id
+}
+
+func (p *Program) node(id NodeId) Node {
+	if int(id) >= len(p.Nodes) {
+		return newNode(TError, int(NoPos))
+	}
+	return p.Nodes[int(id)]
+}
+
+func (p *Program) setNode(id NodeId, n Node) {
+	if int(id) < len(p.Nodes) {
+		p.Nodes[int(id)] = n
+	}
+}
+
+func (p *Program) addIdList(v []const NodeId) ListId {
+	off := uint32(len(p.IdData))
+	p.IdData = append(p.IdData, v...)
+	id := ListId(len(p.IdLists))
+	p.IdLists = append(p.IdLists, ListSpan{Off: off, Len: uint32(len(v))})
+	return id
+}
+
+func (p *const Program) idList(id ListId) []const NodeId {
+	if id == NoList || int(id) >= len(p.IdLists) {
+		return p.IdData[0:0]
+	}
+	sp := p.IdLists[int(id)]
+	return p.IdData[int(sp.Off):int(sp.Off)+int(sp.Len)]
+}
+
+func (p *const Program) idListLen(id ListId) int {
+	return len(p.idList(id))
+}
+
+func (p *const Program) idListAt(id ListId, i int) NodeId {
+	l := p.idList(id)
+	if i < 0 || i >= len(l) {
+		return NoNode
+	}
+	return l[i]
+}
+
+func (p *Program) addPairList(v []const Pair) ListId {
+	off := uint32(len(p.PairData))
+	p.PairData = append(p.PairData, v...)
+	id := ListId(len(p.PairLists))
+	p.PairLists = append(p.PairLists, ListSpan{Off: off, Len: uint32(len(v))})
+	return id
+}
+
+func (p *const Program) pairList(id ListId) []const Pair {
+	if id == NoList || int(id) >= len(p.PairLists) {
+		return p.PairData[0:0]
+	}
+	sp := p.PairLists[int(id)]
+	return p.PairData[int(sp.Off):int(sp.Off)+int(sp.Len)]
+}
+
+func (p *Program) addPartList(v []const Part) ListId {
+	off := uint32(len(p.PartData))
+	p.PartData = append(p.PartData, v...)
+	id := ListId(len(p.PartLists))
+	p.PartLists = append(p.PartLists, ListSpan{Off: off, Len: uint32(len(v))})
+	return id
+}
+
+func (p *const Program) partList(id ListId) []const Part {
+	if id == NoList || int(id) >= len(p.PartLists) {
+		return p.PartData[0:0]
+	}
+	sp := p.PartLists[int(id)]
+	return p.PartData[int(sp.Off):int(sp.Off)+int(sp.Len)]
+}
+
+func (p *Program) addFilterList(v []const FilterEntry) ListId {
+	off := uint32(len(p.FilterData))
+	p.FilterData = append(p.FilterData, v...)
+	id := ListId(len(p.FilterLists))
+	p.FilterLists = append(p.FilterLists, ListSpan{Off: off, Len: uint32(len(v))})
+	return id
+}
+
+func (p *const Program) filterList(id ListId) []const FilterEntry {
+	if id == NoList || int(id) >= len(p.FilterLists) {
+		return p.FilterData[0:0]
+	}
+	sp := p.FilterLists[int(id)]
+	return p.FilterData[int(sp.Off):int(sp.Off)+int(sp.Len)]
+}
+
+func (p *Program) addTermList(v []const Term) ListId {
+	off := uint32(len(p.TermData))
+	p.TermData = append(p.TermData, v...)
+	id := ListId(len(p.TermLists))
+	p.TermLists = append(p.TermLists, ListSpan{Off: off, Len: uint32(len(v))})
+	return id
+}
+
+func (p *const Program) termList(id ListId) []const Term {
+	if id == NoList || int(id) >= len(p.TermLists) {
+		return p.TermData[0:0]
+	}
+	sp := p.TermLists[int(id)]
+	return p.TermData[int(sp.Off):int(sp.Off)+int(sp.Len)]
+}
+
+func (p *Program) addSlotList(v []const uint32) ListId {
+	off := uint32(len(p.SlotData))
+	p.SlotData = append(p.SlotData, v...)
+	id := ListId(len(p.SlotLists))
+	p.SlotLists = append(p.SlotLists, ListSpan{Off: off, Len: uint32(len(v))})
+	return id
+}
+
+func (p *const Program) slotList(id ListId) []const uint32 {
+	if id == NoList || int(id) >= len(p.SlotLists) {
+		return p.SlotData[0:0]
+	}
+	sp := p.SlotLists[int(id)]
+	return p.SlotData[int(sp.Off):int(sp.Off)+int(sp.Len)]
+}
+
+// SignatureFor returns the parsed signature of node id, or false if absent.
+func (p *const Program) HasSignature(node NodeId) bool {
+	if int(node) >= len(p.Nodes) {
+		return false
+	}
+	n := p.Nodes[int(node)]
+	return p.NodeSigId(&n) != NoSig && int(p.NodeSigId(&n)) < len(p.Sigs)
+}
+
+func (p *Program) addSlot(label value.Str, level int32, index int32) uint32 {
+	id := uint32(len(p.Slots))
+	p.Slots = append(p.Slots, Slot{Label: label, Level: level, Index: index})
+	return id
+}
+
+func (p *const Program) strBytes(h value.Str) []const byte {
+	return p.Text.Bytes(h)
+}
+
+// StrText returns the Go string of an AST string handle.
+func (p *const Program) StrText(h value.Str) string {
+	return string(p.Text.Bytes(h))
+}
+
+func (p *const Program) SymbolName(id SymId) []const byte {
+	if id == NoSym || int(id) >= len(p.Syms) {
+		return p.Text.Bytes(value.Str{})
+	}
+	return p.Text.Bytes(p.Syms[int(id)].Name)
+}
+
+func (p *const Program) SymbolText(id SymId) string {
+	return string(p.SymbolName(id))
+}
+
+// appendJSONString copies the value encoder's WTF-8 -> JSON escaping.
+func appendJSONString(out *Vec[byte], b []const byte) {
+	const hex = "0123456789abcdef"
+	*out = append(*out, '"')
+	start := 0
+	i := 0
+	for i < len(b) {
+		c := b[i]
+		if c < utf8.RuneSelf {
+			if c >= 0x20 && c != '"' && c != '\\' {
+				i++
+				continue
+			}
+			*out = append(*out, b[start:i]...)
+			switch c {
+			case '"', '\\':
+				*out = append(*out, '\\', c)
+			case '\b':
+				*out = append(*out, '\\', 'b')
+			case '\t':
+				*out = append(*out, '\\', 't')
+			case '\n':
+				*out = append(*out, '\\', 'n')
+			case '\f':
+				*out = append(*out, '\\', 'f')
+			case '\r':
+				*out = append(*out, '\\', 'r')
+			default:
+				*out = append(*out, '\\', 'u', '0', '0', hex[(c>>4)&0xF], hex[c&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		if c == 0xED && i+2 < len(b) && 0xA0 <= b[i+1] && b[i+1] <= 0xBF && b[i+2]&0xC0 == 0x80 {
+			*out = append(*out, b[start:i]...)
+			r := uint32(b[i]&0x0F)<<12 | uint32(b[i+1]&0x3F)<<6 | uint32(b[i+2]&0x3F)
+			*out = append(*out, '\\', 'u', hex[(r>>12)&0xF], hex[(r>>8)&0xF], hex[(r>>4)&0xF], hex[r&0xF])
+			i += 3
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			*out = append(*out, b[start:i]...)
+			*out = append(*out, 0xEF, 0xBF, 0xBD)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	*out = append(*out, b[start:]...)
+	*out = append(*out, '"')
+}
+
+func appendKey(out *Vec[byte], key string, first *bool) {
+	if !*first {
+		*out = append(*out, ',')
+	}
+	*first = false
+	*out = append(*out, '"')
+	*out = append(*out, key...)
+	*out = append(*out, '"', ':')
+}
+
+func (p *const Program) appendStrField(out *Vec[byte], key string, h value.Str, first *bool) {
+	appendKey(out, key, first)
+	appendJSONString(out, p.Text.Bytes(h))
+}
+
+func (p *const Program) appendStringField(out *Vec[byte], key string, s string, first *bool) {
+	appendKey(out, key, first)
+	appendJSONString(out, []const byte(s))
+}
+
+func (p *const Program) appendPos(out *Vec[byte], n Node, first *bool) {
+	pos := n.Position()
+	if pos == NoPos {
+		return
+	}
+	appendKey(out, "position", first)
+	*out = strconv.AppendInt(move *out, int64(pos), 10)
+}
+
+func (p *const Program) appendBoolField(out *Vec[byte], key string, v bool, first *bool) {
+	if !v {
+		return
+	}
+	appendKey(out, key, first)
+	*out = append(*out, "true"...)
+}
+
+func appendBitField(out *Vec[byte], key string, n Node, flag uint32, first *bool) {
+	if n.Flags&flag == 0 {
+		return
+	}
+	appendKey(out, key, first)
+	*out = append(*out, "true"...)
+}
+
+func (p *const Program) appendNumber(out *Vec[byte], v value.Val) {
+	value.AppendNumber(&p.Text, v, out)
+}
+
+func (p *const Program) appendNodeField(out *Vec[byte], key string, id NodeId, first *bool) {
+	if id == NoNode {
+		return
+	}
+	appendKey(out, key, first)
+	p.appendNode(out, id)
+}
+
+func (p *const Program) appendIdList(out *Vec[byte], key string, id ListId, first *bool) {
+	if id == NoList {
+		return
+	}
+	appendKey(out, key, first)
+	*out = append(*out, '[')
+	l := p.idList(id)
+	for i := 0; i < len(l); i++ {
+		if i > 0 {
+			*out = append(*out, ',')
+		}
+		p.appendNode(out, l[i])
+	}
+	*out = append(*out, ']')
+}
+
+func (p *const Program) appendPairList(out *Vec[byte], key string, id ListId, first *bool) {
+	if id == NoList {
+		return
+	}
+	appendKey(out, key, first)
+	*out = append(*out, '[')
+	l := p.pairList(id)
+	for i := 0; i < len(l); i++ {
+		if i > 0 {
+			*out = append(*out, ',')
+		}
+		*out = append(*out, '[')
+		p.appendNode(out, l[i].Key)
+		*out = append(*out, ',')
+		p.appendNode(out, l[i].Val)
+		*out = append(*out, ']')
+	}
+	*out = append(*out, ']')
+}
+
+func (p *const Program) appendFilters(out *Vec[byte], key string, id ListId, first *bool) {
+	if id == NoList {
+		return
+	}
+	appendKey(out, key, first)
+	*out = append(*out, '[')
+	l := p.filterList(id)
+	for i := 0; i < len(l); i++ {
+		if i > 0 {
+			*out = append(*out, ',')
+		}
+		f := l[i]
+		f2 := true
+		*out = append(*out, '{')
+		if f.IsIndex {
+			p.appendStringField(out, "type", "index", &f2)
+			p.appendStrField(out, "value", f.Value, &f2)
+		} else {
+			p.appendStringField(out, "type", "filter", &f2)
+			appendKey(out, "expr", &f2)
+			p.appendNode(out, f.Expr)
+		}
+		if f.Pos != NoPos {
+			appendKey(out, "position", &f2)
+			*out = strconv.AppendInt(move *out, int64(f.Pos), 10)
+		}
+		*out = append(*out, '}')
+	}
+	*out = append(*out, ']')
+}
+
+func (p *const Program) appendParts(out *Vec[byte], id ListId, first *bool) {
+	if id == NoList {
+		return
+	}
+	appendKey(out, "parts", first)
+	*out = append(*out, '[')
+	l := p.partList(id)
+	for i := 0; i < len(l); i++ {
+		if i > 0 {
+			*out = append(*out, ',')
+		}
+		part := l[i]
+		if part.IsText {
+			appendJSONString(out, p.Text.Bytes(part.Text))
+		} else {
+			*out = append(*out, '{')
+			b := true
+			appendKey(out, "expression", &b)
+			p.appendNode(out, part.Expr)
+			if part.Pos != NoPos {
+				appendKey(out, "position", &b)
+				*out = strconv.AppendInt(move *out, int64(part.Pos), 10)
+			}
+			*out = append(*out, '}')
+		}
+	}
+	*out = append(*out, ']')
+}
+
+func (p *const Program) appendTerms(out *Vec[byte], id ListId, first *bool) {
+	if id == NoList {
+		return
+	}
+	appendKey(out, "terms", first)
+	*out = append(*out, '[')
+	l := p.termList(id)
+	for i := 0; i < len(l); i++ {
+		if i > 0 {
+			*out = append(*out, ',')
+		}
+		t := l[i]
+		b := true
+		*out = append(*out, '{')
+		appendKey(out, "descending", &b)
+		if t.Descending {
+			*out = append(*out, "true"...)
+		} else {
+			*out = append(*out, "false"...)
+		}
+		appendKey(out, "expression", &b)
+		p.appendNode(out, t.Expr)
+		*out = append(*out, '}')
+	}
+	*out = append(*out, ']')
+}
+
+func (p *const Program) appendGroup(out *Vec[byte], n Node, first *bool) {
+	if n.Flags&FlagHasGroup == 0 {
+		return
+	}
+	appendKey(out, "group", first)
+	*out = append(*out, '{')
+	b := true
+	p.appendPairList(out, "lhs", p.NodeGroupPairs(&n), &b)
+	gpos := p.NodeGroupPos(&n)
+	if gpos != NoPos {
+		appendKey(out, "position", &b)
+		*out = strconv.AppendInt(move *out, int64(gpos), 10)
+	}
+	*out = append(*out, '}')
+}
+
+func (p *const Program) appendSlot(out *Vec[byte], n Node, first *bool) {
+	slot := p.NodeSlot(&n)
+	if n.Kind() != TParent || int(slot) >= len(p.Slots) {
+		return
+	}
+	s := p.Slots[int(slot)]
+	appendKey(out, "slot", first)
+	*out = append(*out, '{')
+	b := true
+	p.appendStrField(out, "label", s.Label, &b)
+	appendKey(out, "level", &b)
+	*out = strconv.AppendInt(move *out, int64(s.Level), 10)
+	appendKey(out, "index", &b)
+	*out = strconv.AppendInt(move *out, int64(s.Index), 10)
+	*out = append(*out, '}')
+}
+
+func nodeTypeName(t NodeType) string {
+	switch t {
+	case TName:
+		return "name"
+	case TVariable:
+		return "variable"
+	case TString:
+		return "string"
+	case TNumber:
+		return "number"
+	case TValue:
+		return "value"
+	case TRegex:
+		return "regex"
+	case TOperator:
+		return "operator"
+	case TTemplate:
+		return "template"
+	case TBinary:
+		return "binary"
+	case TBind:
+		return "bind"
+	case TApply:
+		return "apply"
+	case TUnary:
+		return "unary"
+	case TBlock:
+		return "block"
+	case TFunction:
+		return "function"
+	case TPartial:
+		return "partial"
+	case TLambda:
+		return "lambda"
+	case TCondition:
+		return "condition"
+	case TTransform:
+		return "transform"
+	case TPath:
+		return "path"
+	case TFilter:
+		return "filter"
+	case TSort:
+		return "sort"
+	case TParent:
+		return "parent"
+	case TWildcard:
+		return "wildcard"
+	case TDescendant:
+		return "descendant"
+	default:
+		return ""
+	}
+}
+
+func (p *const Program) appendValueField(out *Vec[byte], n Node, first *bool) {
+	switch n.Kind() {
+	case TName, TVariable, TString, TOperator, TWildcard, TDescendant, TFunction, TPartial, TUnary, TBinary, TTemplate:
+		p.appendStrField(out, "value", n.Value, first)
+	case TNumber:
+		appendKey(out, "value", first)
+		p.appendNumber(out, p.NumValue(&n))
+	case TValue:
+		appendKey(out, "value", first)
+		switch n.ValKind() {
+		case 1:
+			*out = append(*out, "false"...)
+		case 2:
+			*out = append(*out, "true"...)
+		default:
+			*out = append(*out, "null"...)
+		}
+	case TRegex:
+		appendKey(out, "value", first)
+		*out = append(*out, '{')
+		b := true
+		p.appendStrField(out, "regex", n.Value, &b)
+		p.appendStrField(out, "flags", p.NodeRegexFlags(&n), &b)
+		*out = append(*out, '}')
+	}
+}
+
+func (p *const Program) appendNode(out *Vec[byte], id NodeId) {
+	if id == NoNode || int(id) >= len(p.Nodes) {
+		*out = append(*out, "null"...)
+		return
+	}
+	n := p.Nodes[int(id)]
+	kind := n.Kind()
+	first := true
+	*out = append(*out, '{')
+	name := nodeTypeName(kind)
+	if name != "" {
+		p.appendStringField(out, "type", name, &first)
+	}
+	p.appendValueField(out, n, &first)
+	p.appendPos(out, n, &first)
+
+	switch kind {
+	case TBinary, TBind, TApply:
+		// TBind/TApply value fields are not in nodeTypeName/value switch; do them here.
+		if kind == TBind || kind == TApply {
+			// value was omitted above for these types
+			p.appendStrField(out, "value", n.Value, &first)
+		}
+		p.appendNodeField(out, "lhs", n.Child0, &first)
+		p.appendNodeField(out, "rhs", n.Child1, &first)
+	case TUnary:
+		// Determine spelling by comparing bytes to '[' and '{'.
+		vb := p.Text.Bytes(n.Value)
+		if len(vb) == 1 && vb[0] == '[' {
+			p.appendIdList(out, "expressions", n.List, &first)
+		} else if len(vb) == 1 && vb[0] == '{' {
+			p.appendPairList(out, "lhs", n.List, &first)
+		} else {
+			p.appendNodeField(out, "expression", n.Child0, &first)
+		}
+	case TFunction, TPartial:
+		p.appendIdList(out, "arguments", n.List, &first)
+		p.appendNodeField(out, "procedure", n.Child0, &first)
+	case TLambda:
+		p.appendIdList(out, "arguments", n.List, &first)
+		p.appendNodeField(out, "body", n.Child0, &first)
+		if n.Flags&FlagHasSig != 0 {
+			p.appendStrField(out, "signature", p.NodeSig(&n), &first)
+		}
+	case TBlock:
+		p.appendIdList(out, "expressions", n.List, &first)
+	case TCondition:
+		p.appendNodeField(out, "condition", n.Child0, &first)
+		p.appendNodeField(out, "then", n.Child1, &first)
+		p.appendNodeField(out, "else", n.Child2, &first)
+	case TTransform:
+		p.appendNodeField(out, "pattern", n.Child0, &first)
+		p.appendNodeField(out, "update", n.Child1, &first)
+		p.appendNodeField(out, "delete", n.Child2, &first)
+	case TTemplate:
+		p.appendParts(out, n.List, &first)
+	case TPath:
+		p.appendIdList(out, "steps", n.List, &first)
+	case TSort:
+		p.appendTerms(out, n.List, &first)
+	case TFilter:
+		p.appendNodeField(out, "expr", n.Child0, &first)
+	}
+
+	p.appendGroup(out, n, &first)
+	p.appendSlot(out, n, &first)
+	p.appendFilters(out, "predicate", p.NodePred(&n), &first)
+	p.appendFilters(out, "stages", p.NodeStages(&n), &first)
+	if n.Flags&FlagHasFocus != 0 {
+		p.appendStrField(out, "focus", p.NodeFocus(&n), &first)
+	}
+	if n.Flags&FlagHasIndex != 0 {
+		p.appendStrField(out, "index", p.NodeIndex(&n), &first)
+	}
+	appendBitField(out, "keepArray", n, FlagKeepArray, &first)
+	appendBitField(out, "keepSingletonArray", n, FlagKeepSingletonArray, &first)
+	appendBitField(out, "consarray", n, FlagConsArray, &first)
+	appendBitField(out, "tuple", n, FlagTuple, &first)
+	appendBitField(out, "thunk", n, FlagThunk, &first)
+	*out = append(*out, '}')
+}
+
+// WriteAST appends the JSON AST (the shape tools/gen-ast-golden.mjs clean()
+// produces) to out.
+func (p *const Program) WriteAST(out *Vec[byte]) {
+	p.appendNode(out, p.Root)
+}

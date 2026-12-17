@@ -1,0 +1,129 @@
+package value
+
+import (
+	"crypto/rand"
+	"math/bits"
+)
+
+// Word-at-a-time helpers for the byte loops every evaluation runs: scanning
+// JSON strings, hashing keys and comparing them.
+
+func load64(b []const byte, i int) uint64 {
+	w := b[i : i+8]
+	return uint64(w[0]) | uint64(w[1])<<8 | uint64(w[2])<<16 | uint64(w[3])<<24 |
+		uint64(w[4])<<32 | uint64(w[5])<<40 | uint64(w[6])<<48 | uint64(w[7])<<56
+}
+
+func load32(b []const byte, i int) uint64 {
+	w := b[i : i+4]
+	return uint64(w[0]) | uint64(w[1])<<8 | uint64(w[2])<<16 | uint64(w[3])<<24
+}
+
+const (
+	onesWord  uint64 = 0x0101010101010101
+	highsWord uint64 = 0x8080808080808080
+)
+
+// plainPrefix returns the index of the first byte at or after i that a JSON
+// string scanner must look at: a quote, a backslash, a control character or a
+// byte outside ASCII. It returns len(b) when there is none.
+func plainPrefix(b []const byte, i int) int {
+	for i+8 <= len(b) {
+		w := load64(b, i)
+		q := w ^ (onesWord * '"')
+		s := w ^ (onesWord * '\\')
+		m := ((q - onesWord) &^ q) | ((s - onesWord) &^ s) | ((w - onesWord*0x20) &^ w) | w
+		m &= highsWord
+		if m != 0 {
+			return i + bits.TrailingZeros64(m)/8
+		}
+		i += 8
+	}
+	for i < len(b) {
+		c := b[i]
+		if c == '"' || c == '\\' || c < 0x20 || c >= 0x80 {
+			return i
+		}
+		i++
+	}
+	return i
+}
+
+// hashSeed differs per process, so that keys in untrusted input cannot be
+// chosen to collide. Hashes never influence a result or its order.
+var hashSeed uint64 = newHashSeed()
+
+func newHashSeed() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0x9E3779B97F4A7C15
+	}
+	return load64(b[:], 0)
+}
+
+const (
+	hashK0 uint64 = 0xA0761D6478BD642F
+	hashK1 uint64 = 0xE7037ED1A0B428DB
+)
+
+func hashFold(a, b uint64) uint64 {
+	hi, lo := bits.Mul64(a, b)
+	return hi ^ lo
+}
+
+func hashBytes(b []const byte) uint32 {
+	n := len(b)
+	h := hashSeed ^ uint64(n)*hashK0
+	i := 0
+	for i+16 <= n {
+		h = hashFold(load64(b, i)^hashK1, load64(b, i+8)^h)
+		i += 16
+	}
+	var x, y uint64
+	r := n - i
+	if r >= 8 {
+		x = load64(b, i)
+		y = load64(b, n-8)
+	} else if r >= 4 {
+		x = load32(b, i)
+		y = load32(b, n-4)
+	} else if r > 0 {
+		x = uint64(b[i])<<16 | uint64(b[i+r/2])<<8 | uint64(b[n-1])
+	}
+	h = hashFold(x^hashK1, y^h)
+	h = hashFold(h^hashK0, hashK1)
+	return uint32(h) ^ uint32(h>>32)
+}
+
+func bytesEqual(a, b []const byte) bool {
+	n := len(a)
+	if n != len(b) {
+		return false
+	}
+	if n < 8 {
+		if n >= 4 {
+			return load32(a, 0) == load32(b, 0) && load32(a, n-4) == load32(b, n-4)
+		}
+		for i := 0; i < n; i++ {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+	i := 0
+	for i+8 <= n {
+		if load64(a, i) != load64(b, i) {
+			return false
+		}
+		i += 8
+	}
+	return load64(a, n-8) == load64(b, n-8)
+}
+
+// HashBytes hashes b with the process's seed. The value is only meaningful
+// within this process.
+func HashBytes(b []const byte) uint32 { return hashBytes(b) }
+
+// BytesEqual reports whether a and b have the same bytes.
+func BytesEqual(a, b []const byte) bool { return bytesEqual(a, b) }

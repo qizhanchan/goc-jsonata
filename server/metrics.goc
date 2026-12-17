@@ -1,0 +1,420 @@
+// Package server implements the jsonatad rule store and HTTP API.
+package server
+
+import (
+	"os"
+	"queue"
+	"slices"
+	"strconv"
+	"sync"
+	"thread"
+	"time"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// Field is one structured field in a log line.
+type Field struct {
+	Key    string
+	Str    string
+	Num    int64
+	IsNum  bool
+	IsBool bool
+	Bool   bool
+}
+
+// FStr is a string log field.
+func FStr(key, val string) Field { return Field{Key: key, Str: val} }
+
+// FInt is an integer log field.
+func FInt(key string, val int64) Field { return Field{Key: key, Num: val, IsNum: true} }
+
+// FBool is a boolean log field.
+func FBool(key string, val bool) Field { return Field{Key: key, Bool: val, IsBool: true} }
+
+// Logger writes one JSON object per line to stderr from a background
+// writer thread. Sending is non-blocking: if stderr is an unread pipe the
+// queue fills and further lines are dropped instead of blocking the server.
+// It is safe to copy and share between threads.
+type Logger struct {
+	q       queue.Queue[string]
+	pending sync.Mutex[int64]
+	level   sync.Mutex[int]
+}
+
+func levelRank(level string) int {
+	switch level {
+	case "debug":
+		return 0
+	case "warn":
+		return 2
+	case "error":
+		return 3
+	default:
+		return 1
+	}
+}
+
+// SetLevel sets the minimum level logged: debug, info, warn or error.
+func (l *const Logger) SetLevel(level string) {
+	r := levelRank(level)
+	l.level.With(func(x *int) { *x = r })
+}
+
+func (l *const Logger) enabled(rank int) bool {
+	cur := 1
+	l.level.With(func(x *int) { cur = *x })
+	return rank >= cur
+}
+
+// NewLogger makes a JSON logger on stderr.
+func NewLogger() Logger {
+	q := queue.New[string](16384)
+	pending := sync.NewMutex[int64](0)
+	qq := q
+	pp := pending
+	h := thread.Spawn(new(move func() {
+		for {
+			recv := qq.Recv()
+			if recv == nil {
+				return
+			}
+			line := recv
+			f := os.Stderr()
+			_, _ = f.WriteString(line)
+			pp.With(func(n *int64) {
+				if *n > 0 {
+					*n--
+				}
+			})
+		}
+	}))
+	h.Detach()
+	return Logger{q: q, pending: pending, level: sync.NewMutex[int](1)}
+}
+
+func appendStrField(out *Vec[byte], key, val string, first *bool) {
+	if !*first {
+		*out = append(*out, ',')
+	}
+	*first = false
+	value.EncodeString(out, []const byte(key))
+	*out = append(*out, ':')
+	value.EncodeString(out, []const byte(val))
+}
+
+// Log queues one JSON line if level is at or above the configured level.
+// Message and field values are JSON-escaped, so a newline in a value cannot
+// start a new log line. Callers must still avoid passing secrets or bodies.
+func (l *const Logger) Log(level, msg string, fields ...Field) {
+	rank := levelRank(level)
+	if !l.enabled(rank) {
+		return
+	}
+	l.logAt(level, msg, fields...)
+}
+
+// Debug logs a debug line when the level is debug.
+func (l *const Logger) Debug(msg string, fields ...Field) {
+	if !l.enabled(0) {
+		return
+	}
+	l.logAt("debug", msg, fields...)
+}
+
+// DebugEnabled reports whether debug logging is on.
+func (l *const Logger) DebugEnabled() bool { return l.enabled(0) }
+
+func (l *const Logger) logAt(level, msg string, fields ...Field) {
+	var out Vec[byte]
+	out = append(out, '{')
+	first := true
+	appendStrField(&out, "time", time.Now().UTC().Format(time.RFC3339Nano), &first)
+	appendStrField(&out, "level", level, &first)
+	appendStrField(&out, "msg", msg, &first)
+	for i := 0; i < len(fields); i++ {
+		f := fields[i]
+		if !first {
+			out = append(out, ',')
+		}
+		first = false
+		value.EncodeString(&out, []const byte(f.Key))
+		out = append(out, ':')
+		switch {
+		case f.IsNum:
+			out = strconv.AppendInt(move out, f.Num, 10)
+		case f.IsBool:
+			if f.Bool {
+				out = append(out, "true"...)
+			} else {
+				out = append(out, "false"...)
+			}
+		default:
+			value.EncodeString(&out, []const byte(f.Str))
+		}
+	}
+	out = append(out, '}', '\n')
+	line := string(out[:])
+	l.pending.With(func(n *int64) { *n++ })
+	if leftover := l.q.TrySend(move line); leftover != nil {
+		l.pending.With(func(n *int64) {
+			if *n > 0 {
+				*n--
+			}
+		})
+	}
+}
+
+// Info logs an informational line.
+func (l *const Logger) Info(msg string, fields ...Field) {
+	if !l.enabled(1) {
+		return
+	}
+	l.logAt("info", msg, fields...)
+}
+
+// Warn logs a warning line.
+func (l *const Logger) Warn(msg string, fields ...Field) {
+	if !l.enabled(2) {
+		return
+	}
+	l.logAt("warn", msg, fields...)
+}
+
+// Error logs an error line.
+func (l *const Logger) Error(msg string, fields ...Field) {
+	if !l.enabled(3) {
+		return
+	}
+	l.logAt("error", msg, fields...)
+}
+
+// Flush waits briefly for queued lines to be written.
+func (l *const Logger) Flush() {
+	for i := 0; i < 2000; i++ {
+		n := int64(0)
+		l.pending.With(func(p *int64) { n = *p })
+		if n <= 0 {
+			return
+		}
+		time.Sleep(1 * time.Millisecond)
+	}
+}
+
+// Metric bucket upper bounds in nanoseconds (seconds: .001 .005 .01 .025 .05
+// .1 .25 .5 1 2.5 5 10, then +Inf).
+var metricBuckets = [12]int64{
+	1_000_000, 5_000_000, 10_000_000, 25_000_000, 50_000_000, 100_000_000,
+	250_000_000, 500_000_000, 1_000_000_000, 2_500_000_000, 5_000_000_000, 10_000_000_000,
+}
+
+var metricLE = [12]string{
+	"0.001", "0.005", "0.01", "0.025", "0.05", "0.1",
+	"0.25", "0.5", "1", "2.5", "5", "10",
+}
+
+type metricState struct {
+	statusReqs   map[int]int64
+	ruleReqs     map[string]int64 // rule + "\x00" + status
+	ruleHist     map[string]int64 // rule + "\x00" + bucket index
+	ruleHistSum  map[string]int64
+	ruleHistCnt  map[string]int64
+	globalHist   [13]int64
+	globalSum    int64
+	globalCnt    int64
+	ruleActive   map[string]int64
+	globalActive int64
+}
+
+// Metrics collects bounded-label Prometheus metrics. Rule labels are only
+// added by callers when the rule exists in the store.
+type Metrics struct {
+	m sync.Mutex[metricState]
+}
+
+// NewMetrics creates an empty metrics registry.
+func NewMetrics() Metrics {
+	st := metricState{
+		statusReqs:  map[int]int64{},
+		ruleReqs:    map[string]int64{},
+		ruleHist:    map[string]int64{},
+		ruleHistSum: map[string]int64{},
+		ruleHistCnt: map[string]int64{},
+		ruleActive:  map[string]int64{},
+	}
+	return Metrics{m: sync.NewMutex[metricState](move st)}
+}
+
+func bucketIndex(durNs int64) int {
+	for i := 0; i < len(metricBuckets); i++ {
+		if durNs <= metricBuckets[i] {
+			return i
+		}
+	}
+	return len(metricBuckets)
+}
+
+func ruleStatusKey(rule string, status int) string {
+	return rule + "\x00" + strconv.Itoa(status)
+}
+
+func ruleBucketKey(rule string, b int) string {
+	return rule + "\x00" + strconv.Itoa(b)
+}
+
+// RecordRequest records one finished HTTP request. hasRule must only be true
+// when rule is the validated name of an existing rule.
+func (m *const Metrics) RecordRequest(rule string, hasRule bool, status int, durNs int64) {
+	b := bucketIndex(durNs)
+	m.m.With(func(st *metricState) {
+		st.statusReqs[status]++
+		st.globalCnt++
+		st.globalSum += durNs
+		st.globalHist[12]++
+		for i := b; i < 12; i++ {
+			st.globalHist[i]++
+		}
+		if hasRule {
+			st.ruleReqs[ruleStatusKey(rule, status)]++
+			st.ruleHistCnt[rule]++
+			st.ruleHistSum[rule] += durNs
+			for i := b; i < 12; i++ {
+				st.ruleHist[ruleBucketKey(rule, i)]++
+			}
+			// +Inf bucket is stored separately in a synthetic index 12.
+			st.ruleHist[ruleBucketKey(rule, 12)]++
+		}
+	})
+}
+
+// IncActive records the start of one evaluation.
+func (m *const Metrics) IncActive(rule string, hasRule bool) {
+	m.m.With(func(st *metricState) {
+		st.globalActive++
+		if hasRule {
+			st.ruleActive[rule]++
+		}
+	})
+}
+
+// DecActive records the end of one evaluation.
+func (m *const Metrics) DecActive(rule string, hasRule bool) {
+	m.m.With(func(st *metricState) {
+		st.globalActive--
+		if hasRule {
+			if v := st.ruleActive[rule]; v > 0 {
+				st.ruleActive[rule] = v - 1
+			}
+		}
+	})
+}
+
+func appendMetric(out *Vec[byte], name, labels string, val int64) {
+	*out = append(*out, name...)
+	if len(labels) > 0 {
+		*out = append(*out, '{')
+		*out = append(*out, labels...)
+		*out = append(*out, '}')
+	}
+	*out = append(*out, ' ')
+	*out = strconv.AppendInt(move *out, val, 10)
+	*out = append(*out, '\n')
+}
+
+// Render returns the Prometheus text exposition. queueLen is the current
+// pending evaluation queue length.
+func (m *const Metrics) Render(queueLen int) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, "# HELP jsonatad_requests_total HTTP requests by status.\n"...)
+	out = append(out, "# TYPE jsonatad_requests_total counter\n"...)
+	out = append(out, "# HELP jsonatad_rule_requests_total Rule requests by rule and status.\n"...)
+	out = append(out, "# TYPE jsonatad_rule_requests_total counter\n"...)
+	out = append(out, "# HELP jsonatad_request_duration_seconds Request duration histogram.\n"...)
+	out = append(out, "# TYPE jsonatad_request_duration_seconds histogram\n"...)
+	out = append(out, "# HELP jsonatad_rule_duration_seconds Rule evaluation/request duration histogram.\n"...)
+	out = append(out, "# TYPE jsonatad_rule_duration_seconds histogram\n"...)
+	out = append(out, "# HELP jsonatad_active_evaluations Current evaluations.\n"...)
+	out = append(out, "# TYPE jsonatad_active_evaluations gauge\n"...)
+	out = append(out, "# HELP jsonatad_queue_length Pending evaluation jobs.\n"...)
+	out = append(out, "# TYPE jsonatad_queue_length gauge\n"...)
+	m.m.With(func(st *metricState) {
+		if len(st.statusReqs) == 0 {
+			out = append(out, "jsonatad_requests_total 0\n"...)
+		} else {
+			keys := Vec[int]{}
+			for s := range st.statusReqs {
+				keys.push(s)
+			}
+			slices.Sort(keys[:])
+			for _, s := range keys {
+				lbl := "status=\"" + strconv.Itoa(s) + "\""
+				appendMetric(&out, "jsonatad_requests_total", lbl, st.statusReqs[s])
+			}
+		}
+		// Global histogram.
+		for i := 0; i < 12; i++ {
+			lbl := "le=\"" + metricLE[i] + "\""
+			appendMetric(&out, "jsonatad_request_duration_seconds_bucket", lbl, st.globalHist[i])
+		}
+		appendMetric(&out, "jsonatad_request_duration_seconds_bucket", "le=\"+Inf\"", st.globalHist[12])
+		appendMetric(&out, "jsonatad_request_duration_seconds_sum", "", st.globalSum)
+		appendMetric(&out, "jsonatad_request_duration_seconds_count", "", st.globalCnt)
+		appendMetric(&out, "jsonatad_active_evaluations", "", st.globalActive)
+		appendMetric(&out, "jsonatad_queue_length", "", int64(queueLen))
+
+		// Rule request counters.
+		rkeys := Vec[string]{}
+		for k := range st.ruleReqs {
+			rkeys.push(k)
+		}
+		slices.Sort(rkeys[:])
+		for _, k := range rkeys {
+			sep := -1
+			for i := 0; i < len(k); i++ {
+				if k[i] == 0 {
+					sep = i
+					break
+				}
+			}
+			rule := k
+			status := ""
+			if sep >= 0 {
+				rule = k[:sep]
+				status = k[sep+1:]
+			}
+			lbl := "rule=\"" + rule + "\",status=\"" + status + "\""
+			appendMetric(&out, "jsonatad_rule_requests_total", lbl, st.ruleReqs[k])
+		}
+		// Rule histograms and active gauges.
+		names := Vec[string]{}
+		for name := range st.ruleHistCnt {
+			names.push(name)
+		}
+		for name := range st.ruleActive {
+			found := false
+			for _, n := range names {
+				if n == name {
+					found = true
+					break
+				}
+			}
+			if !found {
+				names.push(name)
+			}
+		}
+		slices.Sort(names[:])
+		for _, name := range names {
+			rl := "rule=\"" + name + "\""
+			for i := 0; i < 12; i++ {
+				lbl := rl + ",le=\"" + metricLE[i] + "\""
+				appendMetric(&out, "jsonatad_rule_duration_seconds_bucket", lbl, st.ruleHist[ruleBucketKey(name, i)])
+			}
+			lbl := rl + ",le=\"+Inf\""
+			appendMetric(&out, "jsonatad_rule_duration_seconds_bucket", lbl, st.ruleHist[ruleBucketKey(name, 12)])
+			appendMetric(&out, "jsonatad_rule_duration_seconds_sum", rl, st.ruleHistSum[name])
+			appendMetric(&out, "jsonatad_rule_duration_seconds_count", rl, st.ruleHistCnt[name])
+			appendMetric(&out, "jsonatad_active_evaluations", rl, st.ruleActive[name])
+		}
+	})
+	return out
+}

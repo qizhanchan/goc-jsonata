@@ -1,0 +1,156 @@
+package format
+
+import (
+	"encoding/json"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type datetimeGolden struct {
+	K   string `json:"k"`
+	Now string `json:"now"`
+	MS  string `json:"ms"`
+	P   string `json:"p"`
+	TZ  string `json:"tz"`
+	S   string `json:"s"`
+	R   string `json:"r"`
+	E   string `json:"e"`
+	U   bool   `json:"u"`
+	Nan bool   `json:"nan"`
+}
+
+func TestDateTimeGoldenJSONL(t *testing.T) {
+	data, err := os.ReadFileString("testdata/datetime.jsonl")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	lines := strings.Split(data, "\n")
+	counts := map[string]int{}
+	failures := 0
+	for ln, line := range lines {
+		if len(line) == 0 {
+			continue
+		}
+		var tc datetimeGolden
+		if jerr := json.Unmarshal([]const byte(line), &tc); jerr != nil {
+			t.Fatalf("line %d: bad JSON: %v", ln+1, jerr)
+		}
+		counts[tc.K]++
+		if tc.K == "df" {
+			ms, perr := strconv.ParseInt(tc.MS, 10, 64)
+			if perr != nil {
+				t.Fatalf("line %d: bad ms %q", ln+1, tc.MS)
+			}
+			var pic ?[]const byte = nil
+			var tz ?[]const byte = nil
+			if tc.P != "" {
+				pic = []const byte(tc.P)
+			}
+			if tc.TZ != "" {
+				tz = []const byte(tc.TZ)
+			}
+			res, ferr := FormatDateTime(ms, pic, tz)
+			if tc.E != "" {
+				if ferr == nil {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: formatDateTime(%d, %q, %q): got %q, want error %s", ln+1, ms, tc.P, tc.TZ, string(res[:]), tc.E)
+					}
+				} else if errorCode(ferr) != tc.E {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: formatDateTime(%d, %q, %q): error %s, want %s", ln+1, ms, tc.P, tc.TZ, errorCode(ferr), tc.E)
+					}
+				}
+				continue
+			}
+			if ferr != nil {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: formatDateTime(%d, %q, %q): error %v, want %q", ln+1, ms, tc.P, tc.TZ, ferr, tc.R)
+				}
+				continue
+			}
+			if string(res[:]) != tc.R {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: formatDateTime(%d, %q, %q): got %q, want %q", ln+1, ms, tc.P, tc.TZ, string(res[:]), tc.R)
+				}
+			}
+		} else if tc.K == "dp" {
+			var pic ?[]const byte = nil
+			if tc.P != "" {
+				pic = []const byte(tc.P)
+			}
+			nowMs, nerr := strconv.ParseInt(tc.Now, 10, 64)
+			if nerr != nil {
+				nowMs = 0
+			}
+			ms, ok, ferr := ParseDateTime([]const byte(tc.S), pic, nowMs)
+			if tc.E != "" {
+				if ferr == nil {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: parseDateTime(%q, %q): got (%d,%v), want error %s", ln+1, tc.S, tc.P, ms, ok, tc.E)
+					}
+				} else if errorCode(ferr) != tc.E {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: parseDateTime(%q, %q): error %s, want %s", ln+1, tc.S, tc.P, errorCode(ferr), tc.E)
+					}
+				}
+				continue
+			}
+			if ferr != nil {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: parseDateTime(%q, %q): error %v, want %s", ln+1, tc.S, tc.P, ferr, tc.R)
+				}
+				continue
+			}
+			if tc.U {
+				if ok {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: parseDateTime(%q, %q): got %d, want undefined", ln+1, tc.S, tc.P, ms)
+					}
+				}
+				continue
+			}
+			if tc.Nan {
+				if ok {
+					failures++
+					if failures <= 40 {
+						t.Errorf("line %d: parseDateTime(%q, %q): got %d, want NaN", ln+1, tc.S, tc.P, ms)
+					}
+				}
+				continue
+			}
+			if !ok {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: parseDateTime(%q, %q): undefined, want %s", ln+1, tc.S, tc.P, tc.R)
+				}
+				continue
+			}
+			if strconv.FormatInt(ms, 10) != tc.R {
+				failures++
+				if failures <= 40 {
+					t.Errorf("line %d: parseDateTime(%q, %q): got %d, want %s", ln+1, tc.S, tc.P, ms, tc.R)
+				}
+			}
+		}
+	}
+	t.Logf("datetime golden: total %d, format=%d parse=%d failures=%d", len(lines)-1, counts["df"], counts["dp"], failures)
+	if counts["df"] < 3000 {
+		t.Errorf("formatDateTime golden has only %d cases", counts["df"])
+	}
+	if counts["dp"] < 2000 {
+		t.Errorf("parseDateTime golden has only %d cases", counts["dp"])
+	}
+	if failures > 40 {
+		t.Errorf("... and %d more failures", failures-40)
+	}
+}

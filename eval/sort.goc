@@ -1,0 +1,220 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func sortType(it *Interp, v value.Val) int {
+	switch v_tv := v.(type) {
+	case value.Undef:
+		return 0
+	case value.Str:
+		return 1
+	case value.Int, value.Num, value.Big:
+		return 2
+	default:
+		return 3
+	}
+}
+
+// compareSort returns the comparison result as the reference comparator
+// does: true means a should come after b (swap in merge).
+func (it *Interp) compareSort(prog *const parser.Program, progId uint32, terms []const parser.Term, a, b value.Val, env uint32, isTuple bool, pos int, hasPos bool) (bool, error) {
+	comp := 0
+	rb := it.beginRollback()
+	for ti := 0; ti < len(terms) && comp == 0; ti++ {
+		term := terms[ti]
+		actx := a
+		aenv := env
+		if isTuple {
+			if at, ok := it.tupleGet(a, "@"); ok {
+				actx = at
+			} else {
+				actx = value.Val.Undef
+			}
+			aenv = it.frameFromTuple(env, a)
+		}
+		aa, err := it.evaluate(prog, progId, term.Expr, actx, aenv)
+		if err != nil {
+			it.endRollback(rb, false)
+			return false, err
+		}
+		bctx := b
+		benv := env
+		if isTuple {
+			if bt, ok := it.tupleGet(b, "@"); ok {
+				bctx = bt
+			} else {
+				bctx = value.Val.Undef
+			}
+			benv = it.frameFromTuple(env, b)
+		}
+		bb, err := it.evaluate(prog, progId, term.Expr, bctx, benv)
+		if err != nil {
+			it.endRollback(rb, false)
+			return false, err
+		}
+		atype := sortType(it, aa)
+		btype := sortType(it, bb)
+		if atype == 0 {
+			if btype == 0 {
+				comp = 0
+			} else {
+				comp = 1
+			}
+			continue
+		}
+		if btype == 0 {
+			comp = -1
+			continue
+		}
+		if atype != 1 && atype != 2 || btype != 1 && btype != 2 {
+			bad := bb
+			if atype != 1 && atype != 2 {
+				bad = aa
+			}
+			e := new(Error{Code: "T2008", Position: pos, HasPosition: hasPos, Value: bad, HasValue: true})
+			it.endRollback(rb, false)
+			return false, e
+		}
+		if atype != btype {
+			e := new(Error{Code: "T2007", Position: pos, HasPosition: hasPos, Value: aa, HasValue: true, Value2: bb, HasValue2: true})
+			it.endRollback(rb, false)
+			return false, e
+		}
+		if it.strictEqual(aa, bb) {
+			continue
+		}
+		less := false
+		if atype == 2 {
+			if !it.isNaNVal(aa) && !it.isNaNVal(bb) {
+				less = value.CompareNumbers(it.store, aa, bb) < 0
+			}
+		} else {
+			sa, _ := valStrOf(aa)
+			sb, _ := valStrOf(bb)
+			less = it.store.StrCompare(sa, sb) < 0
+		}
+		if less {
+			comp = -1
+		} else {
+			comp = 1
+		}
+		if term.Descending {
+			comp = -comp
+		}
+	}
+	it.endRollback(rb, true)
+	return comp == 1, nil
+}
+
+// sorter says how two values compare: by the terms of an order-by, by a
+// function, or as numbers or strings.
+type sorter struct {
+	prog    ?*const parser.Program // order-by
+	progId  uint32
+	terms   parser.ListId
+	isTuple bool
+	pos     int
+	hasPos  bool
+	env     uint32
+	comp    value.Val // a function, or undefined
+	strings bool
+}
+
+// sortAfter reports whether a comes after b.
+func (it *Interp) sortAfter(s *const sorter, a, b value.Val) (bool, error) {
+	if s.prog != nil {
+		terms := it.termList(s.prog, s.terms)
+		return it.compareSort(s.prog, s.progId, terms, a, b, s.env, s.isTuple, s.pos, s.hasPos)
+	}
+	if !isUndef(s.comp) {
+		return it.comparatorResult(s.comp, a, b, s.env)
+	}
+	if s.strings {
+		sa, _ := valStrOf(a)
+		sb, _ := valStrOf(b)
+		return it.store.StrCompare(sa, sb) > 0, nil
+	}
+	return !it.isNaNVal(a) && !it.isNaNVal(b) && value.CompareNumbers(it.store, a, b) > 0, nil
+}
+
+// sortVals sorts n values of the value stack. It splits and compares in the
+// order the reference does: a comparator need not be consistent, and the
+// result, and the pair an error names, depend on that order.
+func (it *Interp) sortVals(s *const sorter, at, n int) error {
+	if n <= 1 {
+		return nil
+	}
+	if err := it.checkTime(); err != nil {
+		return err
+	}
+	mid := n / 2
+	if err := it.sortVals(s, at, mid); err != nil {
+		return err
+	}
+	if err := it.sortVals(s, at+mid, n-mid); err != nil {
+		return err
+	}
+	// Merge into place from a copy of the left half.
+	left := len(it.vals)
+	for i := 0; i < mid; i++ {
+		it.vals = append(it.vals, it.vals[at+i])
+	}
+	li, ri, out := 0, mid, at
+	for li < mid && ri < n {
+		if (li+ri)&0xFFF == 0xFFF {
+			if err := it.checkTime(); err != nil {
+				return err
+			}
+		}
+		swap, err := it.sortAfter(s, it.vals[left+li], it.vals[at+ri])
+		if err != nil {
+			return err
+		}
+		if swap {
+			it.vals[out] = it.vals[at+ri]
+			ri++
+		} else {
+			it.vals[out] = it.vals[left+li]
+			li++
+		}
+		out++
+	}
+	for li < mid {
+		it.vals[out] = it.vals[left+li]
+		li++
+		out++
+	}
+	it.vals.Truncate(left)
+	return nil
+}
+
+func (it *Interp) evalSortExpr(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	if isUndef(input) {
+		return value.Val.Undef, nil
+	}
+	isTuple := it.isArr(input) && it.flag(input, value.FlagTupleStream)
+	if !it.isArr(input) {
+		return input, nil
+	}
+	cnt := it.store.ArrLen(input)
+	if cnt <= 1 {
+		if isTuple {
+			input = it.store.AddArrFlagsVal(input, value.FlagTupleStream)
+		}
+		return input, nil
+	}
+	s := sorter{prog: prog, progId: progId, terms: n.List, isTuple: isTuple, pos: int(n.Position()), hasPos: n.Position() != parser.NoPos, env: env, comp: value.Val.Undef}
+	base := len(it.vals)
+	it.pushFlat(input)
+	if err := it.sortVals(&s, base, cnt); err != nil {
+		return value.Val.Undef, err
+	}
+	flags := value.ArrFlags(0)
+	if isTuple {
+		flags |= value.FlagTupleStream
+	}
+	return it.putVals(base, flags)
+}

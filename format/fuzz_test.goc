@@ -1,0 +1,137 @@
+package format
+
+import (
+	"math"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+var fuzzPictureRunes = []const rune{
+	'[', ']', '0', '1', '2', '9', '#', '.', ',', ';', '%', '\u2030', 'e', 'E', '-', '+', ':', ' ', '\t', '\n',
+	'a', 'b', 'Y', 'M', 'D', 'd', 'F', 'W', 'w', 'X', 'x', 'H', 'h', 'P', 'm', 's', 'f', 'Z', 'z', 'C', 'E',
+	'N', 'n', 'I', 'i', 'A', 'o', 't', 'c', '*', '_', '@', '\'', '"', '(', ')', '/', '\\',
+	'\u00e9', '\u0661', '\u0660', '\u066c', '\u066b', '\uff10', '\u2460', '\u245f', '\u00a0', '\u2028', '\u2029',
+	0xD800, 0xDFFF, 0x1F600,
+}
+
+var fuzzTextRunes = []const rune{
+	'0', '1', '2', '7', '9', 'a', 'b', 'c', 'X', 'Y', 'Z', ' ', '\t', '\n', '-', '+', ',', '.', ':', '/', '\\',
+	'h', 't', 's', 'n', 'd', 'r', 'o', 'e', 'A', 'M', 'P', 'T', 'H', 'E', 'R', 'S',
+	'\u0661', '\u0660', '\u066c', '\uff11', '\u00e9', '\u00df', 0xD800, 0x1F600,
+}
+
+func fuzzNext(state *uint64) uint64 {
+	x := *state
+	x ^= x << 13
+	x ^= x >> 7
+	x ^= x << 17
+	*state = x
+	return x
+}
+
+func fuzzRunes(state *uint64, alphabet []const rune, maxLen int) Vec[rune] {
+	var out Vec[rune]
+	n := int(fuzzNext(state) % uint64(maxLen+1))
+	for i := 0; i < n; i++ {
+		idx := int(fuzzNext(state) % uint64(len(alphabet)))
+		out = append(out, alphabet[idx])
+	}
+	return out
+}
+
+func TestFuzzPublicPicturesNoPanic(t *testing.T) {
+	const iterations = 200000
+	var s value.Store
+	s = value.NewStore(1 << 30)
+	vals := make(Vec[value.Val], 0, 5)
+	v0, _, _ := value.ParseNumberWithError(&s, []const byte("0"))
+	vals = append(vals, v0)
+	v1, _, _ := value.ParseNumberWithError(&s, []const byte("-1234.567"))
+	vals = append(vals, v1)
+	v2, _, _ := value.ParseNumberWithError(&s, []const byte("1e-8"))
+	vals = append(vals, v2)
+	v3, _, _ := value.ParseNumberWithError(&s, []const byte("9007199254740993"))
+	vals = append(vals, v3)
+	vals = append(vals, value.Val.Num(math.Inf(1)))
+	millisList := []const int64{0, -1, 1521801216617, 8640000000000000, -8640000000000000, math.MaxInt64, math.MinInt64}
+	var state uint64 = 0x9E3779B97F4A7C15
+	for it := 0; it < iterations; it++ {
+		picRunes := fuzzRunes(&state, fuzzPictureRunes, 28)
+		picBytes := runesToBytes(picRunes[:])
+		textRunes := fuzzRunes(&state, fuzzTextRunes, 18)
+		textBytes := runesToBytes(textRunes[:])
+		v := vals[int(fuzzNext(&state)%uint64(len(vals)))]
+		var opts NumberOptions
+		if fuzzNext(&state)&1 == 0 {
+			opts = DefaultNumberOptions()
+			// Randomly override a few option fields with a short random string.
+			optRunes := fuzzRunes(&state, fuzzPictureRunes, 3)
+			optStr := runeString(optRunes[:])
+			switch int(fuzzNext(&state) % 11) {
+			case 0:
+				opts.DecimalSeparator = optStr
+			case 1:
+				opts.GroupingSeparator = optStr
+			case 2:
+				opts.ExponentSeparator = optStr
+			case 3:
+				opts.Infinity = optStr
+			case 4:
+				opts.MinusSign = optStr
+			case 5:
+				opts.NaN = optStr
+			case 6:
+				opts.Percent = optStr
+			case 7:
+				opts.PerMille = optStr
+			case 8:
+				opts.ZeroDigit = optStr
+			case 9:
+				opts.Digit = optStr
+			case 10:
+				opts.PatternSeparator = optStr
+			}
+		}
+		_, _ = FormatNumber(&s, v, picBytes[:], &opts)
+		_, _ = FormatInteger(&s, v, picBytes[:])
+		_, _ = ParseInteger(&s, textBytes[:], picBytes[:])
+		ms := millisList[int(fuzzNext(&state)%uint64(len(millisList)))]
+		var tz ?[]const byte = nil
+		switch int(fuzzNext(&state) % 7) {
+		case 0:
+			tz = []const byte("abc")
+		case 1:
+			tz = []const byte("+0530")
+		case 2:
+			tz = []const byte("-0500")
+		case 3:
+			tz = textBytes[:]
+		default:
+		}
+		if fuzzNext(&state)%10 == 0 {
+			_, _ = FormatDateTime(ms, nil, tz)
+		} else {
+			var pic ?[]const byte = picBytes[:]
+			_, _ = FormatDateTime(ms, pic, tz)
+		}
+		var pic2 ?[]const byte = picBytes[:]
+		if fuzzNext(&state)%10 == 0 {
+			pic2 = nil
+		}
+		_, _, _ = ParseDateTime(textBytes[:], pic2, int64(fuzzNext(&state)))
+		if it%20000 == 19999 {
+			s = value.NewStore(1 << 30)
+			vals.Truncate(0)
+			w0, _, _ := value.ParseNumberWithError(&s, []const byte("0"))
+			vals = append(vals, w0)
+			w1, _, _ := value.ParseNumberWithError(&s, []const byte("-1234.567"))
+			vals = append(vals, w1)
+			w2, _, _ := value.ParseNumberWithError(&s, []const byte("1e-8"))
+			vals = append(vals, w2)
+			w3, _, _ := value.ParseNumberWithError(&s, []const byte("9007199254740993"))
+			vals = append(vals, w3)
+			vals = append(vals, value.Val.Num(math.Inf(1)))
+		}
+	}
+}

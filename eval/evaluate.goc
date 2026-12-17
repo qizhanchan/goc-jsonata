@@ -1,0 +1,736 @@
+package eval
+
+import (
+	"math"
+
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func (it *const Interp) checkTime() error {
+	if it.timeLimit <= 0 {
+		return nil
+	}
+	now := it.store.NextCheckNow()
+	if now-it.startMs > it.timeLimit {
+		e := new(Error{Code: "D1012", Value: value.Val.Int(it.timeLimit), HasValue: true})
+		return e
+	}
+	return nil
+}
+
+func (it *Interp) checkStack() error {
+	var probe byte
+	addr := unsafe.Of(&probe).Addr()
+	var used uintptr
+	if it.stackBase >= addr {
+		used = it.stackBase - addr
+	} else {
+		used = addr - it.stackBase
+	}
+	if int64(used) > it.stackBudget {
+		return new(Error{Code: "D1011", Value: value.Val.Int(int64(it.maxDepth)), HasValue: true})
+	}
+	return nil
+}
+
+func (it *Interp) guard() error {
+	if it.depth > it.maxDepth {
+		e := new(Error{Code: "D1011", Value: value.Val.Int(int64(it.maxDepth)), HasValue: true})
+		return e
+	}
+	if err := it.checkStack(); err != nil {
+		return err
+	}
+	return it.checkTime()
+}
+
+func (it *Interp) evaluate(prog *const parser.Program, progId uint32, nodeId parser.NodeId, input value.Val, env uint32) (value.Val, error) {
+	if int(nodeId) >= len(prog.Nodes) {
+		return value.Val.Undef, nil
+	}
+	it.depth++
+	if err := it.guard(); err != nil {
+		return value.Val.Undef, err
+	}
+	n := &prog.Nodes[int(nodeId)]
+	var result value.Val
+	var err error
+	switch n.Kind() {
+	case parser.TPath:
+		result, err = it.evalPath(prog, progId, n, input, env)
+	case parser.TName:
+		result, err = it.evalName(prog, n, input)
+	case parser.TVariable:
+		result, err = it.evalVariable(prog, progId, n, input, env)
+	case parser.TString, parser.TNumber, parser.TValue:
+		result, err = it.evalLiteral(prog, progId, n)
+	case parser.TWildcard:
+		result, err = it.evalWildcard(input)
+	case parser.TDescendant:
+		result, err = it.evalDescendants(input)
+	case parser.TParent:
+		result, err = it.evalParent(prog, n, env)
+	case parser.TBlock:
+		result, err = it.evalBlock(prog, progId, n, input, env)
+	case parser.TBind:
+		result, err = it.evalBind(prog, progId, n, input, env)
+	case parser.TCondition:
+		result, err = it.evalCondition(prog, progId, n, input, env)
+	case parser.TTemplate:
+		result, err = it.evalTemplate(prog, progId, n, input, env)
+	case parser.TBinary:
+		result, err = it.evalBinary(prog, progId, n, input, env)
+	case parser.TUnary:
+		result, err = it.evalUnary(prog, progId, n, input, env)
+	case parser.TFunction:
+		result, err = it.evalFunction(prog, progId, n, input, env)
+	case parser.TPartial:
+		result, err = it.evalPartial(prog, progId, n, input, env)
+	case parser.TLambda:
+		result, err = it.evalLambda(prog, progId, nodeId, n, input, env)
+	case parser.TTransform:
+		result, err = it.evalTransform(prog, progId, nodeId, n, input, env)
+	case parser.TRegex:
+		result, err = it.evalRegex(prog, nodeId, n)
+	case parser.TApply:
+		result, err = it.evalApply(prog, progId, n, input, env)
+	case parser.TSort:
+		result, err = it.evalSortExpr(prog, progId, n, input, env)
+	default:
+		e := new(Error{Code: "S0206", Position: int(n.Position()), HasPosition: n.Position() != parser.NoPos})
+		err = e
+	}
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	// Predicate list attached to the node itself.
+	if prog.NodePred(n) != parser.NoList {
+		entries := it.filterList(prog, prog.NodePred(n))
+		for i := 0; i < len(entries); i++ {
+			result, err = it.evalFilter(prog, progId, entries[i].Expr, result, env, i < len(entries)-1)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+		}
+	}
+	if n.Kind() != parser.TPath && n.Flags&parser.FlagHasGroup != 0 {
+		result, err = it.evalGroup(prog, progId, prog.NodeGroupPairs(n), int(prog.NodeGroupPos(n)), result, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	result = it.normalizeNodeResult(n, result)
+	it.depth--
+	return result, nil
+}
+
+func (it *Interp) normalizeNodeResult(n *const parser.Node, res value.Val) value.Val {
+	if !it.isArr(res) {
+		return res
+	}
+	if !it.carr(res) || it.flag(res, value.FlagTupleStream) {
+		return res
+	}
+	if n.Flags&parser.FlagKeepArray != 0 {
+		res = it.store.AddArrFlagsVal(res, value.FlagKeepSingleton)
+	}
+	ln := it.store.ArrLen(res)
+	if ln == 0 {
+		return value.Val.Undef
+	}
+	if ln == 1 {
+		if it.flag(res, value.FlagKeepSingleton) {
+			return res
+		}
+		return it.store.ArrGet(res, 0)
+	}
+	return res
+}
+
+// ---- Paths -------------------------------------------------------------------
+
+func (it *Interp) evalPath(prog *const parser.Program, progId uint32, n *const parser.Node, input value.Val, env uint32) (value.Val, error) {
+	steps := it.idList(prog, n.List)
+	if len(steps) == 0 {
+		return value.Val.Undef, nil
+	}
+	first := &prog.Nodes[int(steps[0])]
+	var inputSequence value.Val
+	start := 0
+	if it.isArr(input) && first.Kind() != parser.TVariable {
+		inputSequence = input
+	} else if n.Flags&(parser.FlagKeepSingletonArray|parser.FlagHasGroup|parser.FlagKeepArray) == 0 && prog.NodePred(n) == parser.NoList {
+		// While there is one item that is not an array, a step maps it to its
+		// own result and the sequence around it would only be unwrapped again.
+		item := input
+		for start < len(steps) {
+			step := &prog.Nodes[int(steps[start])]
+			if step.Kind() == parser.TSort || step.Flags&(parser.FlagTuple|parser.FlagConsArray|parser.FlagHasFocus|parser.FlagHasIndex) != 0 || prog.NodeStages(step) != parser.NoList {
+				break
+			}
+			v, err := it.evaluate(prog, progId, steps[start], item, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			start++
+			if isUndef(v) {
+				return v, nil
+			}
+			if !it.isArr(v) {
+				item = v
+				continue
+			}
+			last := start == len(steps)
+			if last && !it.carr(v) {
+				return v, nil
+			}
+			if !last && !it.flag(v, value.FlagCons) {
+				if it.store.ArrLen(v) == 0 {
+					return value.Val.Undef, nil
+				}
+				// A plain step only reads the items. A sort or tuple step may
+				// return or mark its input, so it gets a sequence of its own.
+				next := &prog.Nodes[int(steps[start])]
+				if next.Kind() != parser.TSort && next.Flags&parser.FlagTuple == 0 {
+					inputSequence = v
+					break
+				}
+			}
+			base := len(it.vals)
+			if it.flag(v, value.FlagCons) {
+				it.pushVal(v)
+			} else {
+				it.pushFlat(v)
+			}
+			inputSequence, err = it.putVals(base, value.FlagSequence)
+			if err != nil || last {
+				return inputSequence, err
+			}
+			break
+		}
+		if isUndef(inputSequence) {
+			if start == len(steps) {
+				return item, nil
+			}
+			it.pushVal(item)
+			sv, err := it.putVals(len(it.vals)-1, value.FlagSequence)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			inputSequence = sv
+		}
+	} else {
+		var one [1]value.Val
+		one[0] = input
+		sv, err := it.store.PutArr(one[:], value.FlagSequence)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		inputSequence = sv
+	}
+	resultSequence := value.Val.Undef
+	tupleBindings := value.Val.Undef
+	hasTuple := false
+	isTupleStream := false
+	for ii := start; ii < len(steps); ii++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		stepId := steps[ii]
+		step := &prog.Nodes[int(stepId)]
+		if step.Flags&parser.FlagTuple != 0 {
+			isTupleStream = true
+		}
+		var err error
+		if ii == 0 && step.Flags&parser.FlagConsArray != 0 {
+			resultSequence, err = it.evaluate(prog, progId, stepId, inputSequence, env)
+		} else if isTupleStream {
+			tupleBindings, err = it.evalTupleStep(prog, progId, stepId, inputSequence, tupleBindings, hasTuple, env)
+			hasTuple = true
+		} else {
+			resultSequence, err = it.evalStep(prog, progId, stepId, inputSequence, env, ii == len(steps)-1)
+		}
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if !isTupleStream {
+			if isUndef(resultSequence) {
+				break
+			}
+			if it.isArr(resultSequence) && it.store.ArrLen(resultSequence) == 0 {
+				break
+			}
+		}
+		if step.Flags&parser.FlagHasFocus == 0 {
+			inputSequence = resultSequence
+		}
+	}
+	if isTupleStream {
+		if n.Flags&parser.FlagTuple != 0 {
+			resultSequence = tupleBindings
+		} else {
+			base := len(it.vals)
+			if it.isArr(tupleBindings) {
+				cnt := it.store.ArrLen(tupleBindings)
+				for i := 0; i < cnt; i++ {
+					tup := it.store.ArrGet(tupleBindings, i)
+					at, _ := it.tupleGet(tup, "@")
+					it.pushVal(at)
+				}
+			}
+			rv, err := it.putVals(base, value.FlagSequence)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			resultSequence = rv
+		}
+	}
+	if n.Flags&parser.FlagKeepSingletonArray != 0 {
+		if it.isArr(resultSequence) && it.flag(resultSequence, value.FlagCons) && !it.carr(resultSequence) {
+			var one [1]value.Val
+			one[0] = resultSequence
+			rv, err := it.store.PutArr(one[:], value.FlagSequence|value.FlagKeepSingleton)
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			resultSequence = rv
+		} else if it.isArr(resultSequence) {
+			resultSequence = it.store.AddArrFlagsVal(resultSequence, value.FlagKeepSingleton)
+		}
+	}
+	if n.Flags&parser.FlagHasGroup != 0 {
+		gin := resultSequence
+		if isTupleStream {
+			gin = tupleBindings
+		}
+		var err error
+		resultSequence, err = it.evalGroup(prog, progId, prog.NodeGroupPairs(n), int(prog.NodeGroupPos(n)), gin, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	return resultSequence, nil
+}
+
+func (it *Interp) evalStep(prog *const parser.Program, progId uint32, stepId parser.NodeId, input value.Val, env uint32, lastStep bool) (value.Val, error) {
+	step := &prog.Nodes[int(stepId)]
+	if step.Kind() == parser.TSort {
+		result, err := it.evalSortExpr(prog, progId, step, input, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if prog.NodeStages(step) != parser.NoList {
+			result, err = it.evalStages(prog, progId, prog.NodeStages(step), result, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		return result, nil
+	}
+	base := len(it.vals)
+	nested := false
+	if it.isArr(input) {
+		cnt := it.store.ArrLen(input)
+		for ii := 0; ii < cnt; ii++ {
+			if err := it.checkTime(); err != nil {
+				return value.Val.Undef, err
+			}
+			item := it.store.ArrGet(input, ii)
+			res, err := it.evaluate(prog, progId, stepId, item, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if prog.NodeStages(step) != parser.NoList {
+				stages := it.filterList(prog, prog.NodeStages(step))
+				for ss := 0; ss < len(stages); ss++ {
+					res, err = it.evalFilter(prog, progId, stages[ss].Expr, res, env, ss < len(stages)-1)
+					if err != nil {
+						return value.Val.Undef, err
+					}
+				}
+			}
+			if !isUndef(res) {
+				if it.isArr(res) && !it.flag(res, value.FlagCons) {
+					nested = true
+				}
+				it.pushVal(res)
+			}
+		}
+	}
+	count := len(it.vals) - base
+	if lastStep && count == 1 && it.isArr(it.vals[base]) && !it.carr(it.vals[base]) {
+		only := it.vals[base]
+		it.vals.Truncate(base)
+		return only, nil
+	}
+	if !nested {
+		return it.putVals(base, value.FlagSequence)
+	}
+	for i := 0; i < count; i++ {
+		res := it.vals[base+i]
+		if it.flag(res, value.FlagCons) {
+			it.pushVal(res)
+		} else {
+			it.pushFlat(res)
+		}
+	}
+	rv, err := it.putVals(base+count, value.FlagSequence)
+	it.vals.Truncate(base)
+	return rv, err
+}
+
+func (it *Interp) evalStages(prog *const parser.Program, progId uint32, stagesId parser.ListId, input value.Val, env uint32) (value.Val, error) {
+	result := input
+	stages := it.filterList(prog, stagesId)
+	for ss := 0; ss < len(stages); ss++ {
+		stage := stages[ss]
+		if !stage.IsIndex {
+			chained := ss < len(stages)-1 && !stages[ss+1].IsIndex
+			var err error
+			result, err = it.evalFilter(prog, progId, stage.Expr, result, env, chained)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			continue
+		}
+		key := prog.Text.Bytes(stage.Value)
+		base := len(it.vals)
+		if it.isArr(result) {
+			cnt := it.store.ArrLen(result)
+			for ee := 0; ee < cnt; ee++ {
+				tup := it.store.ArrGet(result, ee)
+				b, err := it.tupleCopy(tup)
+				if err != nil {
+					return value.Val.Undef, err
+				}
+				if err := it.tupleSetBytes(&b, key, value.Val.Int(int64(ee))); err != nil {
+					return value.Val.Undef, err
+				}
+				nt, err := it.putTuple(&b)
+				if err != nil {
+					return value.Val.Undef, err
+				}
+				it.pushVal(nt)
+			}
+		}
+		flags := it.store.ArrFlags(result)
+		rv, err := it.putVals(base, flags)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		result = rv
+	}
+	return result, nil
+}
+
+func floorIndex(v value.Val, it *Interp) (int, bool) {
+	f := value.ToFloat(it.store, v)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	f = math.Floor(f)
+	if f < -9.0e15 || f > 9.0e15 {
+		return 0, false
+	}
+	return int(int64(f)), true
+}
+
+func (it *Interp) evalFilter(prog *const parser.Program, progId uint32, predId parser.NodeId, input value.Val, env uint32, chained bool) (value.Val, error) {
+	pred := &prog.Nodes[int(predId)]
+	tupleIn := it.isArr(input) && it.flag(input, value.FlagTupleStream)
+	baseFlags := value.FlagSequence
+	if tupleIn {
+		baseFlags |= value.FlagTupleStream
+	}
+	if pred.Kind() == parser.TNumber {
+		in := input
+		if !it.isArr(in) {
+			var one [1]value.Val
+			one[0] = input
+			sv, err := it.store.PutArr(one[:], value.FlagSequence)
+			if err != nil {
+				return value.Val.Undef, it.wrapStoreError(err)
+			}
+			in = sv
+		}
+		cnt := it.store.ArrLen(in)
+		idx, ok := floorIndex(prog.NumValue(pred), it)
+		if !ok {
+			return it.store.PutArr([]const value.Val{}, baseFlags)
+		}
+		if idx < 0 {
+			idx = cnt + idx
+		}
+		if idx >= 0 && idx < cnt {
+			item := it.store.ArrGet(in, idx)
+			if !isUndef(item) {
+				if it.isArr(item) {
+					return item, nil
+				}
+				var one [1]value.Val
+				one[0] = item
+				return it.store.PutArr(one[:], baseFlags)
+			}
+		}
+		return it.store.PutArr([]const value.Val{}, baseFlags)
+	}
+	in := input
+	if !it.isArr(in) {
+		var one [1]value.Val
+		one[0] = input
+		sv, err := it.store.PutArr(one[:], value.FlagSequence)
+		if err != nil {
+			return value.Val.Undef, it.wrapStoreError(err)
+		}
+		in = sv
+	}
+	cnt := it.store.ArrLen(in)
+	base := len(it.vals)
+	position := 0
+	samePosition := true
+	for index := 0; index < cnt; index++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		item := it.store.ArrGet(in, index)
+		context := item
+		pe := env
+		if tupleIn {
+			at, ok := it.tupleGet(item, "@")
+			if ok {
+				context = at
+			} else {
+				context = value.Val.Undef
+			}
+			pe = it.frameFromTuple(env, item)
+		}
+		rb := it.beginRollback()
+		res, err := it.evaluate(prog, progId, predId, context, pe)
+		if err != nil {
+			it.endRollback(rb, false)
+			return value.Val.Undef, err
+		}
+		isnum, err := it.isNumeric(res)
+		if err != nil {
+			it.endRollback(rb, false)
+			return value.Val.Undef, err
+		}
+		// A number, or an array of numbers, selects by position.
+		indexes := 0
+		numeric := isnum
+		if isnum {
+			indexes = 1
+		} else {
+			samePosition = false
+			if it.isArr(res) {
+				indexes = it.store.ArrLen(res)
+				numeric = true
+				for j := 0; j < indexes; j++ {
+					ok, nerr := it.isNumeric(it.store.ArrGet(res, j))
+					if nerr != nil {
+						it.endRollback(rb, false)
+						return value.Val.Undef, nerr
+					}
+					if !ok {
+						numeric = false
+						break
+					}
+				}
+			}
+		}
+		if numeric {
+			for j := 0; j < indexes; j++ {
+				num := res
+				if !isnum {
+					num = it.store.ArrGet(res, j)
+				}
+				ii, ok := floorIndex(num, it)
+				if !ok {
+					continue
+				}
+				if ii < 0 {
+					ii = cnt + ii
+				}
+				if index > 0 && ii != position {
+					samePosition = false
+				}
+				position = ii
+				if ii == index {
+					it.pushVal(item)
+				}
+			}
+		} else {
+			truth, berr := it.fnBool(res)
+			if berr != nil {
+				it.endRollback(rb, false)
+				return value.Val.Undef, berr
+			}
+			if truth {
+				it.pushVal(item)
+			}
+		}
+		it.endRollback(rb, true)
+	}
+	if chained && samePosition && len(it.vals) == base+1 && it.isArr(it.vals[base]) {
+		only := it.vals[base]
+		it.vals.Truncate(base)
+		return only, nil
+	}
+	return it.putVals(base, baseFlags)
+}
+
+func (it *Interp) evalTupleStep(prog *const parser.Program, progId uint32, stepId parser.NodeId, input value.Val, tupleBindings value.Val, hasTuple bool, env uint32) (value.Val, error) {
+	step := &prog.Nodes[int(stepId)]
+	if step.Kind() == parser.TSort {
+		var result value.Val
+		if hasTuple {
+			r, err := it.evalSortExpr(prog, progId, step, tupleBindings, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			result = r
+		} else {
+			sorted, err := it.evalSortExpr(prog, progId, step, input, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			base := len(it.vals)
+			if it.isArr(sorted) {
+				cnt := it.store.ArrLen(sorted)
+				for ss := 0; ss < cnt; ss++ {
+					b, err := it.tupleCopy(value.Val.Undef)
+					if err != nil {
+						return value.Val.Undef, err
+					}
+					if err := it.tupleSetAt(&b, it.store.ArrGet(sorted, ss)); err != nil {
+						return value.Val.Undef, err
+					}
+					if step.Flags&parser.FlagHasIndex != 0 {
+						if err := it.tupleSetBytes(&b, prog.Text.Bytes(prog.NodeIndex(step)), value.Val.Int(int64(ss))); err != nil {
+							return value.Val.Undef, err
+						}
+					}
+					tv, err := it.putTuple(&b)
+					if err != nil {
+						return value.Val.Undef, err
+					}
+					it.pushVal(tv)
+				}
+			}
+			rv, err := it.putVals(base, value.FlagSequence|value.FlagTupleStream)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			result = rv
+		}
+		if prog.NodeStages(step) != parser.NoList {
+			var err error
+			result, err = it.evalStages(prog, progId, prog.NodeStages(step), result, env)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+		}
+		return result, nil
+	}
+
+	source := input
+	if hasTuple {
+		source = tupleBindings
+	}
+	tuples := it.store.ArrLen(source)
+	base := len(it.vals)
+	for ee := 0; ee < tuples; ee++ {
+		if err := it.checkTime(); err != nil {
+			return value.Val.Undef, err
+		}
+		tup := it.store.ArrGet(source, ee)
+		if !hasTuple {
+			one, err := it.makeTupleOne(tup)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			tup = one
+		}
+		stepEnv := it.frameFromTuple(env, tup)
+		itemAt, _ := it.tupleGet(tup, "@")
+		res, err := it.evaluate(prog, progId, stepId, itemAt, stepEnv)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+		if isUndef(res) {
+			continue
+		}
+		resCount := 1
+		wrapSingle := true
+		if it.isArr(res) && !(it.flag(res, value.FlagCons) && prog.NodeStages(step) == parser.NoList) {
+			wrapSingle = false
+			resCount = it.store.ArrLen(res)
+		}
+		resIsTupleStream := it.isArr(res) && it.flag(res, value.FlagTupleStream)
+		for bb := 0; bb < resCount; bb++ {
+			one := res
+			if !wrapSingle {
+				one = it.store.ArrGet(res, bb)
+			}
+			b, err := it.tupleCopy(tup)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			if resIsTupleStream {
+				switch x := one.(type) {
+				case value.Obj:
+					ocnt := it.store.ObjLenAt(x)
+					for k := 0; k < ocnt; k++ {
+						oe := it.store.ObjEntryAt(x, k)
+						if err := b.AddStr(it.store, oe.Key, oe.Val); err != nil {
+							return value.Val.Undef, it.wrapStoreError(err)
+						}
+					}
+				default:
+				}
+			} else {
+				if step.Flags&parser.FlagHasFocus != 0 {
+					if err := it.tupleSetBytes(&b, prog.Text.Bytes(prog.NodeFocus(step)), one); err != nil {
+						return value.Val.Undef, err
+					}
+					oldAt, _ := it.tupleGet(tup, "@")
+					if err := it.tupleSetAt(&b, oldAt); err != nil {
+						return value.Val.Undef, err
+					}
+				} else {
+					if err := it.tupleSetAt(&b, one); err != nil {
+						return value.Val.Undef, err
+					}
+				}
+				if step.Flags&parser.FlagHasIndex != 0 {
+					if err := it.tupleSetBytes(&b, prog.Text.Bytes(prog.NodeIndex(step)), value.Val.Int(int64(bb))); err != nil {
+						return value.Val.Undef, err
+					}
+				}
+				if step.Flags&parser.FlagHasAncestor != 0 && int(prog.NodeAncestorSlot(step)) < len(prog.Slots) {
+					if err := it.tupleSetBytes(&b, prog.Text.Bytes(prog.Slots[int(prog.NodeAncestorSlot(step))].Label), itemAt); err != nil {
+						return value.Val.Undef, err
+					}
+				}
+			}
+			nt, err := it.putTuple(&b)
+			if err != nil {
+				return value.Val.Undef, err
+			}
+			it.pushVal(nt)
+		}
+	}
+	rv, err := it.putVals(base, value.FlagSequence|value.FlagTupleStream)
+	if err != nil {
+		return value.Val.Undef, err
+	}
+	result := rv
+	if prog.NodeStages(step) != parser.NoList {
+		result, err = it.evalStages(prog, progId, prog.NodeStages(step), result, env)
+		if err != nil {
+			return value.Val.Undef, err
+		}
+	}
+	return result, nil
+}

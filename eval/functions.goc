@@ -1,0 +1,146 @@
+package eval
+
+import "github.com/qizhanchan/goc-jsonata/value"
+
+func (it *Interp) callBuiltin(id uint32, args []const value.Val, input value.Val, env uint32) (value.Val, error) {
+	switch id {
+	case BSum:
+		if it.profile == ProfileDecimal {
+			return it.fnSumDecimal(args)
+		}
+		return it.fnSum(args)
+	case BCount:
+		return it.fnCount(args)
+	case BMax:
+		return it.fnMax(args)
+	case BMin:
+		return it.fnMin(args)
+	case BAverage:
+		return it.fnAverage(args)
+	case BString:
+		return it.fnString(args)
+	case BSubstring:
+		return it.fnSubstring(args)
+	case BSubstringBefore:
+		return it.fnSubstringBefore(args)
+	case BSubstringAfter:
+		return it.fnSubstringAfter(args)
+	case BLowercase:
+		return it.fnLowercase(args)
+	case BUppercase:
+		return it.fnUppercase(args)
+	case BLength:
+		return it.fnLength(args)
+	case BTrim:
+		return it.fnTrim(args)
+	case BPad:
+		return it.fnPad(args)
+	case BMatch:
+		return it.fnMatchExternal(args, input, env)
+	case BContains:
+		return it.fnContainsExternal(args, input, env)
+	case BReplace:
+		return it.fnReplaceExternal(args, input, env)
+	case BSplit:
+		return it.fnSplitExternal(args, input, env)
+	case BJoin:
+		return it.fnJoin(args)
+	case BFormatNumber:
+		return it.fnFormatNumber(args)
+	case BFormatBase:
+		return it.formatBaseValue(argAt(args, 0), argAt(args, 1), len(args) > 1 && !isUndef(args[1]))
+	case BFormatInteger:
+		return it.fnFormatInteger(args)
+	case BParseInteger:
+		return it.fnParseInteger(args)
+	case BNumber:
+		return it.fnNumber(args)
+	case BFloor:
+		return it.fnFloor(args)
+	case BCeil:
+		return it.fnCeil(args)
+	case BRound:
+		return it.fnRound(args)
+	case BAbs:
+		return it.fnAbs(args)
+	case BSqrt:
+		return it.fnSqrt(args)
+	case BPower:
+		return it.fnPower(args)
+	case BRandom:
+		return it.fnRandom(args)
+	case BBoolean:
+		return it.fnBoolean(args)
+	case BNot:
+		return it.fnNot(args)
+	case BMap:
+		return it.fnMap(args, input, env)
+	case BZip:
+		return it.fnZip(args)
+	case BFilter:
+		return it.fnFilter(args, input, env)
+	case BSingle:
+		return it.fnSingle(args, input, env)
+	case BReduce:
+		return it.fnReduce(args, input, env)
+	case BSift:
+		return it.fnSift(args, input, env)
+	case BKeys:
+		return it.fnKeys(args)
+	case BLookup:
+		return it.fnLookup(args)
+	case BAppend:
+		return it.fnAppend(args)
+	case BExists:
+		return it.fnExists(args)
+	case BSpread:
+		return it.fnSpread(args)
+	case BMerge:
+		return it.fnMerge(args)
+	case BReverse:
+		return it.fnReverse(args)
+	case BEach:
+		return it.fnEach(args, input, env)
+	case BError:
+		return it.fnError(args)
+	case BAssert:
+		return it.fnAssert(args)
+	case BType:
+		return it.fnType(args)
+	case BSort:
+		return it.fnSort(args, env)
+	case BShuffle:
+		return it.fnShuffle(args)
+	case BDistinct:
+		return it.fnDistinct(args)
+	case BBase64Encode:
+		return it.fnBase64Encode(args)
+	case BBase64Decode:
+		return it.fnBase64Decode(args)
+	case BEncodeURLComponent:
+		return it.fnEncodeURLComponent(args)
+	case BEncodeURL:
+		return it.fnEncodeURL(args)
+	case BDecodeURLComponent:
+		return it.fnDecodeURLComponent(args)
+	case BDecodeURL:
+		return it.fnDecodeURL(args)
+	case BEval:
+		return it.fnEval(args, input, env)
+	case BToMillis:
+		return it.fnToMillis(args)
+	case BFromMillis:
+		return it.fnFromMillis(args)
+	case BClone:
+		return it.fnClone(args)
+	case BNow:
+		return it.fnNow(args)
+	case BMillis:
+		return it.fnMillis(args)
+	case Bmoment:
+		return it.fnMoment(args)
+	case BUnescapeHtml:
+		return it.fnUnescapeHtml(args)
+	}
+	return value.Val.Undef, new(Error{Code: "T1006"})
+}

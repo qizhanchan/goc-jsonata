@@ -1,0 +1,273 @@
+package moment
+
+// preprocessRFC2822 ports moment's preprocessRFC2822.
+func preprocessRFC2822(text []const byte) Vec[byte] {
+	var stage1 Vec[byte]
+	n := len(text)
+	i := 0
+	for i < n {
+		if text[i] == '(' {
+			// JS /\([^()]*\)/g replaces the first non-nested comment at i.
+			j := i + 1
+			for j < n && text[j] != '(' && text[j] != ')' {
+				j++
+			}
+			if j < n && text[j] == ')' {
+				stage1 = append(stage1, ' ')
+				i = j + 1
+				continue
+			}
+			stage1 = append(stage1, '(')
+			i++
+			continue
+		}
+		if text[i] == '\n' || text[i] == '\t' {
+			stage1 = append(stage1, ' ')
+		} else {
+			stage1 = append(stage1, text[i])
+		}
+		i++
+	}
+	// Collapse runs of 2+ whitespace to one space.
+	var stage2 Vec[byte]
+	i = 0
+	for i < len(stage1) {
+		if isWsByte(stage1[i]) {
+			j := i
+			for j < len(stage1) && isWsByte(stage1[j]) {
+				j++
+			}
+			if j-i >= 2 {
+				stage2 = append(stage2, ' ')
+			} else {
+				stage2 = append(stage2, stage1[i])
+			}
+			i = j
+			continue
+		}
+		stage2 = append(stage2, stage1[i])
+		i++
+	}
+	// Trim leading/trailing whitespace.
+	start := 0
+	for start < len(stage2) && isWsByte(stage2[start]) {
+		start++
+	}
+	end := len(stage2)
+	for end > start && isWsByte(stage2[end-1]) {
+		end--
+	}
+	var out Vec[byte]
+	out = append(out, stage2[start:end]...)
+	return move out
+}
+
+func shortMonthIndex(name []const byte) int {
+	mn := []const string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+	for i := 0; i < 12; i++ {
+		b := []const byte(mn[i])
+		if len(name) == 3 && name[0] == b[0] && name[1] == b[1] && name[2] == b[2] {
+			return i
+		}
+	}
+	return -1
+}
+
+func shortWeekdayIndex(name []const byte) int {
+	dn := []const string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+	for i := 0; i < 7; i++ {
+		b := []const byte(dn[i])
+		if len(name) == 3 && name[0] == b[0] && name[1] == b[1] && name[2] == b[2] {
+			return i
+		}
+	}
+	return -1
+}
+
+func obsOffsetMinutes(z string) (int64, bool) {
+	switch z {
+	case "UT", "GMT":
+		return 0, true
+	case "EDT":
+		return -240, true
+	case "EST":
+		return -300, true
+	case "CDT":
+		return -300, true
+	case "CST":
+		return -360, true
+	case "MDT":
+		return -360, true
+	case "MST":
+		return -420, true
+	case "PDT":
+		return -420, true
+	case "PST":
+		return -480, true
+	}
+	return 0, false
+}
+
+func untruncateYear(s []const byte) int64 {
+	v, _ := parseIntDigits(s)
+	if v <= 49 {
+		return 2000 + v
+	}
+	if v <= 999 {
+		return 1900 + v
+	}
+	return v
+}
+
+// parseRFC2822 returns (moment, regexMatched, invalid). Moment falls back to
+// the V8 Date parser when the RFC regex did not match; a matched string that
+// is invalid (weekday mismatch, overflow) stays invalid.
+func parseRFC2822(text []const byte) (Moment, bool, bool) {
+	var zero Moment
+	norm := preprocessRFC2822(text)
+	n := len(norm)
+	i := 0
+	weekday := -1
+	// optional weekday: (Mon|...|Sun),?\s
+	if n >= 3 {
+		wd := shortWeekdayIndex(norm[0:3])
+		if wd >= 0 {
+			j := 3
+			if j < n && norm[j] == ',' {
+				j++
+			}
+			if j < n && isWsByte(norm[j]) {
+				weekday = wd
+				i = j + 1
+			}
+		}
+	}
+	// day 1-2 digits
+	dayStart := i
+	for i < n && i-dayStart < 2 && isDigitByte(norm[i]) {
+		i++
+	}
+	if i == dayStart {
+		return zero, false, false
+	}
+	day, _ := parseIntDigits(norm[dayStart:i])
+	if i >= n || !isWsByte(norm[i]) {
+		return zero, false, false
+	}
+	i++
+	// month 3 letters
+	if i+3 > n {
+		return zero, false, false
+	}
+	mon := shortMonthIndex(norm[i : i+3])
+	if mon < 0 {
+		return zero, false, false
+	}
+	i += 3
+	if i >= n || !isWsByte(norm[i]) {
+		return zero, false, false
+	}
+	i++
+	// year 2-4 digits
+	yearStart := i
+	for i < n && i-yearStart < 4 && isDigitByte(norm[i]) {
+		i++
+	}
+	yearLen := i - yearStart
+	if yearLen < 2 || yearLen > 4 {
+		return zero, false, false
+	}
+	if i < n && isDigitByte(norm[i]) {
+		return zero, false, false
+	}
+	year := untruncateYear(norm[yearStart:i])
+	if i >= n || !isWsByte(norm[i]) {
+		return zero, false, false
+	}
+	i++
+	// hour:minute[:second]
+	if i+5 > n || !allDigits(norm[:], i, i+2) || norm[i+2] != ':' || !allDigits(norm[:], i+3, i+5) {
+		return zero, false, false
+	}
+	hour, _ := parseIntDigits(norm[i : i+2])
+	minute, _ := parseIntDigits(norm[i+3 : i+5])
+	i += 5
+	second := int64(0)
+	hasSecond := false
+	if i < n && norm[i] == ':' {
+		if i+3 > n || !allDigits(norm[:], i+1, i+3) {
+			return zero, false, false
+		}
+		second, _ = parseIntDigits(norm[i+1 : i+3])
+		hasSecond = true
+		i += 3
+	}
+	_ = hasSecond
+	if i >= n || !isWsByte(norm[i]) {
+		return zero, false, false
+	}
+	i++
+	if i >= n {
+		return zero, false, false
+	}
+	// zone
+	var tzm int64 = 0
+	if i+2 <= n && norm[i] == 'U' && norm[i+1] == 'T' {
+		i += 2
+	} else if i+3 <= n && norm[i] == 'G' && norm[i+1] == 'M' && norm[i+2] == 'T' {
+		i += 3
+	} else if i+1 < n && (norm[i] == 'Z' || norm[i] == 'z') {
+		i++
+	} else if i+4 < n && (norm[i] == '+' || norm[i] == '-') {
+		if !allDigits(norm[:], i+1, i+5) {
+			return zero, false, false
+		}
+		sign := int64(1)
+		if norm[i] == '-' {
+			sign = -1
+		}
+		hm, _ := parseIntDigits(norm[i+1 : i+5])
+		m := hm % 100
+		h := (hm - m) / 100
+		tzm = sign * (h*60 + m)
+		i += 5
+	} else if i+3 <= n {
+		z := string(norm[i : i+3])
+		if v, ok := obsOffsetMinutes(z); ok && (z == "EDT" || z == "EST" || z == "CDT" || z == "CST" || z == "MDT" || z == "MST" || z == "PDT" || z == "PST") {
+			tzm = v
+			i += 3
+		} else {
+			return zero, false, false
+		}
+	} else {
+		return zero, false, false
+	}
+	if i != n {
+		return zero, false, false
+	}
+	// validate ranges like checkOverflow
+	if day < 1 || day > int64(daysInMonth(year, mon+1)) {
+		return zero, true, true
+	}
+	if hour < 0 || hour > 24 || (hour == 24 && (minute != 0 || second != 0)) {
+		return zero, true, true
+	}
+	if minute < 0 || minute > 59 || second < 0 || second > 59 {
+		return zero, true, true
+	}
+	if weekday >= 0 {
+		actual := weekdayOfDate(year, mon+1, int(day))
+		if actual != weekday {
+			return zero, true, true
+		}
+	}
+	base, ok := utcMillis(year, int64(mon), day, hour, minute, second, 0)
+	if !ok {
+		return zero, true, true
+	}
+	final := base - tzm*minMillis
+	if final < -maxDateAbs || final > maxDateAbs {
+		return zero, true, true
+	}
+	return Moment{ms: final, off: 0, utc: false, valid: true}, true, false
+}

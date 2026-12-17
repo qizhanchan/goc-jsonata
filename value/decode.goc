@@ -1,0 +1,450 @@
+package value
+
+import (
+	"mem"
+	"unicode/utf8"
+)
+
+const maxDepth = maxValueDepth
+
+func decodeErr(offset int, msg string) error {
+	return new(Error{Code: CodeJSON, Message: msg, Offset: offset})
+}
+
+func depthErrAt(offset int) error {
+	return new(Error{Code: CodeDepth, Message: "value nesting too deep", Offset: offset})
+}
+
+const hexDigitsLower = "0123456789abcdef"
+
+func encodeWTF8Buf(r rune, buf *[4]byte) int {
+	u := int(r)
+	if u < 0x80 {
+		buf[0] = byte(u)
+		return 1
+	}
+	if u < 0x800 {
+		buf[0] = byte(0xC0 | (u >> 6))
+		buf[1] = byte(0x80 | (u & 0x3F))
+		return 2
+	}
+	if u < 0x10000 {
+		buf[0] = byte(0xE0 | (u >> 12))
+		buf[1] = byte(0x80 | ((u >> 6) & 0x3F))
+		buf[2] = byte(0x80 | (u & 0x3F))
+		return 3
+	}
+	buf[0] = byte(0xF0 | (u >> 18))
+	buf[1] = byte(0x80 | ((u >> 12) & 0x3F))
+	buf[2] = byte(0x80 | ((u >> 6) & 0x3F))
+	buf[3] = byte(0x80 | (u & 0x3F))
+	return 4
+}
+
+type jsonParser struct {
+	s       *Store
+	data    []const byte
+	text    int // where the Store's copy of data starts
+	i       int
+	vals    Vec[Val]
+	entries Vec[Entry]
+}
+
+func (p *jsonParser) space() {
+	for p.i < len(p.data) {
+		switch p.data[p.i] {
+		case ' ', '\t', '\n', '\r':
+			p.i++
+		default:
+			return
+		}
+	}
+}
+
+func (p *jsonParser) lit(word string) error {
+	for k := 0; k < len(word); k++ {
+		if p.i >= len(p.data) {
+			return decodeErr(p.i, "unexpected end of JSON input")
+		}
+		if p.data[p.i] != word[k] {
+			return decodeErr(p.i, "invalid literal")
+		}
+		p.i++
+	}
+	return nil
+}
+
+func hex4At(data []const byte, at int) int {
+	if at+4 > len(data) {
+		return -1
+	}
+	r := 0
+	for k := 0; k < 4; k++ {
+		c := data[at+k]
+		var h int
+		if '0' <= c && c <= '9' {
+			h = int(c - '0')
+		} else if 'a' <= c && c <= 'f' {
+			h = int(c-'a') + 10
+		} else if 'A' <= c && c <= 'F' {
+			h = int(c-'A') + 10
+		} else {
+			return -1
+		}
+		r = r*16 + h
+	}
+	return r
+}
+
+func rollbackString(s *Store, off int, used int64) {
+	s.bytes.Truncate(off)
+	s.used = used
+}
+
+// parseString returns the handle of a JSON string. Decode keeps a copy of the
+// text in the Store, and a string without escapes is a range of that copy.
+// Other strings are decoded behind it; on error those bytes are rolled back.
+func (p *jsonParser) parseString() (Str, error) {
+	st := p.s
+	data := p.data
+	baseOff := len(st.bytes)
+	baseUsed := st.used
+	p.i++ // opening quote
+	start := p.i
+	copied := false
+	for {
+		p.i = plainPrefix(data, p.i)
+		if p.i >= len(data) {
+			break
+		}
+		c := data[p.i]
+		if c == '"' {
+			if !copied {
+				p.i++
+				return Str{Off: uint32(p.text + start), Len: uint32(p.i - 1 - start)}, nil
+			}
+			if err := st.appendBytesChecked(data[start:p.i]); err != nil {
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, err
+			}
+			p.i++
+			return Str{Off: uint32(baseOff), Len: uint32(len(p.s.bytes) - baseOff)}, nil
+		}
+		if c < 0x20 {
+			rollbackString(st, baseOff, baseUsed)
+			return Str{}, decodeErr(p.i, "control character in string")
+		}
+		if c == '\\' {
+			copied = true
+			if err := st.appendBytesChecked(data[start:p.i]); err != nil {
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, err
+			}
+			bs := p.i
+			p.i++
+			if p.i >= len(p.data) {
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, decodeErr(p.i, "unexpected end of string escape")
+			}
+			e := p.data[p.i]
+			p.i++
+			var buf [4]byte
+			n := 0
+			switch e {
+			case '"', '\\', '/':
+				buf[0] = e
+				n = 1
+			case 'b':
+				buf[0] = '\b'
+				n = 1
+			case 'f':
+				buf[0] = '\f'
+				n = 1
+			case 'n':
+				buf[0] = '\n'
+				n = 1
+			case 'r':
+				buf[0] = '\r'
+				n = 1
+			case 't':
+				buf[0] = '\t'
+				n = 1
+			case 'u':
+				r := hex4At(p.data, p.i)
+				if r < 0 {
+					rollbackString(st, baseOff, baseUsed)
+					return Str{}, decodeErr(p.i, "invalid unicode escape")
+				}
+				p.i += 4
+				rr := r
+				if r >= 0xD800 && r <= 0xDBFF {
+					if p.i+6 <= len(p.data) && p.data[p.i] == '\\' && p.data[p.i+1] == 'u' {
+						r2 := hex4At(p.data, p.i+2)
+						if r2 >= 0xDC00 && r2 <= 0xDFFF {
+							rr = 0x10000 + ((r - 0xD800) << 10) + (r2 - 0xDC00)
+							p.i += 6
+						}
+					}
+				}
+				n = encodeWTF8Buf(rune(rr), &buf)
+			default:
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, decodeErr(bs, "invalid escape character")
+			}
+			if err := st.appendBytesChecked(buf[:n]); err != nil {
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, err
+			}
+			start = p.i
+			continue
+		}
+		r, size := utf8.DecodeRune(p.data[p.i:])
+		if r == utf8.RuneError && size == 1 {
+			copied = true
+			if err := st.appendBytesChecked(data[start:p.i]); err != nil {
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, err
+			}
+			var rep [3]byte
+			rep[0] = 0xEF
+			rep[1] = 0xBF
+			rep[2] = 0xBD
+			if err := st.appendBytesChecked(rep[:]); err != nil {
+				rollbackString(st, baseOff, baseUsed)
+				return Str{}, err
+			}
+			p.i++
+			start = p.i
+			continue
+		}
+		p.i += size
+	}
+	rollbackString(st, baseOff, baseUsed)
+	return Str{}, decodeErr(p.i, "unterminated string")
+}
+
+func (p *jsonParser) scanNumber() error {
+	n := len(p.data)
+	i := p.i
+	if i < n && p.data[i] == '-' {
+		i++
+	}
+	if i >= n || !digitByte(p.data[i]) {
+		return decodeErr(i, "invalid number")
+	}
+	if p.data[i] == '0' {
+		i++
+	} else {
+		for i < n && digitByte(p.data[i]) {
+			i++
+		}
+	}
+	if i < n && p.data[i] == '.' {
+		i++
+		if i >= n || !digitByte(p.data[i]) {
+			return decodeErr(i, "invalid number fraction")
+		}
+		for i < n && digitByte(p.data[i]) {
+			i++
+		}
+	}
+	if i < n && (p.data[i] == 'e' || p.data[i] == 'E') {
+		i++
+		if i < n && (p.data[i] == '+' || p.data[i] == '-') {
+			i++
+		}
+		if i >= n || !digitByte(p.data[i]) {
+			return decodeErr(i, "invalid number exponent")
+		}
+		for i < n && digitByte(p.data[i]) {
+			i++
+		}
+	}
+	p.i = i
+	return nil
+}
+
+func scratchObjectAdd(s *const Store, entries *Vec[Entry], base int, index *Vec[int32], key Str, hash uint32, v Val) {
+	kb := s.Bytes(key)
+	slice := (*entries)[base:]
+	if len(*index) != 0 {
+		if rel, found := lookupIndexBytes(s, slice, (*index)[:], hash, kb); found {
+			(*entries)[base+rel].Val = v
+			return
+		}
+	} else {
+		if rel, found := lookupLinearBytes(s, slice, hash, kb); found {
+			(*entries)[base+rel].Val = v
+			return
+		}
+	}
+	appendIndexedEntry(entries, base, index, Entry{Key: key, Hash: hash, Val: v})
+}
+
+func (p *jsonParser) value(depth int) (Val, error) {
+	if p.i >= len(p.data) {
+		return Val.Undef, decodeErr(p.i, "unexpected end of JSON input")
+	}
+	c := p.data[p.i]
+	switch c {
+	case '{':
+		if depth+1 > maxValueDepth {
+			return Val.Undef, depthErrAt(p.i)
+		}
+		p.i++
+		base := len(p.entries)
+		d := unsafe(ensureDecodeScratch(p.s).Raw())
+		ip := unsafe.Of(&d.idx[depth])
+		idxp := unsafe(ip.Raw())
+		idxp.Truncate(0)
+		p.space()
+		if p.i < len(p.data) && p.data[p.i] == '}' {
+			p.i++
+			ov, err := p.s.putObjEntries(p.entries[base:], (*idxp)[:])
+			p.entries.Truncate(base)
+			return ov, err
+		}
+		for {
+			p.space()
+			if p.i >= len(p.data) {
+				return Val.Undef, decodeErr(p.i, "unexpected end of JSON input")
+			}
+			if p.data[p.i] != '"' {
+				return Val.Undef, decodeErr(p.i, "invalid character looking for object key")
+			}
+			key, err := p.parseString()
+			if err != nil {
+				return Val.Undef, err
+			}
+			kh := hashBytes(p.s.Bytes(key))
+			p.space()
+			if p.i >= len(p.data) {
+				return Val.Undef, decodeErr(p.i, "unexpected end of JSON input")
+			}
+			if p.data[p.i] != ':' {
+				return Val.Undef, decodeErr(p.i, "invalid character after object key")
+			}
+			p.i++
+			p.space()
+			v, err := p.value(depth + 1)
+			if err != nil {
+				return Val.Undef, err
+			}
+			scratchObjectAdd(p.s, &p.entries, base, idxp, key, kh, v)
+			p.space()
+			if p.i >= len(p.data) {
+				return Val.Undef, decodeErr(p.i, "unexpected end of JSON input")
+			}
+			if p.data[p.i] == '}' {
+				p.i++
+				ov, err := p.s.putObjEntries(p.entries[base:], (*idxp)[:])
+				p.entries.Truncate(base)
+				return ov, err
+			}
+			if p.data[p.i] != ',' {
+				return Val.Undef, decodeErr(p.i, "invalid character after object member")
+			}
+			p.i++
+		}
+	case '[':
+		if depth+1 > maxValueDepth {
+			return Val.Undef, depthErrAt(p.i)
+		}
+		p.i++
+		base := len(p.vals)
+		p.space()
+		if p.i < len(p.data) && p.data[p.i] == ']' {
+			p.i++
+			v, err := p.s.PutArr(p.vals[base:], 0)
+			p.vals.Truncate(base)
+			return v, err
+		}
+		for {
+			p.space()
+			v, err := p.value(depth + 1)
+			if err != nil {
+				return Val.Undef, err
+			}
+			p.vals = append(p.vals, v)
+			p.space()
+			if p.i >= len(p.data) {
+				return Val.Undef, decodeErr(p.i, "unexpected end of JSON input")
+			}
+			if p.data[p.i] == ']' {
+				p.i++
+				av, err := p.s.PutArr(p.vals[base:], 0)
+				p.vals.Truncate(base)
+				return av, err
+			}
+			if p.data[p.i] != ',' {
+				return Val.Undef, decodeErr(p.i, "invalid character after array element")
+			}
+			p.i++
+		}
+	case '"':
+		r, err := p.parseString()
+		if err != nil {
+			return Val.Undef, err
+		}
+		return Val.Str(r), nil
+	case 't':
+		if err := p.lit("true"); err != nil {
+			return Val.Undef, err
+		}
+		return Val.Bool(true), nil
+	case 'f':
+		if err := p.lit("false"); err != nil {
+			return Val.Undef, err
+		}
+		return Val.Bool(false), nil
+	case 'n':
+		if err := p.lit("null"); err != nil {
+			return Val.Undef, err
+		}
+		return Val.Null, nil
+	default:
+		start := p.i
+		if err := p.scanNumber(); err != nil {
+			return Val.Undef, err
+		}
+		numText := p.data[start:p.i]
+		v, err, ok := ParseNumberWithError(p.s, numText)
+		if err != nil {
+			return Val.Undef, err
+		}
+		if !ok {
+			return Val.Undef, decodeErr(start, "invalid number")
+		}
+		return v, nil
+	}
+}
+
+// Decode decodes one strict RFC 8259 JSON value into s. Nesting deeper than
+// 1000 containers is an error (U1003). Lone surrogate escapes are stored as
+// WTF-8. The Store keeps a copy of data, which the strings point into.
+func Decode(s *Store, data []const byte) (Val, error) {
+	text, terr := s.PutBytes(data)
+	if terr != nil {
+		return Val.Undef, terr
+	}
+	p := jsonParser{s: s, data: data, text: int(text.Off), entries: mem.Take(&s.decEntries), vals: mem.Take(&s.decVals)}
+	p.entries.Truncate(0)
+	p.vals.Truncate(0)
+	p.space()
+	v, err := p.value(0)
+	if err == nil {
+		p.space()
+		if p.i != len(p.data) {
+			err = decodeErr(p.i, "trailing data after JSON value")
+			v = Val.Undef
+		}
+	}
+	p.entries.Truncate(0)
+	p.vals.Truncate(0)
+	p.s.decEntries = move p.entries
+	p.s.decVals = move p.vals
+	if err != nil {
+		return Val.Undef, err
+	}
+	return v, nil
+}

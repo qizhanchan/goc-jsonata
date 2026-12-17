@@ -1,0 +1,76 @@
+package eval
+
+import (
+	"github.com/qizhanchan/goc-jsonata/parser"
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func (it *Interp) idList(p *const parser.Program, id parser.ListId) []const parser.NodeId from p {
+	if id == parser.NoList || int(id) >= len(p.IdLists) {
+		return p.IdData[0:0]
+	}
+	sp := p.IdLists[int(id)]
+	return p.IdData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+func (it *Interp) idListLen(p *const parser.Program, id parser.ListId) int {
+	return len(it.idList(p, id))
+}
+
+func (it *Interp) idListAt(p *const parser.Program, id parser.ListId, i int) parser.NodeId {
+	l := it.idList(p, id)
+	if i < 0 || i >= len(l) {
+		return parser.NoNode
+	}
+	return l[i]
+}
+
+func (it *Interp) pairList(p *const parser.Program, id parser.ListId) []const parser.Pair from p {
+	if id == parser.NoList || int(id) >= len(p.PairLists) {
+		return p.PairData[0:0]
+	}
+	sp := p.PairLists[int(id)]
+	return p.PairData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+func (it *Interp) partList(p *const parser.Program, id parser.ListId) []const parser.Part from p {
+	if id == parser.NoList || int(id) >= len(p.PartLists) {
+		return p.PartData[0:0]
+	}
+	sp := p.PartLists[int(id)]
+	return p.PartData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+func (it *Interp) filterList(p *const parser.Program, id parser.ListId) []const parser.FilterEntry from p {
+	if id == parser.NoList || int(id) >= len(p.FilterLists) {
+		return p.FilterData[0:0]
+	}
+	sp := p.FilterLists[int(id)]
+	return p.FilterData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+func (it *Interp) termList(p *const parser.Program, id parser.ListId) []const parser.Term from p {
+	if id == parser.NoList || int(id) >= len(p.TermLists) {
+		return p.TermData[0:0]
+	}
+	sp := p.TermLists[int(id)]
+	return p.TermData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+func (it *Interp) slotList(p *const parser.Program, id parser.ListId) []const uint32 from p {
+	if id == parser.NoList || int(id) >= len(p.SlotLists) {
+		return p.SlotData[0:0]
+	}
+	sp := p.SlotLists[int(id)]
+	return p.SlotData[int(sp.Off) : int(sp.Off)+int(sp.Len)]
+}
+
+// strEqualName compares a stored Str handle with bytes.
+func (it *Interp) strText(h value.Str) string {
+	b := it.store.Bytes(h)
+	return string(b)
+}
+
+func (p *const parser.Program) nodeAt(id parser.NodeId) *const parser.Node {
+	return &p.Nodes[int(id)]
+}

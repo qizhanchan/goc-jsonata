@@ -1,0 +1,1033 @@
+package format
+
+import "math"
+
+// Matcher parse kinds.
+const (
+	mpNone uint8 = 0
+	mpIntDecimal uint8 = 1
+	mpIntLetters uint8 = 2
+	mpIntRoman uint8 = 3
+	mpIntWords uint8 = 4
+	mpTimezone uint8 = 5
+	mpFraction uint8 = 6
+	mpNames uint8 = 7
+)
+
+const (
+	memoFailed uint8 = 1
+	memoVisited uint8 = 2
+	memoLiteral uint8 = 4 // the part's long literal starts here
+)
+
+type MPart struct {
+	isLiteral      bool
+	literal        Vec[rune]
+	component      rune
+	words          bool
+	chars          Vec[rune]
+	prefix         Vec[Vec[rune]]
+	hasSeparator   bool
+	separator      Vec[rune]
+	minutes        bool
+	hasWidth       bool
+	width          int
+	ordinal        bool
+	parseKind      uint8
+	upper          bool
+	zeroCode       rune
+	groupChars     Vec[rune]
+	names          map[string]int
+}
+
+func appendCharRange(dst *Vec[rune], lo, hi rune) {
+	for r := lo; r <= hi; r++ {
+		*dst = append(*dst, r)
+	}
+}
+
+func applyIntFormatMatcher(mp *MPart, f *const IntFormat) error {
+	switch f.primary {
+	case fmtLetters:
+		appendCharRange(&mp.chars, 'A', 'Z')
+		mp.parseKind = mpIntLetters
+		mp.upper = f.tcase == caseUpper
+	case fmtRoman:
+		for i := 0; i < len("MDCLXVI"); i++ {
+			mp.chars = append(mp.chars, rune("MDCLXVI"[i]))
+		}
+		mp.parseKind = mpIntRoman
+		mp.upper = f.tcase == caseUpper
+	case fmtWords:
+		mp.words = true
+		mp.parseKind = mpIntWords
+	case fmtDecimal:
+		appendCharRange(&mp.chars, '0', '9')
+		if f.parseWidth != 0 {
+			mp.hasWidth = true
+			mp.width = f.parseWidth
+		}
+		mp.ordinal = f.ordinal
+		mp.parseKind = mpIntDecimal
+		mp.zeroCode = f.zeroCode
+		if f.regular {
+			mp.groupChars = append(mp.groupChars, f.groupChar)
+		} else {
+			for i := 0; i < len(f.groups); i++ {
+				c := f.groups[i].character
+				dup := false
+				for k := 0; k < len(mp.groupChars); k++ {
+					if mp.groupChars[k] == c {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					mp.groupChars = append(mp.groupChars, c)
+				}
+			}
+		}
+	case fmtSequence:
+		return errVal("D3130", f.token[:])
+	}
+	return nil
+}
+
+func buildMParts(spec *const DTSpec) (Vec[MPart], error) {
+	var out Vec[MPart]
+	for i := 0; i < len(spec.parts); i++ {
+		part := &spec.parts[i]
+		var mp MPart
+		if part.isLiteral {
+			mp.isLiteral = true
+			mp.literal = canonicalizeRunes(part.literal[:])
+			out = append(out, move mp)
+			continue
+		}
+		mp.component = part.component
+		if part.component == 'Z' || part.component == 'z' {
+			mp.parseKind = mpTimezone
+			if part.component == 'z' {
+				var p0 Vec[rune]
+				p0 = append(p0, 'G')
+				mp.prefix = append(mp.prefix, move p0)
+				var p1 Vec[rune]
+				p1 = append(p1, 'M')
+				mp.prefix = append(mp.prefix, move p1)
+				var p2 Vec[rune]
+				p2 = append(p2, 'T')
+				mp.prefix = append(mp.prefix, move p2)
+				var p3 Vec[rune]
+				p3 = append(p3, '-', '+')
+				mp.prefix = append(mp.prefix, move p3)
+			} else {
+				var p0 Vec[rune]
+				p0 = append(p0, '-', '+')
+				mp.prefix = append(mp.prefix, move p0)
+			}
+			appendCharRange(&mp.chars, '0', '9')
+			if part.hasIntegerFormat && part.intFmt.regular {
+				mp.hasSeparator = true
+				// The matcher compares against the upper-cased timestamp.
+				sep := canonicalizeRunes([]const rune{part.intFmt.groupChar})
+				mp.separator = append(mp.separator, sep[:]...)
+			} else if part.hasIntegerFormat && part.intFmt.mandatoryDigits <= 2 {
+				mp.minutes = true
+			}
+			if part.hasIntegerFormat && part.intFmt.parseWidth != 0 {
+				if mp.hasSeparator {
+					mp.hasWidth = true
+					mp.width = part.intFmt.groupPos
+				} else if part.intFmt.mandatoryDigits == 2 || part.intFmt.mandatoryDigits == 4 {
+					mp.hasWidth = true
+					mp.width = part.intFmt.mandatoryDigits
+				}
+			}
+		} else if part.component == 'f' {
+			mp.parseKind = mpFraction
+			appendCharRange(&mp.chars, '0', '9')
+			if part.hasIntegerFormat && part.intFmt.parseWidth > 0 && part.intFmt.primary == fmtDecimal {
+				ff, ferr := fractionalSecondsFormat(part)
+				if ferr != nil {
+					return out, ferr
+				}
+				if ff.minDigits == ff.maxDigits {
+					mp.hasWidth = true
+					mp.width = ff.minDigits
+				}
+			}
+		} else if part.hasIntegerFormat {
+			err := applyIntFormatMatcher(&mp, &part.intFmt)
+			if err != nil {
+				return out, err
+			}
+		} else {
+			// Names (months, days, am/pm) or an unsupported named component.
+			appendCharRange(&mp.chars, 'A', 'Z')
+			mp.parseKind = mpNames
+			mp.names = map[string]int{}
+			useWidth := part.hasWidth && part.widthHasMax && part.widthMax != 0
+			cutLen := part.widthMax
+			if part.component == 'M' || part.component == 'x' {
+				for idx := 0; idx < len(monthNames); idx++ {
+					name := monthNames[idx]
+					if useWidth {
+						if cutLen < 0 {
+							cutLen = 0
+						}
+						rs := bytesToRunes([]const byte(name))
+						if cutLen < len(rs) {
+							rs.Truncate(cutLen)
+						}
+						canon := canonicalizeRunes(rs[:])
+						key := runeString(canon[:])
+						mp.names[key] = idx + 1
+					} else {
+						r0 := bytesToRunes([]const byte(name))
+						canon := canonicalizeRunes(r0[:])
+						key := runeString(canon[:])
+						mp.names[key] = idx + 1
+					}
+				}
+			} else if part.component == 'F' {
+				for idx := 1; idx < len(dayNames); idx++ {
+					name := dayNames[idx]
+					if useWidth {
+						if cutLen < 0 {
+							cutLen = 0
+						}
+						rs := bytesToRunes([]const byte(name))
+						if cutLen < len(rs) {
+							rs.Truncate(cutLen)
+						}
+						canon := canonicalizeRunes(rs[:])
+						key := runeString(canon[:])
+						mp.names[key] = idx
+					} else {
+						r0 := bytesToRunes([]const byte(name))
+						canon := canonicalizeRunes(r0[:])
+						key := runeString(canon[:])
+						mp.names[key] = idx
+					}
+				}
+			} else if part.component == 'P' {
+				mp.names["AM"] = 0
+				mp.names["PM"] = 1
+			} else {
+				val := ""
+				if part.hasComponent {
+					val = runeString([]const rune{part.component})
+				}
+				return out, new(Error{Code: "D3133", Value: val})
+			}
+		}
+		out = append(out, move mp)
+	}
+	return out, nil
+}
+
+// ---- English word table for words matching ----
+
+type WordList struct {
+	ch    rune
+	words Vec[Vec[rune]]
+}
+
+type WordTable struct {
+	lists Vec[WordList]
+}
+
+func wtAddOrdered(seen *map[string]bool, ordered *Vec[string], w string) {
+	if _, ok := (*seen)[w]; ok {
+		return
+	}
+	(*seen)[w] = true
+	*ordered = append(*ordered, w)
+}
+
+func buildWordTable() WordTable {
+	var wt WordTable
+	var ordered Vec[string]
+	seen := map[string]bool{}
+	for i := 0; i < len(fewWords); i++ {
+		wtAddOrdered(&seen, &ordered, toLowerAscii(fewWords[i]))
+	}
+	for i := 0; i < len(ordinalWords); i++ {
+		wtAddOrdered(&seen, &ordered, toLowerAscii(ordinalWords[i]))
+	}
+	for i := 0; i < len(decadeWords); i++ {
+		w := toLowerAscii(decadeWords[i])
+		wtAddOrdered(&seen, &ordered, w)
+		if len(w) > 0 {
+			wtAddOrdered(&seen, &ordered, w[0:len(w)-1]+"ieth")
+		}
+	}
+	wtAddOrdered(&seen, &ordered, "hundredth")
+	for i := 0; i < len(magnitudeWords); i++ {
+		w := toLowerAscii(magnitudeWords[i])
+		wtAddOrdered(&seen, &ordered, w)
+		wtAddOrdered(&seen, &ordered, w+"th")
+	}
+	wtAddOrdered(&seen, &ordered, "and")
+	for i := 0; i < len(ordered); i++ {
+		word := ordered[i]
+		// Uppercase ASCII.
+		var ur Vec[rune]
+		for k := 0; k < len(word); k++ {
+			c := word[k]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			ur = append(ur, rune(c))
+		}
+		if len(ur) == 0 {
+			continue
+		}
+		ch := ur[0]
+		found := -1
+		for li := 0; li < len(wt.lists); li++ {
+			if wt.lists[li].ch == ch {
+				found = li
+				break
+			}
+		}
+		if found == -1 {
+			var wl WordList
+			wl.ch = ch
+			wt.lists = append(wt.lists, move wl)
+			found = len(wt.lists) - 1
+		}
+		wt.lists[found].words = append(wt.lists[found].words, move ur)
+	}
+	return wt
+}
+
+func wordListFor(wt *const WordTable, ch rune) int {
+	for i := 0; i < len(wt.lists); i++ {
+		if wt.lists[i].ch == ch {
+			return i
+		}
+	}
+	return -1
+}
+
+// ---- matchParts cursor ----
+
+type CursorState struct {
+	low     int
+	high    int
+	key     int
+	first   int
+	hasRunEnds bool
+	runEnds Vec[int]
+	// words cursor
+	depth   int
+	positions Vec[int]
+	optKind Vec[int] // list index, or -1 for separator option
+	optSep  Vec[rune]
+	tried   Vec[int]
+}
+
+type MatchSpan struct {
+	Start int
+	End   int
+}
+
+func cursorRunEnd(mp *const MPart, cs *CursorState, text []const rune, pos int) int {
+	if !cs.hasRunEnds {
+		length := len(text)
+		cs.runEnds.Clear()
+		for i := 0; i <= length; i++ {
+			cs.runEnds = append(cs.runEnds, 0)
+		}
+		cs.runEnds[length] = length
+		for i := length - 1; i >= 0; i-- {
+			if containsRune(mp.chars[:], text[i]) {
+				cs.runEnds[i] = cs.runEnds[i+1]
+			} else {
+				cs.runEnds[i] = i
+			}
+		}
+		cs.hasRunEnds = true
+	}
+	if pos < 0 {
+		pos = 0
+	}
+	if pos >= len(cs.runEnds) {
+		return len(text)
+	}
+	return cs.runEnds[pos]
+}
+
+func startsWithRunes(text []const rune, pos int, word []const rune) bool {
+	if pos < 0 || pos+len(word) > len(text) {
+		return false
+	}
+	for i := 0; i < len(word); i++ {
+		if text[pos+i] != word[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// A literal longer than this is located once for the whole text instead of
+// compared at every position, which would take length * literal steps.
+const longLiteral = 32
+
+func literalAt(mp *const MPart, text []const rune, pos int, flags byte) bool {
+	if len(mp.literal) > longLiteral {
+		return flags&memoLiteral != 0
+	}
+	return startsWithRunes(text, pos, mp.literal[:])
+}
+
+// markLiteral sets memoLiteral in flags wherever literal starts in text
+// (Knuth-Morris-Pratt).
+func markLiteral(literal, text []const rune, flags []byte) {
+	fail := make(Vec[int], len(literal)) // longest border of each prefix
+	k := 0
+	for i := 1; i < len(literal); i++ {
+		for k > 0 && literal[i] != literal[k] {
+			k = fail[k-1]
+		}
+		if literal[i] == literal[k] {
+			k++
+		}
+		fail[i] = k
+	}
+	k = 0
+	for i := 0; i < len(text); i++ {
+		for k > 0 && (k == len(literal) || text[i] != literal[k]) {
+			k = fail[k-1]
+		}
+		if text[i] == literal[k] {
+			k++
+		}
+		if k == len(literal) {
+			flags[i+1-k] |= memoLiteral
+		}
+	}
+}
+
+func wordListLen(wt *const WordTable, listId int) int {
+	if listId < 0 {
+		return 1
+	}
+	return len(wt.lists[listId].words)
+}
+
+func ensureCursorArrays(cs *CursorState, depth int) {
+	for len(cs.positions) <= depth {
+		cs.positions = append(cs.positions, 0)
+		cs.optKind = append(cs.optKind, 0)
+		cs.optSep = append(cs.optSep, 0)
+		cs.tried = append(cs.tried, 0)
+	}
+}
+
+func pushWordCursor(mp *const MPart, cs *CursorState, wt *const WordTable, text []const rune, pos int) {
+	d := cs.depth
+	ensureCursorArrays(cs, d)
+	cs.positions[d] = pos
+	cs.tried[d] = 0
+	if pos < len(text) {
+		ch := text[pos]
+		li := wordListFor(wt, ch)
+		if li != -1 {
+			cs.optKind[d] = li
+			cs.optSep[d] = 0
+		} else if ch == '-' || ch == ',' || ch == ' ' {
+			cs.optKind[d] = -1
+			cs.optSep[d] = ch
+		} else {
+			cs.optKind[d] = -2 // empty option list
+			cs.optSep[d] = 0
+		}
+	} else {
+		cs.optKind[d] = -2
+		cs.optSep[d] = 0
+	}
+	cs.depth = d + 1
+}
+
+func startCursor(mp *const MPart, cs *CursorState, wt *const WordTable, text []const rune, pos int, base int, stride int, memo *Vec[byte], lowestTried *Vec[int]) {
+	if mp.words {
+		cs.depth = 0
+		if (memo[base+pos] & memoVisited) == 0 {
+			pushWordCursor(mp, cs, wt, text, pos)
+		}
+		return
+	}
+	cs.low = 0
+	cs.high = -1
+	cs.key = -1
+	cs.first = -1
+	length := len(text)
+	if mp.isLiteral {
+		if literalAt(mp, text, pos, (*memo)[base+pos]) {
+			end := pos + len(mp.literal)
+			cs.low = end
+			cs.high = end
+		}
+		return
+	}
+	from := pos
+	for pi := 0; pi < len(mp.prefix); pi++ {
+		if from >= length || !containsRune(mp.prefix[pi][:], text[from]) {
+			return
+		}
+		from++
+	}
+	if mp.hasSeparator {
+		head := cursorRunEnd(mp, cs, text, from)
+		if head == from || !startsWithRunes(text, head, mp.separator[:]) {
+			return
+		}
+		from = head + len(mp.separator)
+	}
+	end := cursorRunEnd(mp, cs, text, from)
+	if end == from {
+		return
+	}
+	if mp.hasWidth && mp.width != 0 {
+		if !(mp.width > 0) || from+mp.width > end {
+			return
+		}
+		end = from + mp.width
+	}
+	if mp.minutes && end < length && text[end] == ':' && cursorRunEnd(mp, cs, text, end+1) >= end+3 {
+		cs.first = end + 3
+	}
+	if (!mp.hasWidth || mp.width == 0) && !mp.ordinal {
+		cs.key = base + end
+		cs.low = from + 1
+		lt := (*lowestTried)[cs.key]
+		if lt == 0 {
+			cs.high = end
+		} else {
+			h := lt - 2
+			if h > end {
+				h = end
+			}
+			cs.high = h
+		}
+		return
+	}
+	if !mp.ordinal {
+		cs.low = end
+		cs.high = end
+	} else if end+2 <= length {
+		s0 := text[end]
+		s1 := text[end+1]
+		ok := (s0 == 'T' && s1 == 'H') || (s0 == 'S' && s1 == 'T') || (s0 == 'N' && s1 == 'D') || (s0 == 'R' && s1 == 'D')
+		if ok {
+			cs.low = end + 2
+			cs.high = end + 2
+		}
+	}
+}
+
+func nextCursor(mp *const MPart, cs *CursorState, wt *const WordTable, text []const rune, base int, memo *Vec[byte], lowestTried *Vec[int]) int {
+	if mp.words {
+		length := len(text)
+		for cs.depth > 0 {
+			top := cs.depth - 1
+			listId := cs.optKind[top]
+			count := 0
+			if listId >= 0 {
+				count = wordListLen(wt, listId)
+			} else if listId == -1 {
+				count = 1
+			}
+			if cs.tried[top] < count {
+				matchStart := cs.positions[top]
+				if listId >= 0 {
+					word := wt.lists[listId].words[cs.tried[top]][:]
+					cs.tried[top]++
+					pos := matchStart + len(word)
+					if pos <= length && startsWithRunes(text, matchStart, word) && (memo[base+pos] & memoVisited) == 0 {
+						memo[base+pos] |= memoVisited
+						pushWordCursor(mp, cs, wt, text, pos)
+					}
+				} else {
+					sep := cs.optSep[top]
+					cs.tried[top]++
+					pos := matchStart + 1
+					if pos <= length && matchStart < length && text[matchStart] == sep && (memo[base+pos] & memoVisited) == 0 {
+						memo[base+pos] |= memoVisited
+						pushWordCursor(mp, cs, wt, text, pos)
+					}
+				}
+			} else {
+				cs.depth--
+				if top > 0 {
+					return cs.positions[top]
+				}
+			}
+		}
+		return -1
+	}
+	if cs.first != -1 {
+		end := cs.first
+		cs.first = -1
+		return end
+	}
+	if cs.high < cs.low {
+		return -1
+	}
+	if cs.key != -1 {
+		(*lowestTried)[cs.key] = cs.high + 1
+	}
+	ret := cs.high
+	cs.high--
+	return ret
+}
+
+// matchParts ports datetime.js matchParts: it finds a match for the sequence
+// of part matchers in timestamp, ordered as a backtracking regex would try,
+// with memoization so it is polynomial in length(timestamp)*parts.
+func matchParts(mparts []const MPart, wt *const WordTable, timestamp []const rune) (Vec[MatchSpan], bool) {
+	var empty Vec[MatchSpan]
+	count := len(mparts)
+	if count == 0 {
+		if len(timestamp) == 0 {
+			return empty, true
+		}
+		return empty, false
+	}
+	text := canonicalizeRunes(timestamp)
+	length := len(text)
+	stride := length + 1
+	total := stride * count
+	if total <= 0 || total > maxMatchSize {
+		return empty, false
+	}
+	var memo Vec[byte]
+	memo = make(Vec[byte], total) // zeroed
+	var lowestTried Vec[int]
+	lowestTried = make(Vec[int], total)
+	for i := 0; i < count; i++ {
+		if len(mparts[i].literal) > longLiteral {
+			markLiteral(mparts[i].literal[:], text[:], memo[i*stride:(i+1)*stride])
+		}
+	}
+	var cursors Vec[CursorState]
+	for i := 0; i < count; i++ {
+		var cs CursorState
+		cursors = append(cursors, move cs)
+	}
+	starts := make(Vec[int], count)
+	ends := make(Vec[int], count)
+	depth := 0
+	// enter(0, 0)
+	starts[0] = 0
+	cursorPtr := &cursors[0]
+	startCursor(&mparts[0], cursorPtr, wt, text[:], 0, 0, stride, &memo, &lowestTried)
+	depth = 1
+	for depth > 0 {
+		index := depth - 1
+		cursorPtr := &cursors[index]
+		end := nextCursor(&mparts[index], cursorPtr, wt, text[:], index*stride, &memo, &lowestTried)
+		if end == -1 {
+			memo[index*stride+starts[index]] |= memoFailed
+			depth--
+		} else if index == count-1 {
+			if end == length {
+				ends[index] = end
+				var spans Vec[MatchSpan]
+				for i := 0; i < count; i++ {
+					spans = append(spans, MatchSpan{Start: starts[i], End: ends[i]})
+				}
+				return spans, true
+			}
+		} else if (memo[(index+1)*stride+end] & memoFailed) == 0 {
+			ends[index] = end
+			starts[index+1] = end
+			nextPtr := &cursors[index+1]
+			startCursor(&mparts[index+1], nextPtr, wt, text[:], end, (index+1)*stride, stride, &memo, &lowestTried)
+			depth++
+		}
+	}
+	return empty, false
+}
+
+func maskIsType(mask, t int) bool {
+	return (mask & t) == mask && (t & mask) != 0
+}
+
+// ---- Component parsing ----
+
+func parsePartValue(mp *const MPart, value []const rune) (int64, uint8) {
+	switch mp.parseKind {
+	case mpIntDecimal:
+		digits := value
+		var cut Vec[rune]
+		if mp.ordinal {
+			if len(digits) >= 2 {
+				cut = append(cut, digits[0:len(digits)-2]...)
+			}
+			digits = cut[:]
+		}
+		var removed Vec[rune]
+		for i := 0; i < len(digits); i++ {
+			if !containsRune(mp.groupChars[:], digits[i]) {
+				removed = append(removed, digits[i])
+			}
+		}
+		var ascii Vec[rune]
+		if mp.zeroCode != 0x30 {
+			ascii = toAsciiDigitsRunes(removed[:], mp.zeroCode)
+		} else {
+			ascii = move removed
+		}
+		v, ok := parseIntRunes(ascii[:])
+		if !ok {
+			return 0, 0
+		}
+		return v, 1
+	case mpIntLetters:
+		aChar := rune('a')
+		if mp.upper {
+			aChar = 'A'
+		}
+		d := lettersToDecimal(value, aChar)
+		if math.IsNaN(d) {
+			return 0, 2
+		}
+		return int64(d), 1
+	case mpIntRoman:
+		d := romanToDecimal(value, !mp.upper)
+		if math.IsNaN(d) {
+			return 0, 2
+		}
+		return int64(d), 1
+	case mpIntWords:
+		var lower Vec[rune]
+		for i := 0; i < len(value); i++ {
+			r := value[i]
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			lower = append(lower, r)
+		}
+		d := wordsToNumber(lower[:])
+		if math.IsNaN(d) {
+			return 0, 2
+		}
+		return int64(d), 1
+	case mpTimezone:
+		v := value
+		if mp.component == 'z' {
+			if len(v) >= 3 {
+				v = v[3:]
+			}
+		}
+		sign := int64(1)
+		if len(v) > 0 && v[0] == '-' {
+			sign = -1
+		}
+		if len(v) > 0 {
+			v = v[1:]
+		}
+		var offsetHours int64 = 0
+		var offsetMinutes int64 = 0
+		if mp.hasSeparator && len(mp.separator) > 0 {
+			canonV := canonicalizeRunes(v)
+			sepCanon := canonicalizeRunes(mp.separator[:])
+			position := -1
+			if len(sepCanon) > 0 {
+				position = indexRune(canonV[:], sepCanon[0])
+			}
+			if position == -1 {
+				// parseInt on whole value / empty; use JS behavior.
+				offsetHours, _ = parseIntRunes(v)
+			} else {
+				if position > len(v) {
+					position = len(v)
+				}
+				offsetHours, _ = parseIntRunes(v[0:position])
+				after := position + len(mp.separator)
+				if after > len(v) {
+					after = len(v)
+				}
+				offsetMinutes, _ = parseIntRunes(v[after:])
+			}
+		} else {
+			colon := indexRune(v, ':')
+			if colon != -1 {
+				offsetHours, _ = parseIntRunes(v[0:colon])
+				offsetMinutes, _ = parseIntRunes(v[colon+1:])
+			} else {
+				numdigits := len(v)
+				if numdigits <= 2 {
+					offsetHours, _ = parseIntRunes(v)
+				} else {
+					offsetHours, _ = parseIntRunes(v[0 : numdigits-2])
+					offsetMinutes, _ = parseIntRunes(v[numdigits-2:])
+				}
+			}
+		}
+		return sign * (offsetHours*60 + offsetMinutes), 1
+	case mpFraction:
+		// parseFloat('0.' + value.substring(0,3)) * 1000
+		n := len(value)
+		if n > 3 {
+			n = 3
+		}
+		var v int64 = 0
+		for i := 0; i < n; i++ {
+			c := value[i]
+			if c >= '0' && c <= '9' {
+				v = v*10 + int64(c-'0')
+			}
+		}
+		for i := n; i < 3; i++ {
+			v *= 10
+		}
+		return v, 1
+	case mpNames:
+		key := runeString(canonicalizeRunes(value)[:])
+		if v, ok := mp.names[key]; ok {
+			return int64(v), 1
+		}
+		return 0, 0
+	default:
+		return 0, 0
+	}
+}
+
+// ParseDateTime parses text according to picture (or the ISO 8601 default
+// syntax when picture is nil). The bool result is false when the input does
+// not match (JSONata undefined). When no timezone offset is present in the
+// parsed timestamp, the time is read as UTC.
+func ParseDateTime(text []const byte, picture ?[]const byte, nowMillis int64) (int64, bool, error) {
+	textRunes := bytesToRunes(text)
+	if picture == nil {
+		return parseISO8601Default(textRunes[:])
+	}
+	picRunes := bytesToRunes(picture)
+	spec, tooLong, aerr := analyseDateTimePicture(picRunes[:], len(textRunes), true)
+	if aerr != nil {
+		return 0, false, aerr
+	}
+	if tooLong {
+		return 0, false, nil
+	}
+	mparts, berr := buildMParts(&spec)
+	if berr != nil {
+		return 0, false, berr
+	}
+	var wt WordTable
+	for i := 0; i < len(mparts); i++ {
+		if mparts[i].words {
+			wt = buildWordTable()
+			break
+		}
+	}
+	spans, ok := matchParts(mparts[:], &wt, textRunes[:])
+	if !ok {
+		return 0, false, nil
+	}
+	components := map[rune]int64{}
+	nanComps := map[rune]bool{}
+	compKeys := map[rune]bool{}
+	for i := 0; i < len(mparts); i++ {
+		mp := &mparts[i]
+		if mp.parseKind == mpNone {
+			continue
+		}
+		sp := spans[i]
+		if sp.Start < 0 || sp.End > len(textRunes) || sp.Start > sp.End {
+			continue
+		}
+		val, status := parsePartValue(mp, textRunes[sp.Start:sp.End])
+		compKeys[mp.component] = true
+		if status == 1 {
+			components[mp.component] = val
+		} else if status == 2 {
+			nanComps[mp.component] = true
+			delete(components, mp.component)
+		} else {
+			delete(components, mp.component)
+		}
+	}
+	if len(compKeys) == 0 {
+		return 0, false, nil
+	}
+	// Masks.
+	dateOrder := []const rune{'Y', 'X', 'M', 'x', 'W', 'w', 'd', 'D'}
+	mask := 0
+	for i := 0; i < len(dateOrder); i++ {
+		mask <<= 1
+		if v, present := components[dateOrder[i]]; present && v != 0 && !nanComps[dateOrder[i]] {
+			mask += 1
+		}
+	}
+	dmA := 161
+	dmB := 130
+	dmC := 84
+	dmD := 72
+	dateA := maskIsType(mask, dmA)
+	dateB := !dateA && maskIsType(mask, dmB)
+	dateC := maskIsType(mask, dmC)
+	dateD := !dateC && maskIsType(mask, dmD)
+	mask = 0
+	timeOrder := []const rune{'P', 'H', 'h', 'm', 's', 'f'}
+	for i := 0; i < len(timeOrder); i++ {
+		mask <<= 1
+		if v, present := components[timeOrder[i]]; present && v != 0 && !nanComps[timeOrder[i]] {
+			mask += 1
+		}
+	}
+	tmA := 23
+	tmB := 47
+	timeA := maskIsType(mask, tmA)
+	timeB := !timeA && maskIsType(mask, tmB)
+	var comps Vec[rune]
+	if dateB {
+		comps = append(comps, 'Y', 'd')
+	} else if dateC {
+		comps = append(comps, 'X', 'x', 'w', 'F')
+	} else if dateD {
+		comps = append(comps, 'X', 'W', 'F')
+	} else {
+		comps = append(comps, 'Y', 'M', 'D')
+	}
+	if timeB {
+		comps = append(comps, 'P', 'h', 'm', 's', 'f')
+	} else {
+		comps = append(comps, 'H', 'm', 's', 'f')
+	}
+	nowDate := dateFromMillis(nowMillis)
+	if !nowDate.valid {
+		nowDate = dateFromMillis(0)
+	}
+	startSpecified := false
+	endSpecified := false
+	for ci := 0; ci < len(comps); ci++ {
+		part := comps[ci]
+		_, present := components[part]
+		if nanComps[part] {
+			present = true
+		}
+		if !present {
+			if startSpecified {
+				var dv int64 = 0
+				if part == 'M' || part == 'D' || part == 'd' {
+					dv = 1
+				}
+				components[part] = dv
+				endSpecified = true
+			} else {
+				if part == 'P' {
+					components[part] = 0
+				} else {
+					components[part] = getDateTimeFragmentInt(&nowDate, part)
+				}
+			}
+		} else {
+			startSpecified = true
+			if endSpecified {
+				return 0, false, errCode("D3136")
+			}
+		}
+	}
+	nanY := nanComps['Y']
+	nanM := nanComps['M']
+	nanD := nanComps['D']
+	nanH := nanComps['H']
+	nanh := nanComps['h']
+	nanm := nanComps['m']
+	nans := nanComps['s']
+	nanf := nanComps['f']
+	nand := nanComps['d']
+	// components.M > 0 check: NaN compares false and becomes January.
+	M := components['M']
+	if !nanM && M > 0 {
+		M -= 1
+	} else {
+		M = 0
+	}
+	Y := components['Y']
+	D := components['D']
+	if dateB {
+		if nanY || nand {
+			return 0, false, nil
+		}
+		firstJan, okJan := utcMillis(Y, 0, 1, 0, 0, 0, 0)
+		if !okJan {
+			return 0, false, nil
+		}
+		dOffset, okMul := checkedMul(components['d']-1, dayMillis)
+		if !okMul {
+			return 0, false, nil
+		}
+		derivedMs, okAdd := checkedAdd(firstJan, dOffset)
+		if !okAdd {
+			return 0, false, nil
+		}
+		dd := dateFromMillis(derivedMs)
+		if !dd.valid {
+			return 0, false, nil
+		}
+		M = int64(dd.month - 1)
+		D = int64(dd.day)
+	} else {
+		if nanY || nanD {
+			return 0, false, nil
+		}
+	}
+	if dateC {
+		return 0, false, errCode("D3136")
+	}
+	if dateD {
+		return 0, false, errCode("D3136")
+	}
+	if nanm || nans || nanf {
+		return 0, false, nil
+	}
+	H := components['H']
+	if timeB {
+		if nanh {
+			return 0, false, nil
+		}
+		h := components['h']
+		if h == 12 {
+			H = 0
+		} else {
+			H = h
+		}
+		pv, pok := components['P']
+		if pok && !nanComps['P'] && pv == 1 {
+			H += 12
+		}
+	} else {
+		if nanH {
+			return 0, false, nil
+		}
+	}
+	ms, okMs := utcMillis(Y, M, D, H, components['m'], components['s'], components['f'])
+	if !okMs {
+		return 0, false, nil
+	}
+	// "components.Z || components.z": NaN is falsy and falls through.
+	tz := int64(0)
+	if zv, ok := components['Z']; ok && !nanComps['Z'] && zv != 0 {
+		tz = zv
+	} else if zv2, ok2 := components['z']; ok2 && !nanComps['z'] && zv2 != 0 {
+		tz = zv2
+	}
+	if tz != 0 {
+		off, okMul := checkedMul(tz, 60000)
+		if !okMul {
+			return 0, false, nil
+		}
+		ms2, okSub := checkedAdd(ms, -off)
+		if !okSub {
+			return 0, false, nil
+		}
+		ms = ms2
+	}
+	return ms, true, nil
+}

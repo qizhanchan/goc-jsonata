@@ -1,0 +1,778 @@
+package moment
+
+// Faithful port of V8's legacy Date parser (new Date(text)) under TZ=UTC.
+// Translation of V8's DateParser scanner, ISO attempt and legacy token loop.
+
+const (
+	vtEnd = 0
+	vtNumber = 1
+	vtWord = 2
+	vtWhite = 3
+	vtColon = 4
+	vtMinus = 5
+	vtPlus = 6
+	vtDot = 7
+	vtRParen = 8
+	vtUnknown = 9
+)
+
+const (
+	vkGarbage = 0
+	vkMonth = 1
+	vkAm = 2
+	vkPm = 3
+	vkZone = 4
+	vkT = 5
+)
+
+type lToken struct {
+	kind   int
+	value  int64
+	length int
+	start  int
+	end    int
+}
+
+type v8word struct {
+	kind  int
+	value int64 // month 1..12, am offset 0/12, zone hours
+}
+
+type v8state struct {
+	dayNums    [3]int64
+	dayCount   int
+	namedMonth int // 0 or 1..12
+	iso        bool
+
+	timeVals        [4]int64
+	timeCount       int // 0..4; 4 means complete/ended
+	hasHourOffset   bool
+	hourOffset      int64
+
+	zoneSignSet   bool
+	zoneSign      int64
+	zoneHourSet   bool
+	zoneHour      int64
+	zoneMinuteSet bool
+	zoneMinute    int64
+}
+
+func v8WhiteLen(b []const byte, i int) int {
+	if i >= len(b) {
+		return 0
+	}
+	c := b[i]
+	if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c {
+		return 1
+	}
+	// Common UTF-8 JavaScript whitespace.
+	n := len(b)
+	if c == 0xc2 && i+1 < n && b[i+1] == 0xa0 {
+		return 2
+	}
+	if c == 0xe1 && i+2 < n && b[i+1] == 0x9a && b[i+2] == 0x80 {
+		return 3
+	}
+	if c == 0xe2 && i+2 < n {
+		c1 := b[i+1]
+		c2 := b[i+2]
+		if (c1 == 0x80 && ((c2 >= 0x80 && c2 <= 0x8a) || c2 == 0xa8 || c2 == 0xa9 || c2 == 0xaf)) ||
+			(c1 == 0x81 && c2 == 0x9f) {
+			return 3
+		}
+	}
+	if c == 0xe3 && i+2 < n && b[i+1] == 0x80 && b[i+2] == 0x80 {
+		return 3
+	}
+	if c == 0xef && i+2 < n && b[i+1] == 0xbb && b[i+2] == 0xbf {
+		return 3
+	}
+	return 0
+}
+
+func v8Tokenize(text []const byte) Vec[lToken] {
+	// A NUL character ends the input.
+	n := len(text)
+	for k := 0; k < n; k++ {
+		if text[k] == 0 {
+			n = k
+			break
+		}
+	}
+	var toks Vec[lToken]
+	i := 0
+	for i < n {
+		if wl := v8WhiteLen(text[:n], i); wl > 0 {
+			toks = append(toks, lToken{kind: vtWhite, start: i, end: i + wl})
+			i += wl
+			continue
+		}
+		c := text[i]
+		if c >= '0' && c <= '9' {
+			start := i
+			var v int64 = 0
+			for i < n && text[i] >= '0' && text[i] <= '9' {
+				d := int64(text[i] - '0')
+				if v < 100000000 {
+					v = v*10 + d
+				}
+				i++
+			}
+			toks = append(toks, lToken{kind: vtNumber, value: v, length: i - start, start: start, end: i})
+			continue
+		}
+		if c == ':' {
+			toks = append(toks, lToken{kind: vtColon, start: i, end: i + 1})
+			i++
+			continue
+		}
+		if c == '-' {
+			toks = append(toks, lToken{kind: vtMinus, start: i, end: i + 1})
+			i++
+			continue
+		}
+		if c == '+' {
+			toks = append(toks, lToken{kind: vtPlus, start: i, end: i + 1})
+			i++
+			continue
+		}
+		if c == '.' {
+			toks = append(toks, lToken{kind: vtDot, start: i, end: i + 1})
+			i++
+			continue
+		}
+		if c == ')' {
+			toks = append(toks, lToken{kind: vtRParen, start: i, end: i + 1})
+			i++
+			continue
+		}
+		if c == '(' {
+			// "(" skips to the matching ")" (or end) and gives unknown.
+			depth := 1
+			j := i + 1
+			for j < n && depth > 0 {
+				if text[j] == '(' {
+					depth++
+				} else if text[j] == ')' {
+					depth--
+				}
+				j++
+			}
+			toks = append(toks, lToken{kind: vtUnknown, start: i, end: j})
+			i = j
+			continue
+		}
+		if c >= 'A' {
+			// word: run of characters >= 'A', white space excluded
+			start := i
+			i++
+			for i < n {
+				if v8WhiteLen(text[:n], i) > 0 {
+					break
+				}
+				if text[i] < 'A' {
+					break
+				}
+				i++
+			}
+			toks = append(toks, lToken{kind: vtWord, start: start, end: i})
+			continue
+		}
+		// any other character = unknown
+		toks = append(toks, lToken{kind: vtUnknown, start: i, end: i + 1})
+		i++
+	}
+	return move toks
+}
+
+func v8Peek(toks []const lToken, pos int) lToken {
+	if pos < 0 || pos >= len(toks) {
+		return lToken{kind: vtEnd}
+	}
+	return toks[pos]
+}
+
+func lowerAscii(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func v8WordExact(text []const byte, tok lToken, lit string) bool {
+	b := []const byte(lit)
+	if tok.end-tok.start != len(b) {
+		return false
+	}
+	for i := 0; i < len(b); i++ {
+		if lowerAscii(text[tok.start+i]) != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func v8WordFirst3(text []const byte, tok lToken) (int64, bool) {
+	if tok.end-tok.start < 3 {
+		return 0, false
+	}
+	var code int64 = 0
+	for i := 0; i < 3; i++ {
+		code = code*256 + int64(lowerAscii(text[tok.start+i]))
+	}
+	return code, true
+}
+
+func v8Code3(s string) int64 {
+	return int64(s[0])*65536 + int64(s[1])*256 + int64(s[2])
+}
+
+func v8ClassifyWord(text []const byte, tok lToken) v8word {
+	// Exact words first.
+	if v8WordExact(text, tok, "am") {
+		return v8word{kind: vkAm, value: 0}
+	}
+	if v8WordExact(text, tok, "pm") {
+		return v8word{kind: vkPm, value: 12}
+	}
+	if v8WordExact(text, tok, "t") {
+		return v8word{kind: vkT}
+	}
+	if v8WordExact(text, tok, "ut") || v8WordExact(text, tok, "utc") || v8WordExact(text, tok, "z") || v8WordExact(text, tok, "gmt") {
+		return v8word{kind: vkZone, value: 0}
+	}
+	zones := []const string{"cdt", "cst", "edt", "est", "mdt", "mst", "pdt", "pst"}
+	zvals := []const int64{-5, -6, -4, -5, -6, -7, -7, -8}
+	for i := 0; i < len(zones); i++ {
+		if v8WordExact(text, tok, zones[i]) {
+			return v8word{kind: vkZone, value: zvals[i]}
+		}
+	}
+	// Month names match on their lower-cased first three characters.
+	if code, ok := v8WordFirst3(text, tok); ok {
+		months := []const string{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+		for i := 0; i < 12; i++ {
+			if code == v8Code3(months[i]) {
+				return v8word{kind: vkMonth, value: int64(i + 1)}
+			}
+		}
+	}
+	return v8word{kind: vkGarbage}
+}
+
+func (s *v8state) addDay(v int64) bool {
+	if s.dayCount >= 3 {
+		return false
+	}
+	s.dayNums[s.dayCount] = v
+	s.dayCount++
+	return true
+}
+
+func (s *v8state) addTime(v int64) bool {
+	if s.timeCount >= 4 {
+		return false
+	}
+	s.timeVals[s.timeCount] = v
+	s.timeCount++
+	return true
+}
+
+func (s *v8state) timeExpects(n int64) bool {
+	if n < 0 {
+		return false
+	}
+	if s.timeCount == 1 && n <= 59 {
+		return true
+	}
+	if s.timeCount == 2 && n <= 59 {
+		return true
+	}
+	if s.timeCount == 3 && n <= 999 {
+		return true
+	}
+	return false
+}
+
+func (s *v8state) endTime() {
+	for k := s.timeCount; k < 4; k++ {
+		s.timeVals[k] = 0
+	}
+	s.timeCount = 4
+}
+
+func v8MsFromDigits(t lToken) int64 {
+	if t.length == 1 {
+		return t.value * 100
+	}
+	if t.length == 2 {
+		return t.value * 10
+	}
+	if t.length > 3 {
+		l := t.length
+		if l > 9 {
+			l = 9
+		}
+		shift := l - 3
+		var pow int64 = 1
+		for k := 0; k < shift; k++ {
+			pow *= 10
+		}
+		return t.value / pow
+	}
+	return t.value
+}
+
+func (s *v8state) zoneIsZero() bool {
+	return s.zoneHourSet && s.zoneMinuteSet && s.zoneHour == 0 && s.zoneMinute == 0
+}
+
+func (s *v8state) setZoneName(hours int64) {
+	s.zoneSignSet = true
+	s.zoneHourSet = true
+	s.zoneMinuteSet = true
+	s.zoneMinute = 0
+	if hours < 0 {
+		s.zoneSign = -1
+		s.zoneHour = -hours
+	} else {
+		s.zoneSign = 1
+		s.zoneHour = hours
+	}
+}
+
+func (s *v8state) finish() Moment {
+	var invalid Moment
+	if s.dayCount < 1 {
+		return invalid
+	}
+	for s.dayCount < 3 {
+		s.dayNums[s.dayCount] = 1
+		s.dayCount++
+	}
+	var year int64 = 0
+	var month int64 = 0
+	var day int64 = 0
+	n0 := s.dayNums[0]
+	n1 := s.dayNums[1]
+	n2 := s.dayNums[2]
+	if s.namedMonth > 0 {
+		month = int64(s.namedMonth)
+		if n0 >= 1 && n0 <= 31 {
+			day = n0
+			year = n1
+		} else {
+			year = n0
+			day = n1
+		}
+	} else {
+		if s.iso || !(n0 >= 1 && n0 <= 31) {
+			year = n0
+			month = n1
+			day = n2
+		} else {
+			month = n0
+			day = n1
+			year = n2
+		}
+	}
+	if !s.iso {
+		if year >= 0 && year <= 49 {
+			year += 2000
+		} else if year >= 50 && year <= 99 {
+			year += 1900
+		}
+	}
+	if month < 1 || month > 12 || day < 1 || day > 31 {
+		return invalid
+	}
+	hour := s.timeVals[0]
+	minute := s.timeVals[1]
+	second := s.timeVals[2]
+	ms := s.timeVals[3]
+	if s.hasHourOffset {
+		if hour < 0 || hour > 12 {
+			return invalid
+		}
+		hour = hour%12 + s.hourOffset
+	}
+	if hour < 0 || hour > 24 {
+		return invalid
+	}
+	if hour == 24 && (minute != 0 || second != 0 || ms != 0) {
+		return invalid
+	}
+	if minute < 0 || minute > 59 || second < 0 || second > 59 || ms < 0 || ms > 999 {
+		return invalid
+	}
+	var tzMinutes int64 = 0
+	if s.zoneSignSet {
+		zh := int64(0)
+		if s.zoneHourSet {
+			zh = s.zoneHour
+		}
+		zm := int64(0)
+		if s.zoneMinuteSet {
+			zm = s.zoneMinute
+		}
+		tzMinutes = s.zoneSign * (zh*60 + zm)
+	}
+	base, ok := utcMillis(year, month-1, day, hour, minute, second, ms)
+	if !ok {
+		return invalid
+	}
+	final := base - tzMinutes*minMillis
+	if final < -maxDateAbs || final > maxDateAbs {
+		return invalid
+	}
+	return Moment{ms: final, off: 0, utc: false, valid: true}
+}
+
+// parseStrictISO parses the part after the T time separator. Any failure makes
+// the entire legacy parse invalid (no phase 2).
+func parseStrictISO(toks []const lToken, text []const byte, start int, st *v8state) (int, bool) {
+	pos := start
+	t := v8Peek(toks, pos)
+	if t.kind != vtNumber || t.length != 2 || t.value < 0 || t.value > 24 {
+		return pos, false
+	}
+	hour := t.value
+	pos++
+	t = v8Peek(toks, pos)
+	if t.kind != vtColon {
+		return pos, false
+	}
+	pos++
+	t = v8Peek(toks, pos)
+	if t.kind != vtNumber || t.length != 2 || t.value < 0 || t.value > 59 {
+		return pos, false
+	}
+	minute := t.value
+	pos++
+	second := int64(0)
+	ms := int64(0)
+	if v8Peek(toks, pos).kind == vtColon {
+		pos++
+		t = v8Peek(toks, pos)
+		if t.kind != vtNumber || t.length != 2 || t.value < 0 || t.value > 59 {
+			return pos, false
+		}
+		second = t.value
+		pos++
+		if v8Peek(toks, pos).kind == vtDot {
+			pos++
+			t = v8Peek(toks, pos)
+			if t.kind != vtNumber {
+				return pos, false
+			}
+			ms = v8MsFromDigits(t)
+			pos++
+		}
+	}
+	// optional zone
+	nt := v8Peek(toks, pos)
+	if nt.kind == vtWord {
+		w := v8ClassifyWord(text, nt)
+		if w.kind == vkZone && v8WordExact(text, nt, "z") {
+			st.setZoneName(0)
+			pos++
+			nt = v8Peek(toks, pos)
+		}
+	} else if nt.kind == vtPlus || nt.kind == vtMinus {
+		sign := int64(1)
+		if nt.kind == vtMinus {
+			sign = -1
+		}
+		pos++
+		n1 := v8Peek(toks, pos)
+		if n1.kind != vtNumber {
+			return pos, false
+		}
+		pos++
+		if v8Peek(toks, pos).kind == vtColon {
+			pos++
+			n2 := v8Peek(toks, pos)
+			if n1.value > 999999999 || n2.kind != vtNumber || n1.length != 2 || n2.length != 2 {
+				return pos, false
+			}
+			pos++
+			if n1.value < 0 || n1.value > 23 || n2.value < 0 || n2.value > 59 {
+				return pos, false
+			}
+			st.zoneSignSet = true
+			st.zoneSign = sign
+			st.zoneHourSet = true
+			st.zoneHour = n1.value
+			st.zoneMinuteSet = true
+			st.zoneMinute = n2.value
+		} else {
+			if n1.length != 4 {
+				return pos, false
+			}
+			h := n1.value / 100
+			m := n1.value % 100
+			if h < 0 || h > 23 || m < 0 || m > 59 {
+				return pos, false
+			}
+			st.zoneSignSet = true
+			st.zoneSign = sign
+			st.zoneHourSet = true
+			st.zoneHour = h
+			st.zoneMinuteSet = true
+			st.zoneMinute = m
+		}
+		nt = v8Peek(toks, pos)
+	}
+	if nt.kind != vtEnd {
+		return pos, false
+	}
+	if hour == 24 && (minute != 0 || second != 0 || ms != 0) {
+		return pos, false
+	}
+	st.timeVals[0] = hour
+	st.timeVals[1] = minute
+	st.timeVals[2] = second
+	st.timeVals[3] = ms
+	st.timeCount = 4
+	return pos, true
+}
+
+func v8ParseLegacy(toks []const lToken, text []const byte, startPos int, st *v8state, nowMs int64) Moment {
+	_ = nowMs
+	var invalid Moment
+	readNumber := st.dayCount > 0 || st.namedMonth > 0
+	pos := startPos
+	nt := len(toks)
+	for pos < nt {
+		tok := toks[pos]
+		pos++
+		switch tok.kind {
+		case vtNumber:
+			readNumber = true
+			n := tok.value
+			// ":" follows
+			if v8Peek(toks, pos).kind == vtColon {
+				pos++
+				if v8Peek(toks, pos).kind == vtColon {
+					pos++
+					if st.timeCount != 0 {
+						return invalid
+					}
+					if !st.addTime(n) || !st.addTime(0) {
+						return invalid
+					}
+				} else {
+					if st.timeCount >= 4 {
+						return invalid
+					}
+					st.addTime(n)
+					if v8Peek(toks, pos).kind == vtDot {
+						pos++
+					}
+				}
+				continue
+			}
+			// "." follows (consumed whatever happens next)
+			dotFollows := false
+			if v8Peek(toks, pos).kind == vtDot {
+				pos++
+				dotFollows = true
+			}
+			if dotFollows && st.timeExpects(n) {
+				st.addTime(n)
+				mTok := v8Peek(toks, pos)
+				if mTok.kind != vtNumber {
+					return invalid
+				}
+				pos++
+				msVal := v8MsFromDigits(mTok)
+				if st.timeCount < 4 {
+					st.addTime(msVal)
+				}
+				st.endTime()
+				continue
+			}
+			// zone expects minute
+			if st.zoneHourSet && !st.zoneMinuteSet && n >= 0 && n <= 59 {
+				st.zoneMinute = n
+				st.zoneMinuteSet = true
+				continue
+			}
+			// time expects n
+			if st.timeExpects(n) {
+				st.addTime(n)
+				st.endTime()
+				next := v8Peek(toks, pos)
+				allowed := next.kind == vtEnd || next.kind == vtWhite || next.kind == vtPlus || next.kind == vtMinus
+				if !allowed && next.kind == vtWord {
+					if v8WordExact(text, next, "z") {
+						allowed = true
+					}
+				}
+				if !allowed {
+					return invalid
+				}
+				continue
+			}
+			// add n to day and skip one following "-"
+			if !st.addDay(n) {
+				return invalid
+			}
+			if v8Peek(toks, pos).kind == vtMinus {
+				pos++
+			}
+		case vtWord:
+			w := v8ClassifyWord(text, tok)
+			if w.kind == vkAm || w.kind == vkPm {
+				if st.timeCount > 0 {
+					st.hasHourOffset = true
+					st.hourOffset = w.value
+					continue
+				}
+			} else if w.kind == vkMonth {
+				st.namedMonth = int(w.value)
+				if v8Peek(toks, pos).kind == vtMinus {
+					pos++
+				}
+				continue
+			} else if w.kind == vkZone {
+				if readNumber {
+					st.setZoneName(w.value)
+					continue
+				}
+			}
+			// any other case (garbage, AM/PM before time, zone before number, T)
+			if readNumber {
+				return invalid
+			}
+			if v8Peek(toks, pos).kind == vtNumber {
+				return invalid
+			}
+		case vtPlus, vtMinus:
+			if st.zoneIsZero() || st.timeCount > 0 {
+				sign := int64(1)
+				if tok.kind == vtMinus {
+					sign = -1
+				}
+				st.zoneSignSet = true
+				st.zoneSign = sign
+				var n int64 = 0
+				var L int = 0
+				if v8Peek(toks, pos).kind == vtNumber {
+					num := toks[pos]
+					pos++
+					n = num.value
+					L = num.length
+				}
+				readNumber = true
+				if v8Peek(toks, pos).kind == vtColon {
+					st.zoneHour = n
+					st.zoneHourSet = true
+					st.zoneMinuteSet = false
+				} else if L == 1 || L == 2 {
+					st.zoneHour = n
+					st.zoneHourSet = true
+					st.zoneMinute = 0
+					st.zoneMinuteSet = true
+				} else if L == 3 || L == 4 {
+					st.zoneHour = n / 100
+					st.zoneHourSet = true
+					st.zoneMinute = n % 100
+					st.zoneMinuteSet = true
+				} else {
+					return invalid
+				}
+			} else if readNumber {
+				return invalid
+			}
+		case vtRParen:
+			if readNumber {
+				return invalid
+			}
+		default:
+			// white space, unknown, dot, colon ignored
+		}
+	}
+	return st.finish()
+}
+
+func legacyDateParse(text []const byte, nowMs int64) Moment {
+	toks := v8Tokenize(text)
+	var st v8state
+	pos := 0
+	tok := v8Peek(toks, pos)
+	if tok.kind == vtPlus || tok.kind == vtMinus {
+		sign := int64(1)
+		if tok.kind == vtMinus {
+			sign = -1
+		}
+		next := v8Peek(toks, pos+1)
+		if !(next.kind == vtNumber && next.length == 6) {
+			return v8ParseLegacy(toks[:], text, pos, &st, nowMs)
+		}
+		if sign == -1 && next.value == 0 {
+			// Phase 1 consumed the sign and the number, then handed the sign
+			// back to phase 2 as the pending first token.
+			var t2 Vec[lToken]
+			t2 = append(t2, tok)
+			for k := pos + 2; k < len(toks); k++ {
+				t2 = append(t2, toks[k])
+			}
+			return v8ParseLegacy(t2[:], text, 0, &st, nowMs)
+		}
+		if !st.addDay(sign * next.value) {
+			return Moment{}
+		}
+		pos += 2
+	} else if tok.kind == vtNumber && tok.length == 4 {
+		if !st.addDay(tok.value) {
+			return Moment{}
+		}
+		pos++
+	} else {
+		return v8ParseLegacy(toks[:], text, pos, &st, nowMs)
+	}
+	// optional month
+	if v8Peek(toks, pos).kind == vtMinus {
+		pos++
+		mt := v8Peek(toks, pos)
+		if mt.kind == vtNumber && mt.length == 2 && mt.value >= 1 && mt.value <= 12 {
+			st.addDay(mt.value)
+			pos++
+		} else {
+			return v8ParseLegacy(toks[:], text, pos, &st, nowMs)
+		}
+	}
+	// optional day
+	if v8Peek(toks, pos).kind == vtMinus {
+		pos++
+		dt := v8Peek(toks, pos)
+		if dt.kind == vtNumber && dt.length == 2 && dt.value >= 1 && dt.value <= 31 {
+			st.addDay(dt.value)
+			pos++
+		} else {
+			return v8ParseLegacy(toks[:], text, pos, &st, nowMs)
+		}
+	}
+	next := v8Peek(toks, pos)
+	if next.kind == vtWord && v8ClassifyWord(text, next).kind == vkT {
+		pos++
+		_, ok := parseStrictISO(toks[:], text, pos, &st)
+		if !ok {
+			return Moment{}
+		}
+		st.iso = true
+		if !st.zoneSignSet && st.timeCount == 0 {
+			st.setZoneName(0)
+		}
+		return st.finish()
+	}
+	if next.kind == vtEnd {
+		if !st.zoneSignSet && st.timeCount == 0 {
+			st.setZoneName(0)
+		}
+		st.iso = true
+		return st.finish()
+	}
+	return v8ParseLegacy(toks[:], text, pos, &st, nowMs)
+}

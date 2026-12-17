@@ -1,0 +1,1313 @@
+package value
+
+import (
+	"math"
+	"math/big"
+	"strconv"
+)
+
+const maxSafeIntFloat = 9007199254740992.0 // 2^53
+
+func isNumberVal(v Val) bool {
+	switch v {
+	case Int, Num, Big:
+		return true
+	default:
+		return false
+	}
+}
+
+func intVal(v Val) (int64, bool) {
+	switch x := v.(type) {
+	case Int:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func numVal(v Val) (float64, bool) {
+	switch x := v.(type) {
+	case Num:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func bigVal(v Val) (Str, bool) {
+	switch x := v.(type) {
+	case Big:
+		return x, true
+	default:
+		return Str{}, false
+	}
+}
+
+func digitByte(c byte) bool {
+	return '0' <= c && c <= '9'
+}
+
+// numberSyntax validates strict JSON number syntax. isInt reports whether it
+// has no fraction and no exponent.
+func numberSyntax(text []const byte) (bool, bool) {
+	n := len(text)
+	if n == 0 {
+		return false, false
+	}
+	i := 0
+	if text[i] == '-' {
+		i++
+		if i >= n {
+			return false, false
+		}
+	}
+	if text[i] == '0' {
+		i++
+	} else if '1' <= text[i] && text[i] <= '9' {
+		i++
+		for i < n && digitByte(text[i]) {
+			i++
+		}
+	} else {
+		return false, false
+	}
+	hasFrac := false
+	hasExp := false
+	if i < n && text[i] == '.' {
+		hasFrac = true
+		i++
+		if i >= n || !digitByte(text[i]) {
+			return false, false
+		}
+		for i < n && digitByte(text[i]) {
+			i++
+		}
+	}
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		hasExp = true
+		i++
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			i++
+		}
+		if i >= n || !digitByte(text[i]) {
+			return false, false
+		}
+		for i < n && digitByte(text[i]) {
+			i++
+		}
+	}
+	if i != n {
+		return false, false
+	}
+	return !hasFrac && !hasExp, true
+}
+
+// parseDec canonicalises a decimal number into significant digits without
+// leading or trailing zeros: value = (-1)^neg * int(out) * 10^exp.
+// For zero, out is empty, neg is false and exp is 0.
+func parseDec(text []const byte, out *Vec[byte]) (bool, int64, bool) {
+	out.Truncate(0)
+	n := len(text)
+	if n == 0 {
+		return false, 0, false
+	}
+	i := 0
+	neg := false
+	if text[i] == '-' {
+		neg = true
+		i++
+	} else if text[i] == '+' {
+		i++
+	}
+	if i >= n {
+		return false, 0, false
+	}
+	frac := 0
+	seenDot := false
+	anyDigit := false
+	for i < n {
+		c := text[i]
+		if c == '.' {
+			if seenDot {
+				return false, 0, false
+			}
+			seenDot = true
+			i++
+			if i >= n || !digitByte(text[i]) {
+				return false, 0, false
+			}
+			continue
+		}
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if !digitByte(c) {
+			return false, 0, false
+		}
+		anyDigit = true
+		if seenDot {
+			frac++
+		}
+		if !(c == '0' && len(*out) == 0) {
+			*out = append(*out, c)
+		}
+		i++
+	}
+	if !anyDigit {
+		return false, 0, false
+	}
+	var e int64 = 0
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		if i >= n {
+			return false, 0, false
+		}
+		eneg := false
+		if text[i] == '+' {
+			i++
+		} else if text[i] == '-' {
+			eneg = true
+			i++
+		}
+		if i >= n || !digitByte(text[i]) {
+			return false, 0, false
+		}
+		const maxDecExp int64 = 4000000000000000000
+		var mag int64 = 0
+		for i < n && digitByte(text[i]) {
+			d := int64(text[i] - '0')
+			if mag > (maxDecExp-d)/10 {
+				mag = maxDecExp
+			} else {
+				mag = mag*10 + d
+			}
+			i++
+		}
+		if i != n {
+			return false, 0, false
+		}
+		if eneg {
+			e = -mag
+		} else {
+			e = mag
+		}
+	} else if i != n {
+		return false, 0, false
+	}
+	if len(*out) == 0 {
+		return false, 0, true
+	}
+	trailing := 0
+	for len(*out) > 0 && (*out)[len(*out)-1] == '0' {
+		(*out).Truncate(len(*out) - 1)
+		trailing++
+	}
+	exp := e - int64(frac) + int64(trailing)
+	return neg, exp, true
+}
+
+func decDigitsEqual(a, b []const byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func cmpMagDec(expA int64, a []const byte, expB int64, b []const byte) int {
+	orderA := int64(len(a)) + expA
+	orderB := int64(len(b)) + expB
+	if orderA < orderB {
+		return -1
+	}
+	if orderA > orderB {
+		return 1
+	}
+	n := len(a)
+	if len(b) > n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		ca := byte('0')
+		cb := byte('0')
+		if i < len(a) {
+			ca = a[i]
+		}
+		if i < len(b) {
+			cb = b[i]
+		}
+		if ca < cb {
+			return -1
+		}
+		if ca > cb {
+			return 1
+		}
+	}
+	return 0
+}
+
+func cmpDec(negA bool, expA int64, a []const byte, negB bool, expB int64, b []const byte) int {
+	zeroA := len(a) == 0
+	zeroB := len(b) == 0
+	if zeroA && zeroB {
+		return 0
+	}
+	if zeroA {
+		if negB {
+			return 1
+		}
+		return -1
+	}
+	if zeroB {
+		if negA {
+			return -1
+		}
+		return 1
+	}
+	if negA != negB {
+		if negA {
+			return -1
+		}
+		return 1
+	}
+	m := cmpMagDec(expA, a, expB, b)
+	if negA {
+		return -m
+	}
+	return m
+}
+
+func parseInt64Raw(text []const byte) (int64, bool) {
+	i := 0
+	neg := false
+	if i < len(text) && text[i] == '-' {
+		neg = true
+		i++
+	}
+	var limit uint64 = uint64(math.MaxInt64)
+	if neg {
+		limit = uint64(1) << 63
+	}
+	var u uint64 = 0
+	for ; i < len(text); i++ {
+		d := uint64(text[i] - '0')
+		if u > (limit-d)/10 {
+			return 0, false
+		}
+		u = u*10 + d
+	}
+	if neg {
+		if u == uint64(1)<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(u), true
+	}
+	return int64(u), true
+}
+
+func decimalSigCount(text []const byte) int {
+	n := len(text)
+	i := 0
+	if i < n && text[i] == '-' {
+		i++
+	}
+	first := -1
+	last := -1
+	digitIdx := 0
+	for i < n {
+		c := text[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if digitByte(c) {
+			if c != '0' {
+				if first < 0 {
+					first = digitIdx
+				}
+				last = digitIdx
+			}
+			digitIdx++
+		}
+		i++
+	}
+	if first < 0 {
+		return 0
+	}
+	return last - first + 1
+}
+
+// decimalInteger64 reports whether the exact decimal value of a valid JSON
+// number is an integer in int64, and returns it. It never expands powers of
+// ten, so huge exponents stay cheap.
+func decimalInteger64(text []const byte) (int64, bool) {
+	n := len(text)
+	i := 0
+	neg := false
+	if i < n && text[i] == '-' {
+		neg = true
+		i++
+	}
+	seenDot := false
+	frac := 0
+	digitIdx := 0
+	firstNZ := -1
+	lastNZ := -1
+	for i < n {
+		c := text[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c == '.' {
+			seenDot = true
+			i++
+			continue
+		}
+		if digitByte(c) {
+			if c != '0' {
+				if firstNZ < 0 {
+					firstNZ = digitIdx
+				}
+				lastNZ = digitIdx
+			}
+			if seenDot {
+				frac++
+			}
+			digitIdx++
+			i++
+			continue
+		}
+		i++
+	}
+	var exp int64 = 0
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		eneg := false
+		if i < n && text[i] == '+' {
+			i++
+		} else if i < n && text[i] == '-' {
+			eneg = true
+			i++
+		}
+		const maxDecExp int64 = 4000000000000000000
+		var mag int64 = 0
+		for i < n && digitByte(text[i]) {
+			d := int64(text[i] - '0')
+			if mag > (maxDecExp-d)/10 {
+				mag = maxDecExp
+			} else {
+				mag = mag*10 + d
+			}
+			i++
+		}
+		if eneg {
+			exp = -mag
+		} else {
+			exp = mag
+		}
+	}
+	if firstNZ < 0 {
+		return 0, true
+	}
+	sigLen := lastNZ - firstNZ + 1
+	trailing := digitIdx - 1 - lastNZ
+	power := exp - int64(frac) + int64(trailing)
+	if power < 0 || sigLen > 19 || power > 18 {
+		return 0, false
+	}
+	if int64(sigLen)+power > 19 {
+		return 0, false
+	}
+	var val uint64 = 0
+	idx := 0
+	j := 0
+	if j < n && text[j] == '-' {
+		j++
+	}
+	for j < n {
+		c := text[j]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if digitByte(c) {
+			if idx >= firstNZ && idx <= lastNZ {
+				val = val*10 + uint64(c-'0')
+			}
+			idx++
+		}
+		j++
+	}
+	limit := uint64(math.MaxInt64)
+	if neg {
+		limit = uint64(1) << 63
+	}
+	var p uint64 = 1
+	for k := int64(0); k < power; k++ {
+		p *= 10
+	}
+	if p == 0 || val > limit/p {
+		return 0, false
+	}
+	val *= p
+	if val > limit {
+		return 0, false
+	}
+	if neg {
+		if val == uint64(1)<<63 {
+			return math.MinInt64, true
+		}
+		return -int64(val), true
+	}
+	return int64(val), true
+}
+
+func isNormalFloat(f float64) bool {
+	if f == 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+		return false
+	}
+	bits := math.Float64bits(f)
+	exp := (bits >> 52) & 0x7FF
+	return exp != 0 && exp != 0x7FF
+}
+
+func putBig(s *Store, text []const byte) (Val, error) {
+	r, err := s.PutBytes(text)
+	if err != nil {
+		return Val.Undef, err
+	}
+	return Val.Big(r), nil
+}
+
+// ParseNumber parses a JSON-syntax number. On a memory-limit error it
+// records the error in the store (see Store.Err) and returns false.
+func ParseNumber(s *Store, text []const byte) (Val, bool) {
+	v, err, ok := ParseNumberWithError(s, text)
+	if err != nil {
+		s.err = err
+		return Val.Undef, false
+	}
+	return v, ok
+}
+
+// parseSmallDecimalFloat converts JSON decimal numbers whose mantissa and
+// power-of-ten scale are both exact float64 integers, giving correctly rounded
+// results (a single IEEE multiply/divide) without materializing a Go string.
+func parseSmallDecimalFloat(text []const byte) (float64, bool) {
+	n := len(text)
+	if n == 0 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if text[i] == '-' {
+		neg = true
+		i++
+	}
+	var mant uint64 = 0
+	digits := 0
+	frac := 0
+	seenDot := false
+	seenDigit := false
+	for i < n {
+		c := text[i]
+		if c == '.' {
+			if seenDot {
+				return 0, false
+			}
+			seenDot = true
+			i++
+			continue
+		}
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		seenDigit = true
+		digits++
+		if digits > 16 {
+			return 0, false
+		}
+		if mant > (1<<53)/10 {
+			return 0, false
+		}
+		mant = mant*10 + uint64(c-'0')
+		if mant > (1 << 53) {
+			return 0, false
+		}
+		if seenDot {
+			frac++
+		}
+		i++
+	}
+	if !seenDigit {
+		return 0, false
+	}
+	var e int64 = 0
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		eneg := false
+		if i < n && text[i] == '+' {
+			i++
+		} else if i < n && text[i] == '-' {
+			eneg = true
+			i++
+		}
+		start := i
+		var mag int64 = 0
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			if mag > 1000 {
+				return 0, false
+			}
+			mag = mag*10 + int64(text[i]-'0')
+			i++
+		}
+		if i == start || i != n {
+			return 0, false
+		}
+		if eneg {
+			e = -mag
+		} else {
+			e = mag
+		}
+	} else if i != n {
+		return 0, false
+	}
+	exp := e - int64(frac)
+	var f float64
+	if exp >= 0 {
+		if exp > 15 {
+			return 0, false
+		}
+		var scale float64 = 1
+		for k := int64(0); k < exp; k++ {
+			scale *= 10
+		}
+		f = float64(mant) * scale
+	} else {
+		ne := -exp
+		if ne > 15 {
+			return 0, false
+		}
+		var denom float64 = 1
+		for k := int64(0); k < ne; k++ {
+			denom *= 10
+		}
+		f = float64(mant) / denom
+	}
+	if neg {
+		f = -f
+	}
+	return f, true
+}
+
+// ParseFloatBytes parses a decimal/float string without allocating for the
+// common exact path.
+func ParseFloatBytes(text []const byte) float64 {
+	if f, ok := parseSmallDecimalFloat(text); ok {
+		return f
+	}
+	f, _ := strconv.ParseFloat(string(text), 64)
+	return f
+}
+
+// ParseNumberWithError is ParseNumber with the allocation error returned
+// explicitly. ok reports whether the syntax was a valid JSON number.
+func ParseNumberWithError(s *Store, text []const byte) (Val, error, bool) {
+	isInt, valid := numberSyntax(text)
+	if !valid {
+		return Val.Undef, nil, false
+	}
+	if isInt {
+		if n, ok := parseInt64Raw(text); ok {
+			return Val.Int(n), nil, true
+		}
+		v, perr := putBig(s, text)
+		if perr != nil {
+			return Val.Undef, perr, true
+		}
+		return v, nil, true
+	}
+	if n, ok := decimalInteger64(text); ok {
+		return Val.Int(n), nil, true
+	}
+	var f float64
+	if ff, fok := parseSmallDecimalFloat(text); fok {
+		f = ff
+	} else {
+		f, _ = strconv.ParseFloat(string(text), 64)
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		v, perr := putBig(s, text)
+		if perr != nil {
+			return Val.Undef, perr, true
+		}
+		return v, nil, true
+	}
+	if f == 0 {
+		v, perr := putBig(s, text)
+		if perr != nil {
+			return Val.Undef, perr, true
+		}
+		return v, nil, true
+	}
+	if isNormalFloat(f) && decimalSigCount(text) <= 15 {
+		return Val.Num(f), nil, true
+	}
+	var orig Vec[byte]
+	neg, exp, ok := parseDec(text, &orig)
+	if !ok {
+		return Val.Undef, nil, false
+	}
+	short := strconv.FormatFloat(f, 'e', -1, 64)
+	var sv Vec[byte]
+	sneg, sexp, sok := parseDec([]const byte(short), &sv)
+	if sok && neg == sneg && exp == sexp && decDigitsEqual(orig[:], sv[:]) {
+		return Val.Num(f), nil, true
+	}
+	v, perr := putBig(s, text)
+	if perr != nil {
+		return Val.Undef, perr, true
+	}
+	return v, nil, true
+}
+
+func appendExp(out *Vec[byte], exp int) {
+	if exp >= 0 {
+		*out = append(*out, '+')
+	} else {
+		*out = append(*out, '-')
+		exp = -exp
+	}
+	*out = strconv.AppendInt(move *out, int64(exp), 10)
+}
+
+func appendZerosN(out *Vec[byte], n int) {
+	for i := 0; i < n; i++ {
+		*out = append(*out, '0')
+	}
+}
+
+func parseExpString(s string, at int) int {
+	neg := false
+	if at < len(s) && (s[at] == '+' || s[at] == '-') {
+		neg = s[at] == '-'
+		at++
+	}
+	e := 0
+	for at < len(s) {
+		c := s[at]
+		if c < '0' || c > '9' {
+			break
+		}
+		e = e*10 + int(c-'0')
+		at++
+	}
+	if neg {
+		return -e
+	}
+	return e
+}
+
+func appendIntDigits(out *Vec[byte], x int64) {
+	if x == 0 {
+		*out = append(*out, '0')
+		return
+	}
+	var buf [24]byte
+	pos := len(buf)
+	var u uint64
+	neg := x < 0
+	if neg {
+		u = uint64(-(x + 1))
+		u++
+	} else {
+		u = uint64(x)
+	}
+	for u > 0 {
+		pos--
+		buf[pos] = byte('0' + u%10)
+		u /= 10
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	*out = append(*out, buf[pos:]...)
+}
+
+func appendJSFloat(out *Vec[byte], f float64) {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		*out = append(*out, "null"...)
+		return
+	}
+	if f == 0 {
+		*out = append(*out, '0')
+		return
+	}
+	if f < 0 {
+		*out = append(*out, '-')
+		f = -f
+	}
+	start := len(*out)
+	*out = strconv.AppendFloat(move *out, f, 'e', -1, 64)
+	sb := (*out)[start:]
+	epos := 0
+	for epos < len(sb) && sb[epos] != 'e' {
+		epos++
+	}
+	var digits [32]byte
+	dn := 0
+	for i := 0; i < epos; i++ {
+		if sb[i] != '.' {
+			digits[dn] = sb[i]
+			dn++
+		}
+	}
+	sciExp := 0
+	sign := 1
+	ei := epos + 1
+	if ei < len(sb) && (sb[ei] == '+' || sb[ei] == '-') {
+		if sb[ei] == '-' {
+			sign = -1
+		}
+		ei++
+	}
+	for ; ei < len(sb); ei++ {
+		if sb[ei] >= '0' && sb[ei] <= '9' {
+			sciExp = sciExp*10 + int(sb[ei]-'0')
+		}
+	}
+	sciExp *= sign
+	(*out).Truncate(start)
+	k := dn
+	n := sciExp + 1
+	switch {
+	case k <= n && n <= 21:
+		*out = append(*out, digits[:k]...)
+		appendZerosN(out, n-k)
+	case 0 < n && n <= 21:
+		*out = append(*out, digits[:n]...)
+		*out = append(*out, '.')
+		*out = append(*out, digits[n:k]...)
+	case -6 < n && n <= 0:
+		*out = append(*out, '0', '.')
+		appendZerosN(out, -n)
+		*out = append(*out, digits[:k]...)
+	default:
+		*out = append(*out, digits[0])
+		if k > 1 {
+			*out = append(*out, '.')
+			*out = append(*out, digits[1:k]...)
+		}
+		*out = append(*out, 'e')
+		appendExp(out, sciExp)
+	}
+}
+
+// AppendNumber appends v's JSON number form. Num uses JavaScript's
+// Number.prototype.toString; NaN and infinities become null.
+func AppendNumber(s *const Store, v Val, out *Vec[byte]) {
+	switch x := v.(type) {
+	case Int:
+		appendIntDigits(out, int64(x))
+	case Num:
+		appendJSFloat(out, x)
+	case Big:
+		*out = append(*out, s.Bytes(x)...)
+	default:
+		return
+	}
+}
+
+func pow10Rat(e int) big.Rat {
+	var p big.Rat
+	p.SetString("1e" + strconv.Itoa(e))
+	return p
+}
+
+func shortestDigitsInfo(sf string) (int, byte) {
+	n := 0
+	var last byte
+	for i := 0; i < len(sf); i++ {
+		c := sf[i]
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c >= '0' && c <= '9' {
+			n++
+			last = c
+		}
+	}
+	return n, last
+}
+
+// roundPrecision15Exact is the slow oracle: round |x| to 15 significant
+// decimal digits, ties away from zero (the first discarded digit >= 5
+// rounds up), then parse the resulting decimal back to float64.
+func roundPrecision15Exact(x float64) float64 {
+	neg := x < 0
+	ax := x
+	if neg {
+		ax = -x
+	}
+	if ax == 0 || math.IsNaN(ax) || math.IsInf(ax, 0) {
+		return x
+	}
+	sf := strconv.FormatFloat(ax, 'e', -1, 64)
+	epos := 0
+	for epos < len(sf) && sf[epos] != 'e' {
+		epos++
+	}
+	cand := parseExpString(sf, epos+1)
+	var r big.Rat
+	if r.SetFloat64(ax) == nil {
+		return x
+	}
+	for {
+		p := pow10Rat(cand)
+		if r.Cmp(p) < 0 {
+			cand--
+			continue
+		}
+		p2 := pow10Rat(cand + 1)
+		if r.Cmp(p2) >= 0 {
+			cand++
+			continue
+		}
+		break
+	}
+	scale := pow10Rat(14 - cand)
+	var scaled big.Rat
+	scaled.Mul(r, scale)
+	var num big.Int
+	num.Set(*scaled.Num())
+	var den big.Int
+	den.Set(*scaled.Denom())
+	var two big.Int
+	two.SetInt64(2)
+	var num2 big.Int
+	num2.Mul(num, two)
+	var num3 big.Int
+	num3.Add(num2, den)
+	var den2 big.Int
+	den2.Mul(den, two)
+	var q, rem big.Int
+	q.QuoRem(num3, den2, &rem)
+	dec := q.String() + "e" + strconv.Itoa(cand-14)
+	g, _ := strconv.ParseFloat(dec, 64)
+	if neg {
+		g = -g
+	}
+	return g
+}
+
+// roundPrecision15 implements Number(x.toPrecision(15)) for a finite
+// non-zero x with a fast path; exact ties (16 shortest digits ending in 5)
+// fall back to roundPrecision15Exact.
+func roundPrecision15(x float64) float64 {
+	if x == 0 || math.IsNaN(x) || math.IsInf(x, 0) {
+		return x
+	}
+	sf := strconv.FormatFloat(x, 'e', -1, 64)
+	nd, last := shortestDigitsInfo(sf)
+	if nd <= 15 {
+		return x
+	}
+	if nd == 16 && last == '5' {
+		return roundPrecision15Exact(x)
+	}
+	txt := strconv.FormatFloat(x, 'e', 14, 64)
+	g, _ := strconv.ParseFloat(txt, 64)
+	return g
+}
+
+// AppendNumber15 is the form $string uses: non-integer Nums are rounded to
+// 15 significant digits (Number(x.toPrecision(15))) before AppendNumber.
+func AppendNumber15(s *const Store, v Val, out *Vec[byte]) {
+	switch x := v.(type) {
+	case Num:
+		f := x
+		if !math.IsNaN(f) && !math.IsInf(f, 0) && f != math.Trunc(f) {
+			f = roundPrecision15(f)
+		}
+		appendJSFloat(out, f)
+	case Int:
+		appendIntDigits(out, int64(x))
+	case Big:
+		*out = append(*out, s.Bytes(x)...)
+	default:
+		return
+	}
+}
+
+// FromFloat normalises an integral float with |f| <= 2^53 to Int; -0
+// becomes Int(0). NaN and infinities stay Num.
+func FromFloat(f float64) Val {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return Val.Num(f)
+	}
+	if f == 0 {
+		return Val.Int(0)
+	}
+	if math.Trunc(f) == f && math.Abs(f) <= maxSafeIntFloat {
+		return Val.Int(int64(f))
+	}
+	return Val.Num(f)
+}
+
+func bigToFloat(s *const Store, r Str) float64 {
+	b := s.Bytes(r)
+	if len(b) == 0 {
+		return math.NaN()
+	}
+	f, _ := strconv.ParseFloat(string(b), 64)
+	return f
+}
+
+// ToFloat converts a numeric value to float64 (Big is parsed as both).
+// Non-numbers give NaN.
+func ToFloat(s *const Store, v Val) float64 {
+	switch x := v.(type) {
+	case Int:
+		return float64(x)
+	case Num:
+		return x
+	case Big:
+		return bigToFloat(s, x)
+	default:
+		return math.NaN()
+	}
+}
+
+func addOverflow(x, y int64) bool {
+	if y > 0 {
+		return x > math.MaxInt64-y
+	}
+	if y < 0 {
+		return x < math.MinInt64-y
+	}
+	return false
+}
+
+func subOverflow(x, y int64) bool {
+	if y < 0 {
+		return x > math.MaxInt64+y
+	}
+	if y > 0 {
+		return x < math.MinInt64+y
+	}
+	return false
+}
+
+func mulOverflow(x, y int64) bool {
+	if x == 0 || y == 0 {
+		return false
+	}
+	if x > 0 {
+		if y > 0 {
+			return x > math.MaxInt64/y
+		}
+		return y < math.MinInt64/x
+	}
+	if y > 0 {
+		return x < math.MinInt64/y
+	}
+	return x < math.MaxInt64/y
+}
+
+// Add adds two numbers. Int + Int uses exact int64 arithmetic, falling back
+// to float64 on overflow; Big converts to float64.
+func Add(s *const Store, a, b Val) Val {
+	if x, ok := intVal(a); ok {
+		if y, ok := intVal(b); ok {
+			if !addOverflow(x, y) {
+				return Val.Int(x + y)
+			}
+			return FromFloat(float64(x) + float64(y))
+		}
+	}
+	if !isNumberVal(a) || !isNumberVal(b) {
+		return Val.Undef
+	}
+	return FromFloat(ToFloat(s, a) + ToFloat(s, b))
+}
+
+// Sub subtracts b from a.
+func Sub(s *const Store, a, b Val) Val {
+	if x, ok := intVal(a); ok {
+		if y, ok := intVal(b); ok {
+			if !subOverflow(x, y) {
+				return Val.Int(x - y)
+			}
+			return FromFloat(float64(x) - float64(y))
+		}
+	}
+	if !isNumberVal(a) || !isNumberVal(b) {
+		return Val.Undef
+	}
+	return FromFloat(ToFloat(s, a) - ToFloat(s, b))
+}
+
+// Mul multiplies two numbers.
+func Mul(s *const Store, a, b Val) Val {
+	if x, ok := intVal(a); ok {
+		if y, ok := intVal(b); ok {
+			if !mulOverflow(x, y) {
+				return Val.Int(x * y)
+			}
+			return FromFloat(float64(x) * float64(y))
+		}
+	}
+	if !isNumberVal(a) || !isNumberVal(b) {
+		return Val.Undef
+	}
+	return FromFloat(ToFloat(s, a) * ToFloat(s, b))
+}
+
+// Div divides a by b. Two Ints divide exactly to Int when divisible,
+// otherwise to float64; division by zero follows JavaScript.
+func Div(s *const Store, a, b Val) Val {
+	if x, ok := intVal(a); ok {
+		if y, ok := intVal(b); ok {
+			if y == 0 {
+				return FromFloat(float64(x) / float64(y))
+			}
+			if x == math.MinInt64 && y == -1 {
+				return FromFloat(float64(x) / float64(y))
+			}
+			if x%y == 0 {
+				return Val.Int(x / y)
+			}
+			return FromFloat(float64(x) / float64(y))
+		}
+	}
+	if !isNumberVal(a) || !isNumberVal(b) {
+		return Val.Undef
+	}
+	return FromFloat(ToFloat(s, a) / ToFloat(s, b))
+}
+
+// Mod computes the remainder with the dividend's sign, as JavaScript %.
+func Mod(s *const Store, a, b Val) Val {
+	if x, ok := intVal(a); ok {
+		if y, ok := intVal(b); ok {
+			if y == 0 {
+				return Val.Num(math.NaN())
+			}
+			if x == math.MinInt64 && y == -1 {
+				return Val.Int(0)
+			}
+			return Val.Int(x % y)
+		}
+	}
+	if !isNumberVal(a) || !isNumberVal(b) {
+		return Val.Undef
+	}
+	return FromFloat(math.Mod(ToFloat(s, a), ToFloat(s, b)))
+}
+
+// Neg negates a number.
+func Neg(s *const Store, a Val) Val {
+	if x, ok := intVal(a); ok {
+		if x == math.MinInt64 {
+			return FromFloat(-float64(x))
+		}
+		return Val.Int(-x)
+	}
+	if !isNumberVal(a) {
+		return Val.Undef
+	}
+	return FromFloat(-ToFloat(s, a))
+}
+
+func cmpI64(a, b int64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func cmpIntNum(n int64, f float64) int {
+	if math.IsNaN(f) {
+		return -1
+	}
+	if math.IsInf(f, 1) {
+		return -1
+	}
+	if math.IsInf(f, -1) {
+		return 1
+	}
+	const two63 = 9223372036854775808.0
+	if math.Trunc(f) == f {
+		if f >= two63 {
+			return -1
+		}
+		if f < -two63 {
+			return 1
+		}
+		return cmpI64(n, int64(f))
+	}
+	fl := math.Floor(f)
+	i := int64(fl)
+	if n <= i {
+		return -1
+	}
+	return 1
+}
+
+func cmpNumNum(a, b float64) int {
+	an := math.IsNaN(a)
+	bn := math.IsNaN(b)
+	if an && bn {
+		return 0
+	}
+	if an {
+		return 1
+	}
+	if bn {
+		return -1
+	}
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func cmpIntBig(s *const Store, n int64, br Str) int {
+	var iv Vec[byte]
+	ntxt := strconv.FormatInt(n, 10)
+	ineg, iexp, iok := parseDec([]const byte(ntxt), &iv)
+	var bv Vec[byte]
+	bneg, bexp, bok := parseDec(s.Bytes(br), &bv)
+	if !iok || !bok {
+		return 0
+	}
+	return cmpDec(ineg, iexp, iv[:], bneg, bexp, bv[:])
+}
+
+func cmpBigBig(s *const Store, ar, br Str) int {
+	var av Vec[byte]
+	aneg, aexp, aok := parseDec(s.Bytes(ar), &av)
+	var bv Vec[byte]
+	bneg, bexp, bok := parseDec(s.Bytes(br), &bv)
+	if !aok || !bok {
+		return 0
+	}
+	return cmpDec(aneg, aexp, av[:], bneg, bexp, bv[:])
+}
+
+// cmpBigNum returns the comparison of Big br with Num f.
+func cmpBigNum(s *const Store, br Str, f float64) int {
+	if math.IsNaN(f) {
+		return -1
+	}
+	if math.IsInf(f, 1) {
+		return -1
+	}
+	if math.IsInf(f, -1) {
+		return 1
+	}
+	var bv Vec[byte]
+	bneg, bexp, bok := parseDec(s.Bytes(br), &bv)
+	if !bok {
+		return 0
+	}
+	if len(bv) == 0 {
+		if f > 0 {
+			return -1
+		}
+		if f < 0 {
+			return 1
+		}
+		return 0
+	}
+	if f == 0 {
+		if bneg {
+			return -1
+		}
+		return 1
+	}
+	if bneg && f > 0 {
+		return -1
+	}
+	if !bneg && f < 0 {
+		return 1
+	}
+	order := int64(len(bv)) + bexp
+	if order > 1000 {
+		if bneg {
+			return -1
+		}
+		return 1
+	}
+	if order < -1000 {
+		if bneg {
+			return 1
+		}
+		return -1
+	}
+	var rb big.Rat
+	txt := string(s.Bytes(br))
+	if rb.SetString(txt) == nil {
+		return 0
+	}
+	var rf big.Rat
+	if rf.SetFloat64(f) == nil {
+		return 0
+	}
+	return rb.Cmp(rf)
+}
+
+// CompareNumbers compares two numeric values exactly, for every mix of Int,
+// Num and Big. NaN sorts after +Inf and compares equal to itself.
+func CompareNumbers(s *const Store, a, b Val) int {
+	switch x := a.(type) {
+	case Int:
+		switch y := b.(type) {
+		case Int:
+			return cmpI64(x, y)
+		case Num:
+			return cmpIntNum(x, y)
+		case Big:
+			return cmpIntBig(s, x, y)
+		default:
+			return 0
+		}
+	case Num:
+		switch y := b.(type) {
+		case Int:
+			return -cmpIntNum(y, x)
+		case Num:
+			return cmpNumNum(x, y)
+		case Big:
+			return -cmpBigNum(s, y, x)
+		default:
+			return 0
+		}
+	case Big:
+		switch y := b.(type) {
+		case Int:
+			return -cmpIntBig(s, y, x)
+		case Num:
+			return cmpBigNum(s, x, y)
+		case Big:
+			return cmpBigBig(s, x, y)
+		default:
+			return 0
+		}
+	default:
+		return 0
+	}
+}

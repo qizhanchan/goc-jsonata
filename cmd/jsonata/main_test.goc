@@ -1,0 +1,87 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata"
+)
+
+func TestParseCLIFlags(t *testing.T) {
+	cfg, cmd, expr, err := parseCLI([]const string{"batch", "--profile", "decimal"})
+	if err != nil || cmd != "batch" || expr != "" || cfg.profile != jsonata.ProfileDecimal || cfg.globals != nil {
+		t.Fatalf("parseCLI batch decimal: cmd=%s expr=%q prof=%d err=%v", cmd, expr, cfg.profile, err)
+	}
+	cfg, cmd, expr, err = parseCLI([]const string{"--profile=DECIMAL", "eval", "$now()"})
+	if err != nil || cmd != "eval" || expr != "$now()" || cfg.profile != jsonata.ProfileDecimal {
+		t.Fatalf("parseCLI eval flags-first: cmd=%s expr=%q prof=%d err=%v", cmd, expr, cfg.profile, err)
+	}
+	cfg, cmd, _, err = parseCLI([]const string{"ast", "--profile=standard"})
+	if err != nil || cmd != "ast" || cfg.profile != jsonata.ProfileStandard {
+		t.Fatalf("parseCLI ast standard: cmd=%s prof=%d err=%v", cmd, cfg.profile, err)
+	}
+	dir, derr := os.MkdirTemp("", "jsonata-cli-bind-")
+	if derr != nil {
+		t.Fatalf("MkdirTemp: %v", derr)
+	}
+	if werr := os.WriteFile(filepath.Join(dir, "t.json"), `[1,2,3]`, 0644); werr != nil {
+		t.Fatalf("WriteFile: %v", werr)
+	}
+	cfg, _, _, err = parseCLI([]const string{"batch", "--bindings", dir})
+	if err != nil || cfg.globals == nil {
+		t.Fatalf("parseCLI valid bindings: globals=%v err=%v", cfg.globals != nil, err)
+	}
+	bad := []const []const string{
+		{"batch", "--profile", "bogus"},
+		{"batch", "--profile"},
+		{"batch", "--profile="},
+		{"batch", "--nope", "1"},
+		{"batch", "--bindings", "/definitely/not/here"},
+		{"batch", "extra"},
+		{"eval"},
+		{},
+	}
+	for i := 0; i < len(bad); i++ {
+		if _, _, _, berr := parseCLI(bad[i]); berr == nil {
+			t.Errorf("parseCLI(%v) accepted", bad[i])
+		}
+	}
+}
+
+func TestBatchNowField(t *testing.T) {
+	dir, derr := os.MkdirTemp("", "jsonata-cli-out-")
+	if derr != nil {
+		t.Fatalf("MkdirTemp: %v", derr)
+	}
+	out, oerr := os.CreateTemp(dir, "out*")
+	if oerr != nil {
+		t.Fatalf("CreateTemp: %v", oerr)
+		return
+	}
+	path := out.Name()
+	cfg := cliConfig{profile: jsonata.ProfileStandard}
+	line := `{"id":7,"expr":"[$now(),$millis(),$moment().valueOf(),$moment().format(),$moment('2024-01-02').format('YYYY-MM-DD')]","now":0}`
+	var sess jsonata.Session
+	var outBuf Vec[byte]
+	processBatchLine(line, &out, &cfg, &sess, &outBuf)
+	line2 := `{"id":8,"expr":"$sum([0.1,0.2])"}`
+	cfg.profile = jsonata.ProfileDecimal
+	processBatchLine(line2, &out, &cfg, &sess, &outBuf)
+	if cerr := out.Close(); cerr != nil {
+		t.Fatalf("Close: %v", cerr)
+	}
+	text, rerr := os.ReadFileString(path)
+	if rerr != nil {
+		t.Fatalf("ReadFileString: %v", rerr)
+	}
+	want := "{\"id\":7,\"result\":[\"1970-01-01T00:00:00.000Z\",0,0,\"1970-01-01T00:00:00+00:00\",\"2024-01-02\"]}\n" +
+		"{\"id\":8,\"result\":0.3}\n"
+	if text != want {
+		t.Fatalf("batch output:\n%s\nwant:\n%s", text, want)
+	}
+	if strings.Contains(text, "error") {
+		t.Fatalf("unexpected error in output: %s", text)
+	}
+}

@@ -1,0 +1,448 @@
+package format
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+// maxFormatChars bounds expanded decimal strings so a hostile exponent cannot
+// exhaust memory. It is far larger than any real formatted number.
+const maxFormatChars = 2000000
+
+type Dec struct {
+	digits   Vec[byte]
+	exponent int64
+}
+
+type DecVal struct {
+	dec  Dec
+	neg  bool
+	zero bool
+	nan  bool
+	inf  int // 0 finite, 1 +inf, -1 -inf
+	ok   bool
+}
+
+func copyDec(d Dec) Dec {
+	var out Dec
+	out.digits = copyRunesBytes(d.digits[:])
+	out.exponent = d.exponent
+	return out
+}
+
+func copyRunesBytes(b []const byte) Vec[byte] {
+	var out Vec[byte]
+	out = append(out, b...)
+	return out
+}
+
+func decFromDigits(digits []const byte, exp int64) Dec {
+	var d Dec
+	// Strip trailing zeros, keeping the value and adjusting the exponent.
+	end := len(digits)
+	trailing := int64(0)
+	for end > 0 && digits[end-1] == '0' {
+		end--
+		trailing++
+	}
+	if end == 0 {
+		d.digits = append(d.digits, '0')
+		d.exponent = 0
+		return d
+	}
+	d.digits = append(d.digits, digits[0:end]...)
+	d.exponent = exp + trailing
+	return d
+}
+
+func decFromAscii(text []const byte) DecVal {
+	var out DecVal
+	n := len(text)
+	if n == 0 {
+		return out
+	}
+	i := 0
+	neg := false
+	if text[i] == '-' {
+		neg = true
+		i++
+	} else if text[i] == '+' {
+		i++
+	}
+	var digits Vec[byte]
+	frac := 0
+	seenDot := false
+	sawDigit := false
+	for i < n {
+		c := text[i]
+		if c == '.' {
+			if seenDot {
+				return out
+			}
+			seenDot = true
+			i++
+			continue
+		}
+		if c == 'e' || c == 'E' {
+			break
+		}
+		if c < '0' || c > '9' {
+			return out
+		}
+		sawDigit = true
+		if seenDot {
+			frac++
+		}
+		if !(c == '0' && len(digits) == 0) {
+			digits = append(digits, c)
+		}
+		i++
+	}
+	if !sawDigit {
+		return out
+	}
+	var exp int64 = 0
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		if i >= n {
+			return out
+		}
+		eneg := false
+		if text[i] == '+' {
+			i++
+		} else if text[i] == '-' {
+			eneg = true
+			i++
+		}
+		if i >= n {
+			return out
+		}
+		const maxExp int64 = 4000000000000000000
+		var mag int64 = 0
+		sawExp := false
+		for i < n {
+			c := text[i]
+			if c < '0' || c > '9' {
+				return out
+			}
+			sawExp = true
+			d := int64(c - '0')
+			if mag > (maxExp-d)/10 {
+				mag = maxExp
+			} else {
+				mag = mag*10 + d
+			}
+			i++
+		}
+		if !sawExp {
+			return out
+		}
+		if eneg {
+			exp = -mag
+		} else {
+			exp = mag
+		}
+	}
+	if i != n {
+		return out
+	}
+	if len(digits) == 0 {
+		out.dec.digits = append(out.dec.digits, '0')
+		out.dec.exponent = 0
+		out.zero = true
+		out.neg = false
+		out.ok = true
+		return out
+	}
+	// Remove trailing zeros while accounting for the fraction length.
+	trailing := 0
+	for len(digits) > 0 && digits[len(digits)-1] == '0' {
+		digits.Truncate(len(digits) - 1)
+		trailing++
+	}
+	if len(digits) == 0 {
+		out.dec.digits = append(out.dec.digits, '0')
+		out.dec.exponent = 0
+		out.zero = true
+		out.neg = false
+		out.ok = true
+		return out
+	}
+	// Check exponent arithmetic for overflow.
+	if exp > 3000000000000000000 || exp < -3000000000000000000 {
+		return out
+	}
+	out.dec.digits = move digits
+	out.dec.exponent = exp - int64(frac) + int64(trailing)
+	out.neg = neg
+	out.ok = true
+	return out
+}
+
+func decFromFloat(f float64) DecVal {
+	var out DecVal
+	if math.IsNaN(f) {
+		out.nan = true
+		out.ok = true
+		return out
+	}
+	if math.IsInf(f, 1) {
+		out.inf = 1
+		out.ok = true
+		return out
+	}
+	if math.IsInf(f, -1) {
+		out.inf = -1
+		out.neg = true
+		out.ok = true
+		return out
+	}
+	out.neg = f < 0
+	abs := math.Abs(f)
+	if abs == 0 {
+		out.dec.digits = append(out.dec.digits, '0')
+		out.zero = true
+		out.ok = true
+		return out
+	}
+	s := strconv.FormatFloat(abs, 'e', -1, 64)
+	// Parse the scientific string produced by FormatFloat.
+	var text Vec[byte]
+	text = append(text, []const byte(s)...)
+	dv := decFromAscii(text[:])
+	if !dv.ok {
+		return out
+	}
+	out.dec = move dv.dec
+	out.ok = true
+	return out
+}
+
+func decFromVal(s *const value.Store, v value.Val) DecVal {
+	var out DecVal
+	switch x := v.(type) {
+	case value.Int:
+		out.neg = x < 0
+		var text Vec[byte]
+		text = strconv.AppendInt(text, x, 10)
+		dv := decFromAscii(text[:])
+		if !dv.ok {
+			return out
+		}
+		out.dec = move dv.dec
+		out.zero = dv.zero
+		out.zero = out.zero || out.dec.digits[0] == '0'
+		out.ok = true
+		return out
+	case value.Num:
+		return decFromFloat(x)
+	case value.Big:
+		text := s.Bytes(x)
+		dv := decFromAscii(text)
+		if !dv.ok {
+			return out
+		}
+		out.dec = move dv.dec
+		out.neg = dv.neg
+		out.zero = dv.zero
+		out.ok = true
+		return out
+	default:
+		return out
+	}
+}
+
+func decScale(d Dec, power int64) (Dec, bool) {
+	if power > 0 {
+		if d.exponent > 1000000000000000000-power {
+			return Dec{}, false
+		}
+	} else if power < 0 {
+		if d.exponent < -1000000000000000000-power {
+			return Dec{}, false
+		}
+	}
+	var out Dec
+	out.digits = copyRunesBytes(d.digits[:])
+	out.exponent = d.exponent + power
+	return out, true
+}
+
+func zerosBytes(count int) (Vec[byte], bool) {
+	if count <= 0 {
+		return Vec[byte]{}, true
+	}
+	if count > maxFormatChars {
+		return Vec[byte]{}, false
+	}
+	out := make(Vec[byte], count)
+	for i := 0; i < count; i++ {
+		out[i] = '0'
+	}
+	return out, true
+}
+
+// roundDec ports utils.roundDecimalDigits (round half to even). dp >= 0.
+// ok is false if the result would be unreasonably large.
+func roundDec(d Dec, dp int64) (Dec, bool) {
+	var out Dec
+	if dp < 0 || dp > 2000000000 {
+		return out, false
+	}
+	drop := -d.exponent - dp
+	if drop <= 0 {
+		return copyDec(d), true
+	}
+	lenD := int64(len(d.digits))
+	if drop > lenD {
+		out.digits = append(out.digits, '0')
+		out.exponent = -dp
+		return out, true
+	}
+	// drop <= lenD: no padded zeros needed.
+	keepLen := int(lenD - drop)
+	var kept Vec[byte]
+	kept = append(kept, d.digits[0:keepLen]...)
+	var dropped []const byte = d.digits[keepLen:]
+	lastKept := byte(0)
+	if keepLen > 0 {
+		lastKept = kept[keepLen-1]
+	}
+	roundUp := false
+	if len(dropped) > 0 {
+		if dropped[0] > '5' {
+			roundUp = true
+		} else if dropped[0] == '5' {
+			restNonZero := false
+			for i := 1; i < len(dropped); i++ {
+				if dropped[i] != '0' {
+					restNonZero = true
+					break
+				}
+			}
+			if restNonZero || (lastKept >= '0' && lastKept <= '9' && ((lastKept-'0')%2 == 1)) {
+				roundUp = true
+			}
+		}
+	}
+	if roundUp {
+		i := len(kept) - 1
+		for i >= 0 && kept[i] == '9' {
+			i--
+		}
+		if i < 0 {
+			var nk Vec[byte]
+			nk = append(nk, '1')
+			z, zok := zerosBytes(len(kept))
+			if !zok {
+				return out, false
+			}
+			nk = append(nk, z[:]...)
+			kept = move nk
+		} else {
+			kept[i] = kept[i] + 1
+			for k := i + 1; k < len(kept); k++ {
+				kept[k] = '0'
+			}
+		}
+	}
+	// Strip leading zeros.
+	start := 0
+	for start < len(kept) && kept[start] == '0' {
+		start++
+	}
+	if start > 0 {
+		var nk Vec[byte]
+		nk = append(nk, kept[start:]...)
+		kept = move nk
+	}
+	if len(kept) == 0 {
+		kept = append(kept, '0')
+	}
+	out.digits = move kept
+	out.exponent = -dp
+	return out, true
+}
+
+// decToString ports utils.decimalDigitsToString. It writes the decimal number
+// with exactly dp fractional digits.
+func decToString(d Dec, dp int64, out *Vec[byte]) bool {
+	if dp < 0 || dp > 2000000000 {
+		return false
+	}
+	var intPart Vec[byte]
+	var fracPart Vec[byte]
+	if d.exponent >= 0 {
+		if d.exponent > int64(maxFormatChars) {
+			return false
+		}
+		intPart = append(intPart, d.digits[:]...)
+		z, ok := zerosBytes(int(d.exponent))
+		if !ok {
+			return false
+		}
+		intPart = append(intPart, z[:]...)
+	} else {
+		negExp := -d.exponent
+		if negExp > 16 && negExp > int64(maxFormatChars)+int64(len(d.digits)) {
+			return false
+		}
+		pad := negExp - int64(len(d.digits))
+		if pad < 0 {
+			pad = 0
+		}
+		if pad > int64(maxFormatChars) {
+			return false
+		}
+		var padded Vec[byte]
+		z, ok := zerosBytes(int(pad))
+		if !ok {
+			return false
+		}
+		padded = append(padded, z[:]...)
+		padded = append(padded, d.digits[:]...)
+		split := int64(len(padded)) + d.exponent
+		if split < 0 {
+			split = 0
+		}
+		if split > int64(len(padded)) {
+			split = int64(len(padded))
+		}
+		intPart = append(intPart, padded[0:int(split)]...)
+		fracPart = append(fracPart, padded[int(split):]...)
+	}
+	// Strip leading zeros of integer part.
+	start := 0
+	for start < len(intPart) && intPart[start] == '0' {
+		start++
+	}
+	var cleanInt Vec[byte]
+	if start == len(intPart) {
+		cleanInt = append(cleanInt, '0')
+	} else {
+		cleanInt = append(cleanInt, intPart[start:]...)
+	}
+	if int64(len(fracPart)) < dp {
+		need := dp - int64(len(fracPart))
+		if need > int64(maxFormatChars) {
+			return false
+		}
+		z, ok := zerosBytes(int(need))
+		if !ok {
+			return false
+		}
+		fracPart = append(fracPart, z[:]...)
+	}
+	total := int64(len(cleanInt)) + int64(len(fracPart)) + 1
+	if total > maxFormatChars {
+		return false
+	}
+	*out = append(*out, cleanInt[:]...)
+	if dp > 0 {
+		*out = append(*out, '.')
+		*out = append(*out, fracPart[:]...)
+	}
+	return true
+}

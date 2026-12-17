@@ -1,0 +1,164 @@
+package parser
+
+// SigParam is one parsed function signature parameter. Regex/type/etc mirror
+// signature.js enough for later runtime validation.
+type SigParam struct {
+	Regex        string
+	Typ          byte
+	Array        bool
+	Context      bool
+	ContextRegex string
+	Subtype      string
+	HasSubtype   bool
+}
+
+// Signature is a parsed function signature.
+type Signature struct {
+	Definition string
+	Params     Vec[SigParam]
+}
+
+// SigErr is a signature parse error before position adjustment.
+type SigErr struct {
+	Code   string
+	Offset int
+	Value  string
+}
+
+func sigChar(sig []const byte, i int) int {
+	if i < 0 || i >= len(sig) {
+		return -1
+	}
+	return int(sig[i])
+}
+
+func findSigClosing(sig []const byte, start int, open int, close int) int {
+	depth := 1
+	pos := start
+	for pos < len(sig) {
+		pos++
+		s := sigChar(sig, pos)
+		if s == close {
+			depth--
+			if depth == 0 {
+				break
+			}
+		} else if s == open {
+			depth++
+		}
+	}
+	return pos
+}
+
+func parseSignature(sig []const byte) (Signature, SigErr, bool) {
+	position := 1
+	var params Vec[SigParam]
+	var param SigParam
+	var prev SigParam
+	hasPrev := false
+	for position < len(sig) {
+		symbol := sigChar(sig, position)
+		if symbol == ':' {
+			break
+		}
+		switch symbol {
+		case 's', 'n', 'b', 'l', 'o':
+			param.Regex = "[" + string([]const byte{byte(symbol)}) + "m]"
+			param.Typ = byte(symbol)
+			params = append(params, param)
+			prev = param
+			hasPrev = true
+			param = SigParam{}
+		case 'a':
+			param.Regex = "[asnblfom]"
+			param.Typ = 'a'
+			param.Array = true
+			params = append(params, param)
+			prev = param
+			hasPrev = true
+			param = SigParam{}
+		case 'f':
+			param.Regex = "f"
+			param.Typ = 'f'
+			params = append(params, param)
+			prev = param
+			hasPrev = true
+			param = SigParam{}
+		case 'j':
+			param.Regex = "[asnblom]"
+			param.Typ = 'j'
+			params = append(params, param)
+			prev = param
+			hasPrev = true
+			param = SigParam{}
+		case 'x':
+			param.Regex = "[asnblfom]"
+			param.Typ = 'x'
+			params = append(params, param)
+			prev = param
+			hasPrev = true
+			param = SigParam{}
+		case '-':
+			prev.Context = true
+			prev.ContextRegex = prev.Regex
+			prev.Regex += "?"
+			if len(params) > 0 {
+				params[len(params)-1].Context = true
+				params[len(params)-1].ContextRegex = params[len(params)-1].Regex
+				params[len(params)-1].Regex += "?"
+			}
+			hasPrev = true
+		case '?', '+':
+			prev.Regex += string([]const byte{byte(symbol)})
+			if len(params) > 0 {
+				params[len(params)-1].Regex += string([]const byte{byte(symbol)})
+			}
+			hasPrev = true
+		case '(':
+			endParen := findSigClosing(sig, position, '(', ')')
+			choice := string(sig[position+1 : endParen])
+			hasNested := false
+			for ci := 0; ci < len(choice); ci++ {
+				if choice[ci] == '<' {
+					hasNested = true
+				}
+			}
+			if hasNested {
+				return Signature{}, SigErr{Code: "S0402", Offset: position, Value: choice}, false
+			}
+			param.Regex = "[" + choice + "m]"
+			param.Typ = '('
+			position = endParen
+			params = append(params, param)
+			prev = param
+			hasPrev = true
+			param = SigParam{}
+		case '<':
+			if hasPrev && (prev.Typ == 'a' || prev.Typ == 'f') {
+				endPos := findSigClosing(sig, position, '<', '>')
+				prev.Subtype = string(sig[position+1 : endPos])
+				prev.HasSubtype = true
+				if len(params) > 0 {
+					params[len(params)-1].Subtype = prev.Subtype
+					params[len(params)-1].HasSubtype = true
+				}
+				hasPrev = true
+				position = endPos
+			} else {
+				return Signature{}, SigErr{Code: "S0401", Offset: position, Value: string([]const byte{prev.Typ})}, false
+			}
+		}
+		_ = hasPrev
+		position++
+	}
+	var out Signature
+	out.Definition = string(sig)
+	out.Params = move params
+	return move out, SigErr{}, true
+}
+
+// ParseSignatureText parses a signature definition like "<s-nn?:s>".
+// It returns the parsed signature, a SigErr, and whether parsing succeeded.
+func ParseSignatureText(sig []const byte) (Signature, SigErr, bool) {
+	return parseSignature(sig)
+}

@@ -1,0 +1,132 @@
+// Package htmlentity decodes HTML character references the way he.decode
+// does in its default (non-attribute, non-strict) mode.
+package htmlentity
+
+import "html"
+
+// replacementTable maps 0x80..0x9F to the Windows-1252 code points he
+// substitutes for numeric references in that range.
+var replacementTable = []const rune{
+	0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+	0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+}
+
+func appendRune(out *Vec[byte], r rune) {
+	if r < 0x80 {
+		*out = append(*out, byte(r))
+	} else if r < 0x800 {
+		*out = append(*out, byte(0xC0|(r>>6)), byte(0x80|(r&0x3F)))
+	} else if r < 0x10000 {
+		*out = append(*out, byte(0xE0|(r>>12)), byte(0x80|((r>>6)&0x3F)), byte(0x80|(r&0x3F)))
+	} else {
+		*out = append(*out, byte(0xF0|(r>>18)), byte(0x80|((r>>12)&0x3F)), byte(0x80|((r>>6)&0x3F)), byte(0x80|(r&0x3F)))
+	}
+}
+
+func appendCodepoint(out *Vec[byte], cp rune) {
+	if cp == 0 {
+		appendRune(out, 0xFFFD)
+		return
+	}
+	if cp >= 0x80 && cp <= 0x9F {
+		appendRune(out, replacementTable[cp-0x80])
+		return
+	}
+	if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+		appendRune(out, 0xFFFD)
+		return
+	}
+	appendRune(out, cp)
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
+func isAlphaNum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+func hexVal(c byte) int {
+	if c >= '0' && c <= '9' {
+		return int(c - '0')
+	}
+	if c >= 'a' && c <= 'f' {
+		return int(c-'a') + 10
+	}
+	if c >= 'A' && c <= 'F' {
+		return int(c-'A') + 10
+	}
+	return -1
+}
+
+// Decode appends he.decode(text) to out.
+func Decode(text []const byte, out *Vec[byte]) {
+	n := len(text)
+	i := 0
+	for i < n {
+		if text[i] != '&' {
+			*out = append(*out, text[i])
+			i++
+			continue
+		}
+		if i+1 < n && text[i+1] == '#' {
+			j := i + 2
+			hex := false
+			if j < n && (text[j] == 'x' || text[j] == 'X') {
+				hex = true
+				j++
+			}
+			start := j
+			var cp int64 = 0
+			if hex {
+				for j < n {
+					v := hexVal(text[j])
+					if v < 0 {
+						break
+					}
+					if cp <= 0x110000 {
+						cp = cp*16 + int64(v)
+					}
+					j++
+				}
+			} else {
+				for j < n && isDigit(text[j]) {
+					if cp <= 0x110000 {
+						cp = cp*10 + int64(text[j]-'0')
+					}
+					j++
+				}
+			}
+			if j == start {
+				// No digits: not a numeric reference.
+				*out = append(*out, '&')
+				i++
+				continue
+			}
+			if j < n && text[j] == ';' {
+				j++
+			}
+			appendCodepoint(out, rune(cp))
+			i = j
+			continue
+		}
+		// Named reference: an ASCII alphanumeric run, optional semicolon.
+		j := i + 1
+		start := j
+		for j < n && isAlphaNum(text[j]) {
+			j++
+		}
+		if j == start {
+			*out = append(*out, '&')
+			i++
+			continue
+		}
+		if j < n && text[j] == ';' {
+			j++
+		}
+		var tmp Vec[byte]
+		tmp = append(tmp, text[i:j]...)
+		decoded := html.UnescapeString(string(tmp[:]))
+		*out = append(*out, []const byte(decoded)...)
+		i = j
+	}
+}

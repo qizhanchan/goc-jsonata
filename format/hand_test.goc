@@ -1,0 +1,321 @@
+package format
+
+import (
+	"errors"
+	"strconv"
+	"testing"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func storedVal(t *testing.T, s *value.Store, text string) value.Val {
+	t.Helper()
+	v, err, ok := value.ParseNumberWithError(s, []const byte(text))
+	if err != nil || !ok {
+		t.Fatalf("ParseNumber(%q): %v", text, err)
+	}
+	return v
+}
+
+func TestFormatNumberExactIntegers(t *testing.T) {
+	var opts NumberOptions
+	cases := []const struct {
+		in      string
+		picture string
+		want    string
+	}{
+		{"9007199254740993", "#,##0", "9,007,199,254,740,993"},
+		{"9007199254740993", "0%", "900719925474099300%"},
+		{"-9223372036854775808", "0", "-9223372036854775808"},
+		{"9223372036854775807", "#,##0", "9,223,372,036,854,775,807"},
+		{"9223372036854775807", "0.00e0", "9.22e18"},
+		{"9007199254740992.5", "#,##0.0", "9,007,199,254,740,992.5"},
+		{"123456789012345678901234567890", "#,##0", "123,456,789,012,345,678,901,234,567,890"},
+		{"1e30", "0.0e0", "1.0e30"},
+		{"1e-30", "0.0e0", "1.0e-30"},
+		{"0", "#", "0"},
+	}
+	for _, tc := range cases {
+		var s value.Store
+		s = value.NewStore(0)
+		v := storedVal(t, &s, tc.in)
+		got, err := FormatNumber(&s, v, []const byte(tc.picture), &opts)
+		if err != nil {
+			t.Errorf("FormatNumber(%s, %q): %v", tc.in, tc.picture, err)
+			continue
+		}
+		if string(got[:]) != tc.want {
+			t.Errorf("FormatNumber(%s, %q) = %q, want %q", tc.in, tc.picture, string(got[:]), tc.want)
+		}
+	}
+}
+
+func TestFormatIntegerExactIntegers(t *testing.T) {
+	var s value.Store
+	s = value.NewStore(0)
+	cases := []const struct {
+		in      string
+		picture string
+		want    string
+	}{
+		{"9007199254740993", "0", "9007199254740993"},
+		{"9007199254740993", "#,##0", "9,007,199,254,740,993"},
+		{"-9223372036854775808", "0", "-9223372036854775808"},
+		{"12345678901234567890", "0", "12345678901234567890"},
+		{"1e15", "I", "1000000000000000"},
+		{"1e15", "0;o", "1000000000000000th"},
+		{"12345678901234567890", "A", "DYIPIMQCQUIULN"},
+	}
+	for _, tc := range cases {
+		v := storedVal(t, &s, tc.in)
+		got, err := FormatInteger(&s, v, []const byte(tc.picture))
+		if err != nil {
+			t.Errorf("FormatInteger(%s, %q): %v", tc.in, tc.picture, err)
+			continue
+		}
+		if string(got[:]) != tc.want {
+			t.Errorf("FormatInteger(%s, %q) = %q, want %q", tc.in, tc.picture, string(got[:]), tc.want)
+		}
+	}
+}
+
+func TestParseIntegerExact(t *testing.T) {
+	var s value.Store
+	s = value.NewStore(0)
+	v, err := ParseInteger(&s, []const byte("9007199254740993"), []const byte("0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x, ok := asInt(v); !ok || x != 9007199254740993 {
+		t.Errorf("parseInteger 2^53+1 = %v, want Int 9007199254740993", v)
+	}
+	v, err = ParseInteger(&s, []const byte("1,234,567,890,123,456,789,012,345"), []const byte("#,##0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x, ok := asBigStr(&s, v); !ok {
+		t.Errorf("parseInteger huge should be Big, got %v", v)
+	} else if x != "1234567890123456789012345" {
+		t.Errorf("parseInteger huge = %q", x)
+	}
+	// Huge grouping-separator picture and input must be linear, not quadratic.
+	var bigPic Vec[byte]
+	bigPic = append(bigPic, '#')
+	for i := 0; i < 20000; i++ {
+		bigPic = append(bigPic, '0', '.', '0', ',')
+	}
+	bigPic = append(bigPic, '0')
+	var bigText Vec[byte]
+	for i := 0; i < 40000; i++ {
+		bigText = append(bigText, '0')
+	}
+	v, err = ParseInteger(&s, bigText[:], bigPic[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if x, ok := asInt(v); !ok || x != 0 {
+		t.Errorf("parseInteger zeros = %v, want 0", v)
+	}
+}
+
+func TestFormatDateBoundedPicture(t *testing.T) {
+	var pic ?[]const byte = []const byte("[Y,1000000000]")
+	if _, err := FormatDateTime(0, pic, nil); err == nil {
+		t.Errorf("hostile width accepted")
+	} else if e := errors.As[Error](err); e == nil || e.Code != "D3142" {
+		t.Errorf("hostile width error = %v, want D3142", err)
+	}
+	var pic2 ?[]const byte = []const byte("[Y,102]")
+	if _, err := FormatDateTime(0, pic2, nil); err == nil {
+		t.Errorf("width 102 accepted")
+	}
+	// Width 100 is allowed and produces a bounded string.
+	var pic3 ?[]const byte = []const byte("[Y,100]")
+	out, err := FormatDateTime(0, pic3, nil)
+	if err != nil {
+		t.Errorf("width 100 rejected: %v", err)
+	} else if len(out) != 100 {
+		t.Errorf("width 100 output length = %d", len(out))
+	}
+	var pic4 ?[]const byte = []const byte("[Y,1000000000]")
+	if _, _, err := ParseDateTime([]const byte("1"), pic4, 0); err == nil {
+		t.Errorf("parse hostile width accepted")
+	}
+}
+
+func TestParseDateTimeUTCDefaultAndNowDefaults(t *testing.T) {
+	// Timestamp without an offset is read as UTC.
+	ms, ok, err := ParseDateTime([]const byte("2018-03-27T14:03:00.123"), nil, 0)
+	if err != nil || !ok {
+		t.Fatalf("parse: %v %v", ok, err)
+	}
+	if ms != 1522159380123 {
+		t.Errorf("parse no-offset = %d, want 1522159380123", ms)
+	}
+	// Picture parsing with time components only defaults the date to the
+	// current UTC date; verify the time portion.
+	var timePic ?[]const byte = []const byte("[H]:[m]")
+	ms, ok, err = ParseDateTime([]const byte("13:45"), timePic, 1577934245678)
+	if err != nil || !ok {
+		t.Fatalf("parse time: %v %v", ok, err)
+	}
+	formatted, err := FormatDateTime(ms, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(formatted) < 19 || string(formatted[10:19]) != "T13:45:00" {
+		t.Errorf("time-only parse formatted = %q", string(formatted[:]))
+	}
+	// Invalid ISO dates are D3110 (upstream 2.4.0 behavior) rather than a
+	// silently missing value.
+	for _, bad := range []const string{
+		"2018-13-01", "1977-14-22T03:24Z", "0589-00-04T00:00Z", "1929-17-25T13:11Z",
+		"2018-01-00", "2018-01-32", "2018-02-03T24:00:01Z", "2018-02-03T00:00:00+24:00",
+	} {
+		if _, ok, err := ParseDateTime([]const byte(bad), nil, 0); ok || err == nil {
+			t.Errorf("%s: ok=%v err=%v, want D3110", bad, ok, err)
+		} else if e := errors.As[Error](err); e == nil || e.Code != "D3110" {
+			t.Errorf("%s: err=%v, want D3110", bad, err)
+		}
+	}
+	// Valid boundary shapes still parse.
+	if _, ok, err := ParseDateTime([]const byte("2018-02-03T24:00:00Z"), nil, 0); err != nil || !ok {
+		t.Errorf("24:00:00Z: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := ParseDateTime([]const byte("2018-02-03T00:00:00+23:59"), nil, 0); err != nil || !ok {
+		t.Errorf("+23:59: ok=%v err=%v", ok, err)
+	}
+	// Two-digit ISO year 0000 is year 0, unlike Date.UTC's 1900+ mapping.
+	ms, ok, err = ParseDateTime([]const byte("0000-01-01T00:00:00Z"), nil, 0)
+	if err != nil || !ok || strconv.FormatInt(ms, 10) != "-62167219200000" {
+		t.Errorf("year 0000 parse = %d %v %v", ms, ok, err)
+	}
+}
+
+func asInt(v value.Val) (int64, bool) {
+	switch x := v.(type) {
+	case value.Int:
+		return x, true
+	default:
+		return 0, false
+	}
+}
+
+func asBigStr(s *const value.Store, v value.Val) (string, bool) {
+	switch x := v.(type) {
+	case value.Big:
+		return string(s.Bytes(x)), true
+	default:
+		return "", false
+	}
+}
+
+func TestDefaultNumberOptionsZeroValue(t *testing.T) {
+	var s value.Store
+	s = value.NewStore(0)
+	v := storedVal(t, &s, "12345.6")
+	var opts NumberOptions
+	got, err := FormatNumber(&s, v, []const byte("#,###.00"), &opts)
+	if err != nil || string(got[:]) != "12,345.60" {
+		t.Errorf("zero options: %q %v", string(got[:]), err)
+	}
+}
+
+func TestFormatNumberCrashRegression(t *testing.T) {
+	var s value.Store
+	s = value.NewStore(0)
+	v := storedVal(t, &s, "1e-8")
+	var opts NumberOptions
+	got, err := FormatNumber(&s, v, []const byte("#,###,##00.0,0"), &opts)
+	if err != nil {
+		t.Fatalf("FormatNumber: %v", err)
+	}
+	if string(got[:]) != "00.0,,0" {
+		t.Errorf("FormatNumber(1e-8, %q) = %q, want %q", "#,###,##00.0,0", string(got[:]), "00.0,,0")
+	}
+}
+
+func TestTimezoneInvalidOutOfRangePath(t *testing.T) {
+	var bad ?[]const byte = []const byte("abc")
+	var dPic ?[]const byte = []const byte("[D]/")
+	out, err := FormatDateTime(0, dPic, bad)
+	if err != nil || string(out[:]) != "NaN/" {
+		t.Errorf("fromMillis 0 [D]/ abc = %q, %v; want NaN/", string(out[:]), err)
+	}
+	var wPic ?[]const byte = []const byte("[Dw]")
+	out, err = FormatDateTime(0, wPic, bad)
+	if err != nil || string(out[:]) != "" {
+		t.Errorf("fromMillis 0 [Dw] abc = %q, %v; want empty", string(out[:]), err)
+	}
+	var zPic ?[]const byte = []const byte("[Z]")
+	out, err = FormatDateTime(0, zPic, bad)
+	if err != nil || string(out[:]) != "+0N:aN" {
+		t.Errorf("fromMillis 0 [Z] abc = %q, %v; want +0N:aN", string(out[:]), err)
+	}
+	var z2Pic ?[]const byte = []const byte("[z]")
+	out, err = FormatDateTime(0, z2Pic, bad)
+	if err != nil || string(out[:]) != "GMT+0N:aN" {
+		t.Errorf("fromMillis 0 [z] abc = %q, %v; want GMT+0N:aN", string(out[:]), err)
+	}
+	// Millis far beyond +-8.64e15: names, words and roman are empty.
+	var namesPic ?[]const byte = []const byte("[FNn]|[MNn,3]|[Yw]|[YI]|[Ya]")
+	out, err = FormatDateTime(9223372036854775807, namesPic, nil)
+	if err != nil || string(out[:]) != "||||" {
+		t.Errorf("out-of-range names = %q, %v; want ||||", string(out[:]), err)
+	}
+	var fNPic ?[]const byte = []const byte("[fN]")
+	if _, err := FormatDateTime(0, fNPic, nil); err == nil {
+		t.Errorf("[fN] accepted")
+	} else if e := errors.As[Error](err); e == nil || e.Code != "D3133" {
+		t.Errorf("[fN] error = %v, want D3133", err)
+	}
+}
+
+func TestParseDateTimeWithNow(t *testing.T) {
+	var timePic ?[]const byte = []const byte("[H]:[m]")
+	nowMs := int64(1577934245678) // 2020-01-02T03:04:05.678Z
+	ms, ok, err := ParseDateTime([]const byte("13:45"), timePic, nowMs)
+	if err != nil || !ok {
+		t.Fatalf("parse time: ok=%v err=%v", ok, err)
+	}
+	// 2020-01-02T13:45:00Z
+	if ms != 1577972700000 {
+		t.Errorf("time-only parse with now = %d, want 1577972700000", ms)
+	}
+}
+
+func TestParseDateTimeSuiteRegressions(t *testing.T) {
+	// Timezone grouping separator is matched case-insensitively.
+	var p84 ?[]const byte = []const byte("[Y0001]-[M01]-[D01] [H01]:[m01]:[s01] [Z01h01]")
+	ms, ok, err := ParseDateTime([]const byte("2020-09-09 12:00:00 +05H30"), p84, 0)
+	if err != nil || !ok || ms != 1599633000000 {
+		t.Errorf("#84: ms=%d ok=%v err=%v, want 1599633000000", ms, ok, err)
+	}
+	var p86 ?[]const byte = []const byte("[Y,1--2][M01]")
+	if _, ok, err := ParseDateTime([]const byte("201801"), p86, 0); ok || err != nil {
+		t.Errorf("#86: ok=%v err=%v, want undefined", ok, err)
+	}
+	var p87 ?[]const byte = []const byte("[Y,--3][M01]x")
+	if _, ok, err := ParseDateTime([]const byte("2018x"), p87, 0); ok || err != nil {
+		t.Errorf("#87: ok=%v err=%v, want undefined", ok, err)
+	}
+	var p88 ?[]const byte = []const byte("[M01][Y,1--1][D01]")
+	if _, ok, err := ParseDateTime([]const byte("0101"), p88, 0); ok || err != nil {
+		t.Errorf("#88: ok=%v err=%v, want undefined", ok, err)
+	}
+	// #98: long picture must be linear (this also guards against quadratic
+	// grouping-position analysis).
+	var huge Vec[rune]
+	huge = append(huge, '[', 'Y')
+	for i := 0; i < 200000; i++ {
+		huge = append(huge, '0', '.')
+	}
+	huge = append(huge, ']')
+	hugeBytes := runesToBytes(huge[:])
+	var hp ?[]const byte = hugeBytes[:]
+	ms, ok, err = ParseDateTime([]const byte("1"), hp, 0)
+	if err != nil || !ok {
+		t.Errorf("#98: ok=%v err=%v", ok, err)
+	}
+	_ = ms
+}

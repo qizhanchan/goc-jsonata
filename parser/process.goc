@@ -1,0 +1,1024 @@
+package parser
+
+import (
+	"strconv"
+
+	"github.com/qizhanchan/goc-jsonata/value"
+)
+
+func (p *Parser) internSym(h value.Str) SymId {
+	if h.Off == 0 && h.Len == 0 {
+		// Empty string is a real name/variable value; still intern it.
+	}
+	key := p.Prog.StrText(h)
+	if existing, ok := p.SymMap[key]; ok {
+		return SymId(existing)
+	}
+	id := uint32(len(p.Prog.Syms))
+	p.Prog.Syms = append(p.Prog.Syms, Symbol{Name: h})
+	p.SymMap[key] = id
+	return SymId(id)
+}
+
+func (p *Parser) appendSeeking(node NodeId, slot uint32) {
+	n := p.Prog.node(node)
+	var out Vec[uint32]
+	if seek := p.Prog.NodeSeeking(&n); seek != NoList {
+		old := p.Prog.slotList(seek)
+		for i := 0; i < len(old); i++ {
+			out = append(out, old[i])
+		}
+	}
+	out = append(out, slot)
+	slID := p.Prog.addSlotList(out[:])
+	p.Prog.SetNodeSeeking(&n, slID)
+	p.Prog.setNode(node, n)
+}
+
+func (p *Parser) pushAncestry(result NodeId, valueId NodeId) {
+	vn := p.Prog.node(valueId)
+	if p.Prog.NodeSeeking(&vn) == NoList && vn.Kind() != TParent {
+		return
+	}
+	var slots Vec[uint32]
+	if vseek := p.Prog.NodeSeeking(&vn); vseek != NoList {
+		old := p.Prog.slotList(vseek)
+		for i := 0; i < len(old); i++ {
+			slots = append(slots, old[i])
+		}
+	}
+	if vn.Kind() == TParent {
+		slots = append(slots, p.Prog.NodeSlot(&vn))
+	}
+	rn := p.Prog.node(result)
+	var out Vec[uint32]
+	if rseek := p.Prog.NodeSeeking(&rn); rseek != NoList {
+		oldr := p.Prog.slotList(rseek)
+		for i := 0; i < len(oldr); i++ {
+			out = append(out, oldr[i])
+		}
+	}
+	for i := 0; i < len(slots); i++ {
+		out = append(out, slots[i])
+	}
+	slID := p.Prog.addSlotList(out[:])
+	p.Prog.SetNodeSeeking(&rn, slID)
+	p.Prog.setNode(result, rn)
+}
+
+func (p *Parser) blockExpression(block NodeId, part NodeId) NodeId {
+	p.pushAncestry(block, part)
+	pn := p.Prog.node(part)
+	cons := pn.Flags&FlagConsArray != 0
+	if !cons && pn.Kind() == TPath {
+		first := p.Prog.idListAt(pn.List, 0)
+		if first != NoNode {
+			fn := p.Prog.node(first)
+			if fn.Flags&FlagConsArray != 0 {
+				cons = true
+			}
+		}
+	}
+	if cons {
+		bn := p.Prog.node(block)
+		bn.Flags |= FlagConsArray
+		p.Prog.setNode(block, bn)
+	}
+	return part
+}
+
+func (p *Parser) failTypeNode(code string, node NodeId, hasToken bool, tok ErrValue) NodeId {
+	n := p.Prog.node(node)
+	hasPos := n.Position() != NoPos
+	return p.failCode(code, int(n.Position()), hasPos, tok, noVal())
+}
+
+func (p *Parser) seekParent(nodeId NodeId, slot uint32) uint32 {
+	if p.Err != nil {
+		return slot
+	}
+	n := p.Prog.node(nodeId)
+	switch n.Kind() {
+	case TName, TWildcard:
+		sl := p.Prog.Slots[int(slot)]
+		sl.Level--
+		p.Prog.Slots[int(slot)] = sl
+		if sl.Level == 0 {
+			if n.Flags&FlagHasAncestor == 0 {
+				p.Prog.SetNodeAncestorSlot(&n, slot)
+				n.Flags |= FlagHasAncestor
+			} else {
+				parentId := p.Ancestry[int(sl.Index)]
+				parentNode := p.Prog.node(parentId)
+				parentSlot := p.Prog.NodeSlot(&parentNode)
+				ancSlot := p.Prog.Slots[int(p.Prog.NodeAncestorSlot(&n))]
+				ps := p.Prog.Slots[int(parentSlot)]
+				ps.Label = ancSlot.Label
+				p.Prog.Slots[int(parentSlot)] = ps
+				p.Prog.SetNodeAncestorSlot(&n, slot)
+			}
+			n.Flags |= FlagTuple
+			p.Prog.setNode(nodeId, n)
+		}
+	case TBlock:
+		if p.Prog.idListLen(n.List) > 0 {
+			n.Flags |= FlagTuple
+			p.Prog.setNode(nodeId, n)
+			last := p.Prog.idListAt(n.List, p.Prog.idListLen(n.List)-1)
+			slot = p.seekParent(last, slot)
+		}
+	case TPath:
+		n.Flags |= FlagTuple
+		p.Prog.setNode(nodeId, n)
+		steps := n.List
+		index := p.Prog.idListLen(steps) - 1
+		if index >= 0 {
+			slot = p.seekParent(p.Prog.idListAt(steps, index), slot)
+			index--
+		}
+		for p.Prog.Slots[int(slot)].Level > 0 && index >= 0 {
+			slot = p.seekParent(p.Prog.idListAt(steps, index), slot)
+			index--
+		}
+	case TParent:
+		sl := p.Prog.Slots[int(slot)]
+		sl.Level++
+		p.Prog.Slots[int(slot)] = sl
+	default:
+		typ := nodeTypeName(n.Kind())
+		hasPos := n.Position() != NoPos
+		p.failCode("S0217", int(n.Position()), hasPos, strVal(typ), noVal())
+	}
+	return slot
+}
+
+func (p *Parser) resolveAncestry(path NodeId) {
+	if p.Err != nil {
+		return
+	}
+	pn := p.Prog.node(path)
+	if pn.Kind() != TPath {
+		return
+	}
+	steps := pn.List
+	nsteps := p.Prog.idListLen(steps)
+	if nsteps == 0 {
+		return
+	}
+	lastId := p.Prog.idListAt(steps, nsteps-1)
+	last := p.Prog.node(lastId)
+	var slots Vec[uint32]
+	if lseek := p.Prog.NodeSeeking(&last); lseek != NoList {
+		old := p.Prog.slotList(lseek)
+		for i := 0; i < len(old); i++ {
+			slots = append(slots, old[i])
+		}
+	}
+	if last.Kind() == TParent {
+		slots = append(slots, p.Prog.NodeSlot(&last))
+	}
+	for si := 0; si < len(slots); si++ {
+		slot := slots[si]
+		index := nsteps - 2
+		for p.Prog.Slots[int(slot)].Level > 0 {
+			if index < 0 {
+				p.appendSeeking(path, slot)
+				break
+			}
+			stepId := p.Prog.idListAt(steps, index)
+			index--
+			step := p.Prog.node(stepId)
+			for index >= 0 && step.Flags&FlagHasFocus != 0 {
+				nextId := p.Prog.idListAt(steps, index)
+				next := p.Prog.node(nextId)
+				if next.Flags&FlagHasFocus == 0 {
+					break
+				}
+				stepId = nextId
+				step = next
+				index--
+			}
+			slot = p.seekParent(stepId, slot)
+			if p.Err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (p *Parser) copyFilterList(id ListId) Vec[FilterEntry] {
+	var out Vec[FilterEntry]
+	if id == NoList {
+		return move out
+	}
+	l := p.Prog.filterList(id)
+	for i := 0; i < len(l); i++ {
+		out = append(out, l[i])
+	}
+	return move out
+}
+
+func (p *Parser) copyIdList(id ListId) Vec[NodeId] {
+	var out Vec[NodeId]
+	if id == NoList {
+		return move out
+	}
+	l := p.Prog.idList(id)
+	for i := 0; i < len(l); i++ {
+		out = append(out, l[i])
+	}
+	return move out
+}
+
+func (p *Parser) tailCallOptimize(expr NodeId) NodeId {
+	if p.Err != nil {
+		return expr
+	}
+	n := p.Prog.node(expr)
+	if p.Prog.NodePred(&n) != NoList || n.Flags&FlagHasGroup != 0 || n.Flags&FlagKeepArray != 0 {
+		return expr
+	}
+	if n.Kind() == TFunction {
+		thunk := newNode(TLambda, int(n.Position()))
+		thunk.Flags |= FlagThunk
+		var args Vec[NodeId]
+		thunk.List = p.Prog.addIdList(args[:])
+		thunk.Child0 = expr
+		return p.Prog.addNode(thunk)
+	}
+	if n.Kind() == TCondition {
+		if n.Child1 != NoNode {
+			n.Child1 = p.tailCallOptimize(n.Child1)
+		}
+		if n.Child2 != NoNode {
+			n.Child2 = p.tailCallOptimize(n.Child2)
+		}
+		p.Prog.setNode(expr, n)
+		return expr
+	}
+	if n.Kind() == TBlock {
+		cnt := p.Prog.idListLen(n.List)
+		if cnt > 0 {
+			var exprs Vec[NodeId]
+			for i := 0; i < cnt; i++ {
+				id := p.Prog.idListAt(n.List, i)
+				if i == cnt-1 {
+					id = p.tailCallOptimize(id)
+				}
+				exprs = append(exprs, id)
+			}
+			n.List = p.Prog.addIdList(exprs[:])
+			p.Prog.setNode(expr, n)
+		}
+		return expr
+	}
+	return expr
+}
+
+func (p *Parser) processAST(rawId NodeId) NodeId {
+	if p.Err != nil {
+		return NoNode
+	}
+	if p.ProcDepth >= MaxExprDepth {
+		raw := p.Prog.node(rawId)
+		hasPos := raw.Position() != NoPos
+		return p.failCode("U1003", int(raw.Position()), hasPos, noVal(), noVal())
+	}
+	p.ProcDepth++
+	res := p.processASTInner(rawId)
+	p.ProcDepth--
+	if p.Err != nil {
+		return NoNode
+	}
+	raw := p.Prog.node(rawId)
+	if raw.Flags&FlagKeepArray != 0 {
+		rn := p.Prog.node(res)
+		rn.Flags |= FlagKeepArray
+		p.Prog.setNode(res, rn)
+	}
+	return res
+}
+
+func (p *Parser) processASTInner(rawId NodeId) NodeId {
+	raw := p.Prog.node(rawId)
+	switch raw.Kind() {
+	case TBinary:
+		val := p.Prog.StrText(raw.Value)
+		switch val {
+		case ".":
+			return p.processDot(raw)
+		case "[":
+			return p.processPredicate(raw)
+		case "{":
+			return p.processGroup(raw)
+		case "^":
+			return p.processOrderBy(raw)
+		case ":=":
+			return p.processBind(raw)
+		case "@":
+			return p.processFocus(raw)
+		case "#":
+			return p.processIndex(raw)
+		case "~>":
+			return p.processApply(raw)
+		default:
+			res := newNode(TBinary, int(raw.Position()))
+			res.Value = raw.Value
+			lhs := p.processAST(raw.Child0)
+			if p.Err != nil {
+				return NoNode
+			}
+			rhs := p.processAST(raw.Child1)
+			if p.Err != nil {
+				return NoNode
+			}
+			res.Child0 = lhs
+			res.Child1 = rhs
+			id := p.Prog.addNode(res)
+			p.pushAncestry(id, lhs)
+			p.pushAncestry(id, rhs)
+			return id
+		}
+	case TUnary:
+		return p.processUnary(raw)
+	case TFunction, TPartial:
+		res := newNode(raw.Kind(), int(raw.Position()))
+		res.Value = raw.Value
+		id := p.Prog.addNode(res)
+		var args Vec[NodeId]
+		cnt := p.Prog.idListLen(raw.List)
+		for i := 0; i < cnt; i++ {
+			a := p.Prog.idListAt(raw.List, i)
+			aa := p.processAST(a)
+			if p.Err != nil {
+				return NoNode
+			}
+			p.pushAncestry(id, aa)
+			args = append(args, aa)
+		}
+		proc := p.processAST(raw.Child0)
+		if p.Err != nil {
+			return NoNode
+		}
+		rn := p.Prog.node(id)
+		rn.List = p.Prog.addIdList(args[:])
+		rn.Child0 = proc
+		p.Prog.setNode(id, rn)
+		return id
+	case TLambda:
+		res := newNode(TLambda, int(raw.Position()))
+		var args Vec[NodeId]
+		cnt := p.Prog.idListLen(raw.List)
+		for i := 0; i < cnt; i++ {
+			argRawId := p.Prog.idListAt(raw.List, i)
+			argRaw := p.Prog.node(argRawId)
+			v := newNode(TVariable, int(argRaw.Position()))
+			v.Value = argRaw.Value
+			v.Sym = p.internSym(argRaw.Value)
+			args = append(args, p.Prog.addNode(v))
+		}
+		res.List = p.Prog.addIdList(args[:])
+		if raw.Flags&FlagHasSig != 0 {
+			res.Flags |= FlagHasSig
+			p.Prog.SetNodeSig(&res, p.Prog.NodeSig(&raw))
+			p.Prog.SetNodeSigId(&res, p.Prog.NodeSigId(&raw))
+		}
+		body := p.processAST(raw.Child0)
+		if p.Err != nil {
+			return NoNode
+		}
+		res.Child0 = p.tailCallOptimize(body)
+		return p.Prog.addNode(res)
+	case TTemplate:
+		res := newNode(TTemplate, int(raw.Position()))
+		res.Value = raw.Value
+		id := p.Prog.addNode(res)
+		var parts Vec[Part]
+		var rawParts Vec[Part]
+		{
+			old := p.Prog.partList(raw.List)
+			for i := 0; i < len(old); i++ {
+				rawParts = append(rawParts, old[i])
+			}
+		}
+		for i := 0; i < len(rawParts); i++ {
+			part := rawParts[i]
+			if part.IsText {
+				parts = append(parts, Part{IsText: true, Text: part.Text, Pos: NoPos})
+			} else {
+				pa := p.processAST(part.Expr)
+				if p.Err != nil {
+					return NoNode
+				}
+				p.pushAncestry(id, pa)
+				parts = append(parts, Part{IsText: false, Expr: pa, Pos: part.Pos})
+			}
+		}
+		rn := p.Prog.node(id)
+		rn.List = p.Prog.addPartList(parts[:])
+		p.Prog.setNode(id, rn)
+		return id
+	case TCondition:
+		res := newNode(TCondition, int(raw.Position()))
+		id := p.Prog.addNode(res)
+		cond := p.processAST(raw.Child0)
+		if p.Err != nil {
+			return NoNode
+		}
+		p.pushAncestry(id, cond)
+		then := p.processAST(raw.Child1)
+		if p.Err != nil {
+			return NoNode
+		}
+		p.pushAncestry(id, then)
+		rn := p.Prog.node(id)
+		rn.Child0 = cond
+		rn.Child1 = then
+		p.Prog.setNode(id, rn)
+		if raw.Child2 != NoNode {
+			els := p.processAST(raw.Child2)
+			if p.Err != nil {
+				return NoNode
+			}
+			p.pushAncestry(id, els)
+			rn = p.Prog.node(id)
+			rn.Child2 = els
+			p.Prog.setNode(id, rn)
+		}
+		return id
+	case TTransform:
+		res := newNode(TTransform, int(raw.Position()))
+		pat := p.processAST(raw.Child0)
+		if p.Err != nil {
+			return NoNode
+		}
+		upd := p.processAST(raw.Child1)
+		if p.Err != nil {
+			return NoNode
+		}
+		del := NoNode
+		if raw.Child2 != NoNode {
+			del = p.processAST(raw.Child2)
+			if p.Err != nil {
+				return NoNode
+			}
+		}
+		res.Child0 = pat
+		res.Child1 = upd
+		res.Child2 = del
+		return p.Prog.addNode(res)
+	case TBlock:
+		res := newNode(TBlock, int(raw.Position()))
+		id := p.Prog.addNode(res)
+		var exprs Vec[NodeId]
+		cnt := p.Prog.idListLen(raw.List)
+		for i := 0; i < cnt; i++ {
+			rawItem := p.Prog.idListAt(raw.List, i)
+			item := p.processAST(rawItem)
+			if p.Err != nil {
+				return NoNode
+			}
+			exprs = append(exprs, p.blockExpression(id, item))
+		}
+		rn := p.Prog.node(id)
+		rn.List = p.Prog.addIdList(exprs[:])
+		p.Prog.setNode(id, rn)
+		return id
+	case TName:
+		step := newNode(TName, int(raw.Position()))
+		step.Value = raw.Value
+		step.Sym = p.internSym(raw.Value)
+		if raw.Flags&FlagKeepArray != 0 {
+			step.Flags |= FlagKeepArray
+		}
+		stepId := p.Prog.addNode(step)
+		var steps Vec[NodeId]
+		steps = append(steps, stepId)
+		res := newNode(TPath, int(NoPos))
+		res.List = p.Prog.addIdList(steps[:])
+		resId := p.Prog.addNode(res)
+		if raw.Flags&FlagKeepArray != 0 {
+			rn := p.Prog.node(resId)
+			rn.Flags |= FlagKeepSingletonArray
+			p.Prog.setNode(resId, rn)
+		}
+		return resId
+	case TParent:
+		labelText := "!" + strconv.Itoa(p.AncestorLabel)
+		p.AncestorLabel++
+		label, ok := p.addTextBytes([]const byte(labelText))
+		if !ok {
+			return NoNode
+		}
+		slotId := p.Prog.addSlot(label, 1, int32(p.AncestorIndex))
+		p.AncestorIndex++
+		res := newNode(TParent, int(NoPos))
+		p.Prog.SetNodeSlot(&res, slotId)
+		resId := p.Prog.addNode(res)
+		p.Ancestry = append(p.Ancestry, resId)
+		return resId
+	case TString, TNumber, TValue, TWildcard, TDescendant, TVariable, TRegex:
+		res := newNode(raw.Kind(), int(raw.Position()))
+		if raw.Kind() == TNumber {
+			p.Prog.SetNumValue(&res, p.Prog.NumValue(&raw))
+		} else {
+			res.Value = raw.Value
+		}
+		res.SetValKind(raw.ValKind())
+		if rf := p.Prog.NodeRegexFlags(&raw); rf.Len != 0 {
+			p.Prog.SetNodeRegexFlags(&res, rf)
+		}
+		if raw.Kind() == TVariable {
+			res.Sym = p.internSym(raw.Value)
+		}
+		return p.Prog.addNode(res)
+	case TOperator:
+		val := p.Prog.StrText(raw.Value)
+		if val == "and" || val == "or" || val == "in" {
+			step := newNode(TName, int(raw.Position()))
+			step.Value = raw.Value
+			step.Sym = p.internSym(raw.Value)
+			if raw.Flags&FlagKeepArray != 0 {
+				step.Flags |= FlagKeepArray
+			}
+			stepId := p.Prog.addNode(step)
+			var steps Vec[NodeId]
+			steps = append(steps, stepId)
+			res := newNode(TPath, int(NoPos))
+			res.List = p.Prog.addIdList(steps[:])
+			resId := p.Prog.addNode(res)
+			if raw.Flags&FlagKeepArray != 0 {
+				rn := p.Prog.node(resId)
+				rn.Flags |= FlagKeepSingletonArray
+				p.Prog.setNode(resId, rn)
+			}
+			return resId
+		}
+		if val == "?" {
+			res := newNode(TOperator, int(raw.Position()))
+			res.Value = raw.Value
+			return p.Prog.addNode(res)
+		}
+		p.failCode("S0201", int(raw.Position()), raw.Position() != NoPos, strVal(val), noVal())
+		return NoNode
+	case TEnd:
+		p.failCode("S0207", int(raw.Position()), raw.Position() != NoPos, strVal("(end)"), noVal())
+		return NoNode
+	default:
+		p.failCode("S0206", int(raw.Position()), raw.Position() != NoPos, p.nodeErrValue(rawId), noVal())
+		return NoNode
+	}
+}
+
+func (p *Parser) processUnary(raw Node) NodeId {
+	val := p.Prog.StrText(raw.Value)
+	res := newNode(TUnary, int(raw.Position()))
+	res.Value = raw.Value
+	if val == "[" {
+		id := p.Prog.addNode(res)
+		var exprs Vec[NodeId]
+		cnt := p.Prog.idListLen(raw.List)
+		for i := 0; i < cnt; i++ {
+			itemRaw := p.Prog.idListAt(raw.List, i)
+			item := p.processAST(itemRaw)
+			if p.Err != nil {
+				return NoNode
+			}
+			p.pushAncestry(id, item)
+			exprs = append(exprs, item)
+		}
+		rn := p.Prog.node(id)
+		rn.List = p.Prog.addIdList(exprs[:])
+		p.Prog.setNode(id, rn)
+		return id
+	}
+	if val == "{" {
+		id := p.Prog.addNode(res)
+		var pairs Vec[Pair]
+		plen := len(p.Prog.pairList(raw.List))
+		for i := 0; i < plen; i++ {
+			pair := p.Prog.pairList(raw.List)[i]
+			key := p.processAST(pair.Key)
+			if p.Err != nil {
+				return NoNode
+			}
+			p.pushAncestry(id, key)
+			v := p.processAST(pair.Val)
+			if p.Err != nil {
+				return NoNode
+			}
+			p.pushAncestry(id, v)
+			pairs = append(pairs, Pair{Key: key, Val: v})
+		}
+		rn := p.Prog.node(id)
+		rn.List = p.Prog.addPairList(pairs[:])
+		p.Prog.setNode(id, rn)
+		return id
+	}
+	child := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	cn := p.Prog.node(child)
+	if val == "-" && cn.Kind() == TNumber {
+		ix := int(cn.Value.Off)
+		if ix < len(p.Prog.Nums) {
+			p.Prog.Nums[ix] = value.Neg(&p.Prog.Text, p.Prog.Nums[ix])
+		}
+		p.Prog.setNode(child, cn)
+		return child
+	}
+	id := p.Prog.addNode(res)
+	p.pushAncestry(id, child)
+	rn := p.Prog.node(id)
+	rn.Child0 = child
+	p.Prog.setNode(id, rn)
+	return id
+}
+
+func (p *Parser) processDot(raw Node) NodeId {
+	lstep := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	ln := p.Prog.node(lstep)
+	var result NodeId
+	if ln.Kind() == TPath && ln.Flags&FlagHasGroup != 0 {
+		rawLhs := p.Prog.node(raw.Child0)
+		block := newNode(TBlock, int(rawLhs.Position()))
+		blockId := p.Prog.addNode(block)
+		be := p.blockExpression(blockId, lstep)
+		var bexprs Vec[NodeId]
+		bexprs = append(bexprs, be)
+		bn := p.Prog.node(blockId)
+		bn.List = p.Prog.addIdList(bexprs[:])
+		p.Prog.setNode(blockId, bn)
+		var steps Vec[NodeId]
+		steps = append(steps, blockId)
+		res := newNode(TPath, int(NoPos))
+		res.List = p.Prog.addIdList(steps[:])
+		result = p.Prog.addNode(res)
+		p.pushAncestry(result, blockId)
+	} else if ln.Kind() == TPath {
+		result = lstep
+	} else {
+		var steps Vec[NodeId]
+		steps = append(steps, lstep)
+		res := newNode(TPath, int(NoPos))
+		res.List = p.Prog.addIdList(steps[:])
+		result = p.Prog.addNode(res)
+	}
+	lp := p.Prog.node(lstep)
+	if lp.Kind() == TParent {
+		// result.seekingParent = [lstep.slot]
+		rs := p.Prog.node(result)
+		var sl Vec[uint32]
+		sl = append(sl, p.Prog.NodeSlot(&lp))
+		seekID := p.Prog.addSlotList(sl[:])
+		p.Prog.SetNodeSeeking(&rs, seekID)
+		p.Prog.setNode(result, rs)
+	}
+	rest := p.processAST(raw.Child1)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(result)
+	var steps Vec[NodeId]
+	// copy existing result steps
+	ecnt := p.Prog.idListLen(rn.List)
+	for i := 0; i < ecnt; i++ {
+		steps = append(steps, p.Prog.idListAt(rn.List, i))
+	}
+	restNode := p.Prog.node(rest)
+	if restNode.Kind() == TPath {
+		rcnt := p.Prog.idListLen(restNode.List)
+		for i := 0; i < rcnt; i++ {
+			steps = append(steps, p.Prog.idListAt(restNode.List, i))
+		}
+	} else {
+		if rpred := p.Prog.NodePred(&restNode); rpred != NoList {
+			p.Prog.SetNodeStages(&restNode, rpred)
+			p.Prog.SetNodePred(&restNode, NoList)
+			p.Prog.setNode(rest, restNode)
+		}
+		steps = append(steps, rest)
+	}
+	rn.List = p.Prog.addIdList(steps[:])
+	p.Prog.setNode(result, rn)
+	// Check steps and convert string steps to names.
+	cnt := p.Prog.idListLen(rn.List)
+	stepListId := rn.List
+	for i := 0; i < cnt; i++ {
+		sid := p.Prog.idListAt(stepListId, i)
+		sn := p.Prog.node(sid)
+		if sn.Kind() == TNumber || sn.Kind() == TValue {
+			p.failCode("S0213", int(sn.Position()), sn.Position() != NoPos, noVal(), p.nodeErrValue(sid))
+			return NoNode
+		}
+		if sn.Kind() == TString {
+			sn.SetKind(TName)
+			sn.Sym = p.internSym(sn.Value)
+			p.Prog.setNode(sid, sn)
+		} else if sn.Kind() == TName {
+			// already interned by processAST; ensure Sym
+			if sn.Sym == NoSym {
+				sn.Sym = p.internSym(sn.Value)
+				p.Prog.setNode(sid, sn)
+			}
+		}
+	}
+	// keepSingletonArray if any step keepArray
+	keepSingleton := false
+	for i := 0; i < cnt; i++ {
+		sid := p.Prog.idListAt(stepListId, i)
+		sn := p.Prog.node(sid)
+		if sn.Flags&FlagKeepArray != 0 {
+			keepSingleton = true
+		}
+	}
+	if keepSingleton {
+		rn = p.Prog.node(result)
+		rn.Flags |= FlagKeepSingletonArray
+		p.Prog.setNode(result, rn)
+	}
+	// first and last step array constructors get consarray.
+	if cnt > 0 {
+		firstId := p.Prog.idListAt(stepListId, 0)
+		first := p.Prog.node(firstId)
+		if first.Kind() == TUnary && p.Prog.StrText(first.Value) == "[" {
+			first.Flags |= FlagConsArray
+			p.Prog.setNode(firstId, first)
+		}
+		lastId := p.Prog.idListAt(stepListId, cnt-1)
+		last := p.Prog.node(lastId)
+		if last.Kind() == TUnary && p.Prog.StrText(last.Value) == "[" {
+			last.Flags |= FlagConsArray
+			p.Prog.setNode(lastId, last)
+		}
+	}
+	p.resolveAncestry(result)
+	return result
+}
+
+func (p *Parser) processPredicate(raw Node) NodeId {
+	result := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(result)
+	step := result
+	isStages := false
+	if rn.Kind() == TPath {
+		cnt := p.Prog.idListLen(rn.List)
+		if cnt > 0 {
+			step = p.Prog.idListAt(rn.List, cnt-1)
+		}
+		isStages = true
+	}
+	sn := p.Prog.node(step)
+	if sn.Flags&FlagHasGroup != 0 {
+		p.failCode("S0209", int(raw.Position()), raw.Position() != NoPos, noVal(), noVal())
+		return NoNode
+	}
+	predicate := p.processAST(raw.Child1)
+	if p.Err != nil {
+		return NoNode
+	}
+	predNode := p.Prog.node(predicate)
+	if pseek := p.Prog.NodeSeeking(&predNode); pseek != NoList {
+		var slots Vec[uint32]
+		old := p.Prog.slotList(pseek)
+		for i := 0; i < len(old); i++ {
+			slots = append(slots, old[i])
+		}
+		for i := 0; i < len(slots); i++ {
+			slot := slots[i]
+			if p.Prog.Slots[int(slot)].Level == 1 {
+				p.seekParent(step, slot)
+				if p.Err != nil {
+					return NoNode
+				}
+			} else {
+				sl := p.Prog.Slots[int(slot)]
+				sl.Level--
+				p.Prog.Slots[int(slot)] = sl
+			}
+		}
+		p.pushAncestry(step, predicate)
+	}
+	// Re-read step after possible modifications.
+	var listId ListId
+	stepNode := p.Prog.node(step)
+	if isStages {
+		listId = p.Prog.NodeStages(&stepNode)
+	} else {
+		listId = p.Prog.NodePred(&stepNode)
+	}
+	entries := p.copyFilterList(listId)
+	entries = append(entries, FilterEntry{IsIndex: false, Expr: predicate, Pos: raw.Position()})
+	newList := p.Prog.addFilterList(entries[:])
+	sn = p.Prog.node(step)
+	if isStages {
+		p.Prog.SetNodeStages(&sn, newList)
+	} else {
+		p.Prog.SetNodePred(&sn, newList)
+	}
+	p.Prog.setNode(step, sn)
+	return result
+}
+
+func (p *Parser) processGroup(raw Node) NodeId {
+	result := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(result)
+	if rn.Flags&FlagHasGroup != 0 {
+		p.failCode("S0210", int(raw.Position()), raw.Position() != NoPos, noVal(), noVal())
+		return NoNode
+	}
+	var pairs Vec[Pair]
+	cnt := len(p.Prog.pairList(raw.List))
+	for i := 0; i < cnt; i++ {
+		pair := p.Prog.pairList(raw.List)[i]
+		k := p.processAST(pair.Key)
+		if p.Err != nil {
+			return NoNode
+		}
+		v := p.processAST(pair.Val)
+		if p.Err != nil {
+			return NoNode
+		}
+		pairs = append(pairs, Pair{Key: k, Val: v})
+	}
+	rn = p.Prog.node(result)
+	rn.Flags |= FlagHasGroup
+	gpID := p.Prog.addPairList(pairs[:])
+	p.Prog.SetNodeGroupPairs(&rn, gpID)
+	p.Prog.SetNodeGroupPos(&rn, raw.Position())
+	p.Prog.setNode(result, rn)
+	return result
+}
+
+func (p *Parser) processOrderBy(raw Node) NodeId {
+	result := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(result)
+	if rn.Kind() != TPath {
+		var steps Vec[NodeId]
+		steps = append(steps, result)
+		np := newNode(TPath, int(NoPos))
+		np.List = p.Prog.addIdList(steps[:])
+		result = p.Prog.addNode(np)
+	}
+	sortId := p.Prog.addNode(newNode(TSort, int(raw.Position())))
+	var terms Vec[Term]
+	cnt := len(p.Prog.termList(raw.List))
+	for i := 0; i < cnt; i++ {
+		tr := p.Prog.termList(raw.List)[i]
+		e := p.processAST(tr.Expr)
+		if p.Err != nil {
+			return NoNode
+		}
+		p.pushAncestry(sortId, e)
+		terms = append(terms, Term{Descending: tr.Descending, Expr: e})
+	}
+	so := p.Prog.node(sortId)
+	so.List = p.Prog.addTermList(terms[:])
+	p.Prog.setNode(sortId, so)
+	// Append sort step to path.
+	rn = p.Prog.node(result)
+	var steps Vec[NodeId]
+	ecnt := p.Prog.idListLen(rn.List)
+	for i := 0; i < ecnt; i++ {
+		steps = append(steps, p.Prog.idListAt(rn.List, i))
+	}
+	steps = append(steps, sortId)
+	rn.List = p.Prog.addIdList(steps[:])
+	p.Prog.setNode(result, rn)
+	p.resolveAncestry(result)
+	return result
+}
+
+func (p *Parser) processBind(raw Node) NodeId {
+	lhs := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rhs := p.processAST(raw.Child1)
+	if p.Err != nil {
+		return NoNode
+	}
+	res := newNode(TBind, int(raw.Position()))
+	res.Value = raw.Value
+	res.Child0 = lhs
+	res.Child1 = rhs
+	id := p.Prog.addNode(res)
+	p.pushAncestry(id, rhs)
+	return id
+}
+
+func (p *Parser) processFocus(raw Node) NodeId {
+	result := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(result)
+	step := result
+	if rn.Kind() == TPath {
+		cnt := p.Prog.idListLen(rn.List)
+		if cnt > 0 {
+			step = p.Prog.idListAt(rn.List, cnt-1)
+		}
+	}
+	sn := p.Prog.node(step)
+	if p.Prog.NodeStages(&sn) != NoList || p.Prog.NodePred(&sn) != NoList {
+		p.failCode("S0215", int(raw.Position()), raw.Position() != NoPos, noVal(), noVal())
+		return NoNode
+	}
+	if sn.Kind() == TSort {
+		p.failCode("S0216", int(raw.Position()), raw.Position() != NoPos, noVal(), noVal())
+		return NoNode
+	}
+	if raw.Flags&FlagKeepArray != 0 {
+		sn.Flags |= FlagKeepArray
+	}
+	rhsRaw := p.Prog.node(raw.Child1)
+	sn.Flags |= FlagHasFocus
+	p.Prog.SetNodeFocus(&sn, rhsRaw.Value)
+	fsym := p.internSym(rhsRaw.Value)
+	p.Prog.SetNodeFocusSym(&sn, fsym)
+	sn.Flags |= FlagTuple
+	p.Prog.setNode(step, sn)
+	return result
+}
+
+func (p *Parser) processIndex(raw Node) NodeId {
+	result := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rn := p.Prog.node(result)
+	step := result
+	if rn.Kind() == TPath {
+		cnt := p.Prog.idListLen(rn.List)
+		if cnt > 0 {
+			step = p.Prog.idListAt(rn.List, cnt-1)
+		}
+	} else {
+		var steps Vec[NodeId]
+		steps = append(steps, step)
+		np := newNode(TPath, int(NoPos))
+		np.List = p.Prog.addIdList(steps[:])
+		result = p.Prog.addNode(np)
+		sn0 := p.Prog.node(step)
+		if p0 := p.Prog.NodePred(&sn0); p0 != NoList {
+			p.Prog.SetNodeStages(&sn0, p0)
+			p.Prog.SetNodePred(&sn0, NoList)
+			p.Prog.setNode(step, sn0)
+		}
+	}
+	rhsRaw := p.Prog.node(raw.Child1)
+	sn := p.Prog.node(step)
+	if p.Prog.NodeStages(&sn) == NoList {
+		sn.Flags |= FlagHasIndex
+		p.Prog.SetNodeIndex(&sn, rhsRaw.Value)
+		isym := p.internSym(rhsRaw.Value)
+		p.Prog.SetNodeIndexSym(&sn, isym)
+	} else {
+		entries := p.copyFilterList(p.Prog.NodeStages(&sn))
+		entries = append(entries, FilterEntry{
+			IsIndex: true,
+			Value:   rhsRaw.Value,
+			Sym:     p.internSym(rhsRaw.Value),
+			Pos:     raw.Position(),
+		})
+		stID := p.Prog.addFilterList(entries[:])
+		p.Prog.SetNodeStages(&sn, stID)
+	}
+	sn.Flags |= FlagTuple
+	p.Prog.setNode(step, sn)
+	return result
+}
+
+func (p *Parser) processApply(raw Node) NodeId {
+	lhs := p.processAST(raw.Child0)
+	if p.Err != nil {
+		return NoNode
+	}
+	rhs := p.processAST(raw.Child1)
+	if p.Err != nil {
+		return NoNode
+	}
+	res := newNode(TApply, int(raw.Position()))
+	res.Value = raw.Value
+	res.Child0 = lhs
+	res.Child1 = rhs
+	keep := p.Prog.node(lhs).Flags&FlagKeepArray != 0 || p.Prog.node(rhs).Flags&FlagKeepArray != 0
+	if keep {
+		res.Flags |= FlagKeepArray
+	}
+	return p.Prog.addNode(res)
+}

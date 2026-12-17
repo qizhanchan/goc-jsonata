@@ -1,0 +1,137 @@
+package eval
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+type momentGolden struct {
+	Expr     string `json:"expr"`
+	Data     string `json:"data"`
+	Now      int64  `json:"now"`
+	Out      string `json:"out"`
+	Undef    bool   `json:"undef"`
+	ErrCode  string `json:"err_code"`
+	ErrToken string `json:"err_token"`
+	ErrPos   int    `json:"err_pos"`
+}
+
+func TestMomentGoldens(t *testing.T) {
+	data, err := os.ReadFileString("testdata/moment_ext.jsonl")
+	if err != nil {
+		t.Fatalf("read moment goldens: %v", err)
+	}
+	lines := strings.Split(data, "\n")
+	total := 0
+	fails := 0
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSpace(lines[i])
+		if len(line) == 0 {
+			continue
+		}
+		var g momentGolden
+		if jerr := json.Unmarshal([]const byte(line), &g); jerr != nil {
+			t.Fatalf("golden line %d: %v", i+1, jerr)
+		}
+		total++
+		opts := Options{NowMillis: g.Now, NowSet: true}
+		got, rerr := runExpr(t, g.Expr, g.Data, opts)
+		if g.ErrCode != "" {
+			if rerr == nil {
+				fails++
+				t.Errorf("%s: got %q, want error %s", g.Expr, got, g.ErrCode)
+				continue
+			}
+			e := errors.As[Error](rerr)
+			if e == nil {
+				fails++
+				t.Errorf("%s: error is not eval.Error: %v", g.Expr, rerr)
+				continue
+			}
+			if e.Code != g.ErrCode {
+				fails++
+				t.Errorf("%s: error code %s, want %s", g.Expr, e.Code, g.ErrCode)
+				continue
+			}
+			if g.ErrToken != "" && e.Token != g.ErrToken {
+				fails++
+				t.Errorf("%s: error token %q, want %q", g.Expr, e.Token, g.ErrToken)
+				continue
+			}
+			if g.ErrPos > 0 && (!e.HasPosition || e.Position != g.ErrPos) {
+				fails++
+				t.Errorf("%s: error pos %d/%v, want %d", g.Expr, e.Position, e.HasPosition, g.ErrPos)
+				continue
+			}
+			continue
+		}
+		if rerr != nil {
+			fails++
+			t.Errorf("%s: unexpected error: %v", g.Expr, rerr)
+			continue
+		}
+		if g.Undef {
+			if got != "" {
+				fails++
+				t.Errorf("%s: got %s, want undefined", g.Expr, got)
+			}
+			continue
+		}
+		if got != g.Out {
+			fails++
+			if fails <= 40 {
+				t.Errorf("%s: got %s, want %s (line %d)", g.Expr, got, g.Out, i+1)
+			}
+		}
+	}
+	t.Logf("moment goldens: %d cases, %d failures", total, fails)
+	if fails > 0 {
+		t.Fatalf("%s failures", strconv.Itoa(fails))
+	}
+}
+
+func TestMomentBriefBehaviors(t *testing.T) {
+	cases := []const struct {
+		expr string
+		data string
+		want string
+	}{
+		{`$moment({'a': 1})`, `{}`, `"2027-01-15T00:00:00.000Z"`},
+		{`$moment({'year': 2024})`, `{}`, `"2024-01-01T00:00:00.000Z"`},
+		{`$moment({})`, `{}`, `"2027-01-15T08:00:00.123Z"`},
+		{`$moment([])`, `{}`, `"2027-01-15T08:00:00.123Z"`},
+		{`$moment('2024-01-02', 123)`, `{}`, `"2024-01-02T00:00:00.000Z"`},
+		{`($m := $moment('2024-01-02'); $m.utc().format() & '|' & $m.format())`, `{}`,
+			`"2024-01-02T00:00:00Z|2024-01-02T00:00:00+00:00"`},
+		{`($m := $moment('2024-01-02'); $m.utcOffset('+08:00').format() & '|' & $m.format())`, `{}`,
+			`"2024-01-02T08:00:00+08:00|2024-01-02T00:00:00+00:00"`},
+		{`($m := $moment('2024-01-02T03:04:05Z'); $m.utcOffset() & '|' & $m.utcOffset('+08:00').utcOffset())`, `{}`,
+			`"0|480"`},
+		{`($f := $moment('2024-01-02').format; $f('YYYY/MM/DD'))`, `{}`, `"2024/01/02"`},
+		{`($f := $moment('2024-01-02').utcOffset; $f())`, `{}`, "0"},
+		{`$moment('2024-01-02T00:00:00Z') = $moment('2024-01-02T08:00:00+08:00')`, `{}`, "true"},
+		{`$moment('2024-01-02T00:00:00Z') = $moment('2024-01-02T00:00:00+08:00')`, `{}`, "false"},
+	}
+	opts := Options{NowMillis: 1800000000123, NowSet: true}
+	for i := 0; i < len(cases); i++ {
+		got, err := runExpr(t, cases[i].expr, cases[i].data, opts)
+		if err != nil {
+			t.Errorf("%s: %v", cases[i].expr, err)
+			continue
+		}
+		if got != cases[i].want {
+			t.Errorf("%s = %s, want %s", cases[i].expr, got, cases[i].want)
+		}
+	}
+	_, err := runExpr(t, `$moment('2024-01-02').format(['YYYY'])`, `{}`, opts)
+	if err == nil {
+		t.Fatalf("format(array) accepted")
+	}
+	if e := errors.As[Error](err); e == nil || e.Code != "T0410" {
+		t.Fatalf("format(array) error = %v", err)
+	}
+}
